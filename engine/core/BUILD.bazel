@@ -1,0 +1,10 @@
+# The engine's core math. The crate's name is the target's, so it can't be `core` (that is Rattle's own
+# library), nor alloc, os, access, heap, global or std.
+# NOT YET BUILT: written to rattle/docs/GUIDE.md and REFERENCE.md, never compiled.
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "engine_core",
+    deps = ["@rattle//library/std"],
+)

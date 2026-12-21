@@ -1,0 +1,11 @@
+mimesis
+Copyright (C) 2026 The mimesis contributors
+
+Licensed under the GNU Affero General Public License v3.0 (see LICENSE).
+
+This repository includes third-party material:
+
+- .claude/skills/rattle and .claude/skills/antt: copied from
+  https://github.com/anthropics/rattle (skills/), Copyright 2026 Anthropic PBC,
+  licensed under the Apache License, Version 2.0.
+  https://www.apache.org/licenses/LICENSE-2.0

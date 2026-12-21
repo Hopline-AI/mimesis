@@ -1,0 +1,33 @@
+"""mimesis: an experimental game engine in Rattle.
+
+Modeled on rattle/tests/outside/MODULE.bazel in the Rattle repo (the documented way to use Rattle's rules
+from another Bazel module). Not yet built: the compiler is bootstrapped on another machine.
+"""
+
+module(name = "mimesis")
+
+bazel_dep(name = "rattle")
+
+# PLACEHOLDER PATH. `path` names the `rattle/` folder *inside* a Rattle checkout (the folder that holds
+# Rattle's own MODULE.bazel), relative to this file. The default expects the checkout next to this repo,
+# at ../rattle, pinned to the commit in RATTLE_REV (scripts/rattle-env.sh checks that), so:
+#
+#     ../rattle/rattle/MODULE.bazel   <- what this points at
+#     ../rattle/rattle/build/rattle   <- the bootstrapped compiler, which //:bootstrapped copies
+#
+# MODULE.bazel can't read environment variables. For a checkout elsewhere, don't edit this line; put
+#     common --override_module=rattle=/absolute/path/to/rattle-checkout/rattle
+# in a git-ignored user.bazelrc (or pass it on the command line). `--override_module` takes precedence
+# over local_path_override.
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+# UNVERIFIED (see docs/rattle-for-engines.md, "Build risks"): Rattle registers its Rust toolchain with
+# dev_dependency = True, and rules_rust reads only the root module's settings. Rattle's rules build AnTT
+# from source with rules_rust (@antt_src//:antt) to check the logic. rattle/tests/outside is only checked
+# with `bazel build --nobuild`, so a full build from this module may also need the `rust.toolchain(...)`
+# block from Rattle's MODULE.bazel (nightly/2026-08-15) and
+# `build --@rules_rust//rust/toolchain/channel=nightly` in .bazelrc. Add those if the first real build
+# fails while building @antt_src.

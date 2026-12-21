@@ -1,0 +1,4 @@
+-- NOT YET CHECKED. The default tactic tries every goal that has no answer of its own, as in
+-- rattle/tests/prover/clones/defaults/proofs/Lib.antt.
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

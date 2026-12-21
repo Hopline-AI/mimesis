@@ -1,0 +1,2 @@
+# Personal options (e.g. --override_module=rattle=/path/to/rattle/rattle) go in the git-ignored user.bazelrc.
+try-import %workspace%/user.bazelrc

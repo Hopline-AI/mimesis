@@ -1,0 +1,16 @@
+# Bazel
+/bazel-*
+.bazelrc.user
+# Local Rattle toolchain pointers
+.rattle-env
+# Build outputs and captured frames
+/out/
+*.ppm
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+# Claude Code local state
+.claude/settings.local.json
+.claude/worktrees/
+user.bazelrc

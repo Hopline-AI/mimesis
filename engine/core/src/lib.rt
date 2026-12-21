@@ -1,0 +1,70 @@
+// NOT YET COMPILED. Written by hand against rattle/docs/GUIDE.md, rattle/docs/REFERENCE.md and
+// skills/rattle/SKILL.md at the Rattle commit in RATTLE_REV. Expect syntax or proof errors on the first
+// `bazel run //engine/core:engine_core.dev`.
+
+//! 2D vectors for the engine.
+//!
+//! `Vec2` has whole-number coordinates (pixels or tiles), so its contracts are plain arithmetic that the
+//! default tactic in `proofs/Lib.antt` should prove. `Vec2f` has float coordinates as `MaybeNan<f32>`,
+//! whose operators have no goals: a plain `f32` operator would need a proof that its result isn't a NaN,
+//! which the default tactic can't give (rattle/docs/REFERENCE.md, "Operators need a proof").
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+
+/// A point or offset on the pixel or tile grid. In a clause, `x` and `y` are natural numbers.
+#[derive(Clone, Copy)]
+pub struct Vec2 {
+    pub x: u32,
+    pub y: u32,
+}
+
+impl Vec2 {
+    #[total]
+    pub fn new(x: u32, y: u32) -> Vec2
+        ensures { (result.x ≡ x) × (result.y ≡ y) }
+    {
+        Vec2 { x, y }
+    }
+
+    /// The sum of two vectors. The caller proves that neither coordinate overflows.
+    #[total]
+    pub fn add(self, other: Vec2) -> Vec2
+        requires { (self.x + other.x < 4294967296) × (self.y + other.y < 4294967296) }
+        ensures { (result.x ≡ self.x + other.x) × (result.y ≡ self.y + other.y) }
+    {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+
+    /// Both coordinates times `factor`.
+    #[total]
+    pub fn scale(self, factor: u32) -> Vec2
+        requires { (self.x * factor < 4294967296) × (self.y * factor < 4294967296) }
+        ensures { (result.x ≡ self.x * factor) × (result.y ≡ self.y * factor) }
+    {
+        Vec2 { x: self.x * factor, y: self.y * factor }
+    }
+}
+
+/// A position or velocity in world space. Its arithmetic may give a NaN, and needs no proof.
+#[derive(Clone, Copy)]
+pub struct Vec2f {
+    pub x: MaybeNan<f32>,
+    pub y: MaybeNan<f32>,
+}
+
+impl Vec2f {
+    pub fn new(x: f32, y: f32) -> Vec2f {
+        Vec2f { x: MaybeNan::<f32>::new(x), y: MaybeNan::<f32>::new(y) }
+    }
+
+    pub fn add(self, other: Vec2f) -> Vec2f {
+        Vec2f { x: self.x + other.x, y: self.y + other.y }
+    }
+
+    pub fn scale(self, factor: f32) -> Vec2f {
+        let factor = MaybeNan::<f32>::new(factor);
+        Vec2f { x: self.x * factor, y: self.y * factor }
+    }
+}

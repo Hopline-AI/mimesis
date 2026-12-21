@@ -1,0 +1,17 @@
+// NOT YET COMPILED. Written by hand against rattle/docs/GUIDE.md and REFERENCE.md at the Rattle commit
+// in RATTLE_REV.
+
+//! Prints one line computed with the engine's `Vec2`.
+
+use engine_core::Vec2;
+
+// `println!` does IO, so `main` has to be unconfined, and then it can't promise anything. The calls below
+// still have goals: `add` and `scale` require that nothing overflows, which the default tactic proves from
+// the `ensures` of `new` and `add`.
+#[unconfined]
+fn main() {
+    let start = Vec2::new(3, 4);
+    let step = Vec2::new(1, 2);
+    let end = start.add(step).scale(10);
+    println!("hello from mimesis: (3, 4) + (1, 2), times 10, is ({}, {})", end.x, end.y);
+}

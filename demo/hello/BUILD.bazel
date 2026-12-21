@@ -1,0 +1,12 @@
+# The smallest program that links the engine. NOT YET BUILT.
+# `bazel run //demo/hello` proves it and runs it.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "hello",
+    deps = [
+        "//engine/core:engine_core",
+        "@rattle//library/std",
+    ],
+)
