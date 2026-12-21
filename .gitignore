@@ -18,4 +18,3 @@ user.bazelrc
 # Ergane run state
 .harness/*
 !.harness/config.toml
-!.harness/bin/

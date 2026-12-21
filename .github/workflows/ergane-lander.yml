@@ -31,6 +31,11 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.ERGANE_LANDER_TOKEN }}
+      - name: Fetch Ergane CI helpers
+        if: env.HAS_TOKEN == 'true'
+        env:
+          ERGANE_DEPLOY_KEY: ${{ secrets.ERGANE_DEPLOY_KEY }}
+        run: scripts/ergane-helpers.sh
       - name: Land
         if: env.HAS_TOKEN == 'true'
         env:

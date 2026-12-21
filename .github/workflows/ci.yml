@@ -23,18 +23,28 @@ jobs:
     name: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      ERGANE_KEY_SET: ${{ secrets.ERGANE_DEPLOY_KEY != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      # main-sync and diff-guard are vendored into .harness/bin/ by /ergane:harness-init (refresh with `ergane vendor`).
+          submodules: recursive
+      # Ergane is private: its CI helpers are fetched at run time with a read-only deploy key, never committed.
+      # Fork PRs get no secrets, so they skip main-sync and diff-guard; the gate still runs.
+      - name: Fetch Ergane CI helpers
+        if: env.ERGANE_KEY_SET == 'true'
+        env:
+          ERGANE_DEPLOY_KEY: ${{ secrets.ERGANE_DEPLOY_KEY }}
+        run: scripts/ergane-helpers.sh
       # The Rattle toolchain step lands with the "Toolchain & CI" epic; until then gate.sh skips Rattle builds.
       - name: Tools
         run: bazel --version && shellcheck --version | head -2
       - name: Gate
         run: scripts/gate.sh
       - name: Main sync
+        if: env.ERGANE_KEY_SET == 'true'
         run: .harness/bin/main-sync.sh
       - name: Diff guard
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && env.ERGANE_KEY_SET == 'true'
         run: .harness/bin/diff-guard.sh
