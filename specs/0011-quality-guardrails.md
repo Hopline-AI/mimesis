@@ -1,8 +1,8 @@
 # 0011: Quality guardrails: style presets, golden images, review skill, art direction
 
-- Status: Draft
+- Status: Accepted
 - Owner: @Kranium2002
-- Epic: #TBD
+- Epic: #52
 - Depends on: 0005, 0007, 0008, 0009, 0010
 
 ## Summary
@@ -30,7 +30,7 @@ color #141a2e deep-navy
 
 [retro]
 internal 480 270
-dither bayer4 0.38
+dither bayer4 96                # strength 0..255, 0007 POST
 upscale integer
 letterbox p0
 
@@ -69,7 +69,7 @@ hud_contrast 4.5
 edge_density 0.04 0.22
 ```
 
-`engine/preset/src/{lib,parse,model}.rt` (proved total parser over `&[u8]` on `textio`, ~600 lines) yields `Preset { palette: Vec<u32>, retro: RetroParams, lighting: LightRig, fog: Fog, sky: Sky, camera: CameraRig, hud: HudStyle, assets: AssetRules, review: ReviewBands }`. `engine/preset` owns the *meaning*; `render` (0007) and the game consume the structs. Presets hot-reload with scenes (0005); `mimesis run --preset <name>` and MCP `render_screenshot {preset}` override the game's default.
+`engine/preset/src/{lib,parse,model}.rt` (proved total parser over `&[u8]` on `textio`, ~600 lines) yields `Preset { palette: Vec<u32>, retro: RetroParams, lighting: LightRig, fog: Fog, sky: Sky, camera: CameraRig, hud: HudStyle, assets: AssetRules, review: ReviewBands }`. `engine/preset` owns the *meaning*; `render` (0007) and the game consume the structs. `RetroParams`, `Fog` and `Sky` are 0007's types (`engine/preset` depends on `render` for them); the preset's lighting, fog and sky fill a scene's components only when the scene has none of its own (0007). Presets hot-reload with scenes (0005); `mimesis run --preset <name>` and MCP `render_screenshot {preset}` override the game's default.
 
 ### The default palette (32 colours)
 
@@ -98,7 +98,7 @@ A second preset, `presets/test_neutral.preset` (16 greys, no fog, no dither), ke
   ```
   The `.golden` file is 0008's text format: `size W H`, `fnv1a64 0x…` of the RGBA bytes, `driver …` from `plat_gpu_driver_info`. No PNGs are committed (text-first, 0001); reference PNGs are CI artifacts of `main` and are also published to `gh-pages/goldens/` so humans and agents can look at them.
 - `mimesis golden check [<case>...]` renders each case through the 0007 screenshot path and compares the hash. On mismatch it writes `<name>.actual.png`, fetches nothing, and emits `STY010 {fnv_expected, fnv_actual}`; if a reference PNG is available locally (`--reference <dir>`, e.g. a downloaded CI artifact) it also writes `<name>.diff.png` (differing pixels in palette red over a darkened copy) with `pixels`, `max_delta` and `bbox`. `mimesis golden update <case>` rewrites the `.golden` file. 0008's `bazel run <target>.regen` targets call the same code.
-- **Exact on lavapipe.** CI sources 0008's `scripts/headless-env.sh` (lavapipe ICD, offscreen SDL, dummy audio) with the Mesa version pinned in `scripts/ci-packages.txt`. If the `driver` line differs (another Mesa, a real GPU), the case fails with `STY011` ("lavapipe changed; regenerate in an owner PR"); with `--tolerant` and a reference PNG it instead passes when ≤ 0.1 % of pixels differ by ≤ 2/255, for local work on real GPUs.
+- **Exact on lavapipe.** CI sources 0008's `scripts/headless-env.sh` (lavapipe ICD, offscreen SDL, dummy audio) with Mesa installed from the Ubuntu snapshot pinned in `scripts/mesa-snapshot.txt` (0003's `scripts/install-mesa.sh`, `apt-get install --snapshot <id>` from snapshot.ubuntu.com). An apt version pin can't hold, because `noble-updates` lists only the newest Mesa, and lavapipe output does move between Mesa versions (Mesa's own CI updates lavapipe trace checksums after compiler changes, e.g. mesa!29710). Bumping the snapshot ID is an owner PR that regenerates every golden in the same change. If the `driver` line differs (another Mesa, a real GPU), the case fails with `STY011` ("lavapipe changed; regenerate in an owner PR"); with `--tolerant` and a reference PNG it instead passes when ≤ 0.1 % of pixels differ by ≤ 2/255, for local work on real GPUs.
 - Bazel: `//tests/golden:golden_test` (an `sh_test` over `scripts/golden.sh`), tagged `golden`, run by `scripts/gate.sh` when a Vulkan ICD is present.
 - **Protection.** Adding a new golden is fine in any PR. Changing an existing `.golden` is an owner-PR change: add `tests/golden/**/*.golden` to `diff_guard.protected` in `.harness/config.toml` with a carve-out for new files (owner issue C-41). The PR links the old and new reference PNGs.
 
@@ -124,14 +124,14 @@ PNGs are decoded with 0009's decoder. Results are deterministic JSON with 0010-w
 
 ### Art direction for the racer
 
-`docs/art/racer.md` (owner-written; agents read it, never edit it): mood (the last minutes of dusk into night on a coastal road; one warm low key light, deep cool shadows, sodium lamps and headlights as the only other light, the sea a dark teal band with a gold glint), shape language (chunky low-poly, readable silhouettes, no thin detail below 2 internal pixels), colour scripting per track section, camera and motion rules (speed shown by lamp-post rhythm and fog, not motion blur), HUD layout sketch, a "never" list (no chrome text, no lens flares, no neon cyberpunk, no imitation of any existing racing franchise), and the review checkpoints with reference screenshots once they exist.
+`docs/art/gilt_coast.md` (owner-written; agents read it, never edit it): mood (the last minutes of dusk into night on a coastal road; one warm low key light, deep cool shadows, sodium lamps and headlights as the only other light, the sea a dark teal band with a gold glint), shape language (chunky low-poly, readable silhouettes, no thin detail below 2 internal pixels), colour scripting per track section, camera and motion rules (speed shown by lamp-post rhythm and fog, not motion blur), HUD layout sketch, a "never" list (no chrome text, no lens flares, no neon cyberpunk, no imitation of any existing racing franchise), and the review checkpoints with reference screenshots once they exist.
 
 ### Asset style rules
 
 `docs/art/asset-rules.md`, enforced by the asset lint (`tools/review/src/assets.rt`, run by `mimesis import` and `mimesis review --assets`):
 
 - Units metres, +Y up, −Z forward, origin at ground centre. Bike + rider 1.9–2.3 m long.
-- Triangle budgets per category from the asset's path (`assets/meshes/{vehicles,props,track}/`), from `[assets] tris`: `STY030`.
+- Triangle budgets per category from the asset's path (`games/<g>/assets/meshes/{vehicles,props,track}/`), from `[assets] tris`: `STY030`.
 - Textures power-of-two, ≤ the category limit, every texel's RGB exactly in the palette, alpha only 0 or 255: `STY031`, `STY032`, `STY033`.
 - Flat shading by default (split normals); smooth only on named groups `smooth_*`.
 - Original work only: every asset has a `<file>.source` text line (author, tool, date, "original"); missing or unknown provenance is `STY034`.
@@ -155,4 +155,17 @@ Perceptual or learned image metrics, automatic "beautification", per-platform go
 
 ## Issues
 
-Milestone M2: C-36 preset parser crate (M) · C-37 default and test presets (S) · C-38 apply preset to render, HUD and camera (M) · C-39 golden runner (M) · C-40 golden CI job (S) · C-41 protect existing goldens (S, owner) · C-42 `mimesis review` metrics (M) · C-43 `mimesis-review` skill (S) · C-44 racer art-direction doc (S, owner) · C-45 asset rules + asset lint (M).
+Milestones: Quality guardrails (presets, golden images, review) (M2 Playable racer).
+
+| Key | Title | Size | Depends on |
+|---|---|---|---|
+| C-36 | Create engine/preset: the style preset parser | M | A-RATTLE-BUILD, B-5, B-12 |
+| C-37 | Add the dusk gold coastal night preset and the test-neutral preset | S | C-36 |
+| C-38 | Apply presets to render, HUD and camera | M | C-37, C-9, C-10, C-12 |
+| C-39 | Build the golden-image runner: mimesis golden check and update | M | C-12, C-21 |
+| C-40 | Run golden tests in CI on lavapipe from the pinned Ubuntu snapshot | S | C-39, A-17, A-3 |
+| C-41 | Protect existing golden images in the harness config (not ready) | S | C-40 |
+| C-42 | Implement mimesis review style metrics | M | C-36, C-21, B-34 |
+| C-43 | Write the mimesis-review skill | S | C-42, C-33 |
+| C-44 | Write the Gilt Coast art-direction document (not ready) | S | C-37 |
+| C-45 | Add asset style rules and the asset lint | M | C-42, B-37 |

@@ -12,6 +12,7 @@ if [[ "${1:-}" == --install ]]; then
   echo "installed pre-push hook: $hook"
 fi
 git fetch -q origin main || echo "ci-local: could not fetch origin/main, using the local copy"
+[[ -x .harness/bin/diff-guard.sh ]] || scripts/ergane-helpers.sh
 echo "== gate";        scripts/gate.sh
 echo "== main sync";   .harness/bin/main-sync.sh
 echo "== diff guard";  .harness/bin/diff-guard.sh

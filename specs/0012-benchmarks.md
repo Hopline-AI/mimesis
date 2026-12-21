@@ -1,8 +1,8 @@
 # 0012: Benchmarks and engine comparison
 
-- Status: Draft
+- Status: Accepted
 - Owner: @Khushiyant
-- Epic: #TBD
+- Epic: #6
 - Depends on: 0001, 0003 (only the mimesis port and gate budgets need the toolchain)
 
 ## Summary
@@ -66,7 +66,7 @@ tick t (t = 0, 1, …):
 checksum = FNV-1a 64 over riders in index order, fields x z heading speed target lap stun, each 4 bytes LE two's complement
 ```
 
-Phase 2 depends only on the snapshot, so any broadphase (grid, sort-and-sweep, n²) gives the same result; ports choose the idiomatic one. `isqrt` is the floor square root. **Cases**: N ∈ {8, 64, 512, 2048}, T = 10,000 ticks.
+Phase 2 depends only on the snapshot, so any broadphase (grid, sort-and-sweep, n²) gives the same result; ports choose the idiomatic one. `isqrt` is the floor square root. **Cases**: N ∈ {8, 64, 512, 2048, 10240}, T = 10,000 ticks. N = 10,240 is the workload of the vision's "10k entities in < 1 ms" budget (`sim.tick_10k_entities_us` below); `reference.py` must use its grid broadphase for it, and in the mimesis port each rider is one entity with its own components.
 
 **Render scene** (track R): window 1280×720, scene rendered at 640×360 and upscaled; one sim tick per frame (so every engine does the same work per frame); chase camera on rider 0 at `pos − forward·6 m + up·2.5 m` looking at `pos + forward·4 m`, vertical FOV 60°, near 0.1 m, far 400 m; one directional light `(−0.3, −1, −0.2)` plus ambient; linear fog 150–400 m, colour `#1b1430`; no shadows, no MSAA, no post-processing (mimesis is measured with its retro post off and on, reported as two rows); vsync off, uncapped.
 
@@ -101,7 +101,7 @@ bench/run.sh --engine E --track S|R|B [--riders N] [--runs 10] [--out bench/resu
 - `bench/lib/machine.sh` writes `machine.json` and **refuses** to run when `uname -m` ≠ `x86_64`, under Rosetta (`/proc/sys/fs/binfmt_misc/rosetta` exists or `/proc/cpuinfo` vendor `VirtualApple`), or under any hypervisor (`systemd-detect-virt` ≠ `none`). `--allow-vm` runs anyway and marks results `"publishable": false`; so does a governor other than `performance` (`--allow-noisy`). No Rosetta or Mac numbers are ever published.
 - Track S: for each case, 10 runs interleaved across engines, each `taskset -c 2 run.sh --sim …` under `perf stat -x, -e cycles,instructions,cache-misses,branch-misses` and `/usr/bin/time -v`. Ticks 0–499 are discarded. A run whose checksums differ from `expected.txt` is recorded with `checksum_ok: false` and excluded from timing charts. A second pass without `taskset` reports all-cores numbers (Bevy's parallel scheduler is neither penalised nor hidden).
 - Track R: 300 warm-up frames, then 3,000 measured; on the runner's real GPU only. Lavapipe frame times are never compared with hardware ones and never charted.
-- Track B: `hyperfine --prepare './build.sh --clean' --runs 5 './build.sh'` (cold); a scripted one-constant edit in one file for incremental; mimesis proof-check time with and without the Bazel cache, reported separately; `strip` then `stat -c %s` for the executable and `du -sb` for the shipped folder; `hyperfine --warmup 3 'run.sh --startup'` warm, and cold after `echo 3 > /proc/sys/vm/drop_caches`; `scc` lines of code of the port; unverified lines (C/C++ engines count whole, Rust `cargo geiger` counts, mimesis `scripts/unverified-lines.sh`).
+- Track B: `hyperfine --prepare './build.sh --clean' --runs 5 './build.sh'` (cold); a scripted one-constant edit in one file for incremental; mimesis proof-check time with and without the Bazel cache, reported separately; `strip` then `stat -c %s` for the executable (for mimesis: the image is stripped before `rattle link` and the joined file is measured as built, never stripped, since `strip` breaks a joined Rattle program; Rattle's FFI README) and `du -sb` for the shipped folder; `hyperfine --warmup 3 'run.sh --startup'` warm, and cold after `echo 3 > /proc/sys/vm/drop_caches` (whole-process numbers for every engine, so the comparison is fair; mimesis also reports `main` → first `plat_gpu_submit` without `plat_init`, and the device and pipeline creation times from `plat_gpu_init_times`, 0008, as separate metrics); `scc` lines of code of the port; unverified lines (C/C++ engines count whole, Rust `cargo geiger` counts, mimesis `scripts/unverified-lines.sh`).
 
 ### Results format
 
@@ -126,18 +126,18 @@ One file per (engine, track, case) in `bench/results/<run_id>/`, validated again
 }
 ```
 
-Metric names are fixed: S `tick_us`, `cycles`, `instructions`, `cache_misses`, `branch_misses`, `peak_rss_kb`; R `frame_ms`, `peak_rss_kb`; B `cold_build_s`, `incremental_build_s`, `proof_check_cold_s`, `proof_check_warm_s`, `binary_bytes`, `ship_bytes`, `startup_warm_ms`, `startup_cold_ms`, `loc`, `unverified_lines`. Timings are `{median, p99, max, runs}`; counts are integers.
+Metric names are fixed: S `tick_us`, `cycles`, `instructions`, `cache_misses`, `branch_misses`, `peak_rss_kb`; R `frame_ms`, `peak_rss_kb`; B `cold_build_s`, `incremental_build_s`, `proof_check_cold_s`, `proof_check_warm_s`, `binary_bytes`, `ship_bytes`, `startup_warm_ms`, `startup_cold_ms`, `startup_engine_ms`, `startup_device_ms`, `startup_pipelines_ms` (the last three mimesis only), `engine_heap_peak_kb` (mimesis only, counting allocator), `loc`, `unverified_lines`. Timings are `{median, p99, max, runs}`; counts are integers.
 
 ### Charts
 
-`python3 bench/chart.py bench/results/<run_id> --out bench/charts/` (stdlib only) writes one SVG per metric (horizontal bars, median with a p99 whisker, mimesis in dusk gold `#d9a441`, others in muted greys, caption with machine, versions and "prebuilt engine" notes) plus `summary.json` for the showcase. It skips `publishable: false` files and runs with `checksum_ok: false`, and it charts every metric, including those mimesis loses.
+`python3 bench/chart.py bench/results/<run_id> --out bench/charts/` (stdlib only) writes one SVG per metric (horizontal bars, median with a p99 whisker, mimesis in dusk gold `#d9a536` (0011 palette index 19), others in muted greys, caption with machine, versions and "prebuilt engine" notes) plus `summary.json` for the showcase. It skips `publishable: false` files and runs with `checksum_ok: false`, and it charts every metric, including those mimesis loses.
 
 ### Budgets: `bench/budgets.toml`
 
 ```toml
 schema = "mimesis-budgets/1"
 [[budget]]
-id = "binary.racer_stripped_bytes"   # stripped games/gilt_coast binary
+id = "binary.racer_bytes"            # joined games/gilt_coast binary, image stripped before `rattle link`, excluding the bundled libSDL3.so.0
 max = 2000000
 enforce = "gate"
 [[budget]]
@@ -149,15 +149,21 @@ id = "sim.step_allocations"          # allocation-count test over 1,000 ticks (s
 max = 0
 enforce = "gate"
 [[budget]]
-id = "startup.first_frame_ms"
+id = "startup.engine_ms"             # main → first plat_gpu_submit, excluding plat_init (0008 plat_gpu_init_times)
 max = 50
 enforce = "bench"
 [[budget]]
-id = "memory.racer_peak_rss_kb"
-max = 32768
-enforce = "bench"
+id = "startup.gpu_init_ms"           # SDL_GPU device + pipeline creation; reported, not budgeted
+enforce = "report"
 [[budget]]
-id = "sim.tick_10k_entities_us"
+id = "memory.engine_heap_peak_kb"    # counting allocator high-water mark over a 3-lap headless race (deterministic)
+max = 32768
+enforce = "gate"
+[[budget]]
+id = "memory.process_rss_kb"         # peak RSS of the windowed race; includes the GPU driver; reported, not budgeted
+enforce = "report"
+[[budget]]
+id = "sim.tick_10k_entities_us"      # track S, N = 10240, mimesis tick_us median
 max = 1000
 enforce = "bench"
 [[budget]]
@@ -166,7 +172,7 @@ max = 2.0
 enforce = "bench"
 ```
 
-Optional key `required = true` fails when no measurement exists. `bench/measure-gate.sh` writes `bench/out/measured.json` (`{"schema":"mimesis-measured/1","values":{"<id>": number}}`) from cheap deterministic measurements, including only what exists yet. `python3 bench/check-budgets.py --enforce gate|bench --measured FILE [--budgets FILE]` prints one JSON diagnostic per line (`{"code":"BUDGET_EXCEEDED"|"BUDGET_UNMEASURED"|"BUDGET_OK","id":…,"value":…,"max":…,"hint":"raising a budget needs an owner PR"}`) and exits 1 on any exceeded (or required and unmeasured) budget. `scripts/gate.sh` runs both scripts with `--enforce gate`, skipping with a message while `bench/budgets.toml` doesn't exist. The bench workflow runs `--enforce bench` on fresh results. `bench/budgets.toml` is protected (owner PRs only).
+Optional key `required = true` fails when no measurement exists. `enforce = "report"` entries have no `max`: they are measured and printed (`BUD003`, info) but never fail, for numbers that are mostly not ours, such as the GPU driver's memory and start-up time. `bench/measure-gate.sh` writes `bench/out/measured.json` (`{"schema":"mimesis-measured/1","values":{"<id>": number}}`) from cheap deterministic measurements, including only what exists yet. `python3 bench/check-budgets.py --enforce gate|bench --measured FILE [--budgets FILE]` prints one JSON diagnostic per line (`{"code":"BUD001"|"BUD002"|"BUD003","id":…,"value":…,"max":…,"hint":"raising a budget needs an owner PR"}`) and exits 1 on any exceeded (or required and unmeasured) budget. Codes are registered in `engine/diag/codes.txt` (0009): `BUD001` exceeded (error), `BUD002` unmeasured (warning; error when `required`), `BUD003` within budget (info). `mimesis bench [--suite <name>] [--json]` (0010) runs `measure-gate.sh` plus the suite's extra measurements (`racer`: 0013's budgets) and then `check-budgets.py --enforce gate`, printing the same lines. `scripts/gate.sh` runs both scripts with `--enforce gate`, skipping with a message while `bench/budgets.toml` doesn't exist. The bench workflow runs `--enforce bench` on fresh results. `bench/budgets.toml` is protected (owner PRs only).
 
 ### Fairness rules (from landscape.md §5, updated for GPU rendering)
 
@@ -192,13 +198,13 @@ Unreal (hundreds of MB, Windows-first; not worth the slice); Fyrox, macroquad an
 
 | Key | Title | Size | Depends on |
 |---|---|---|---|
-| A-25 | Racer slice scene files, Python reference and expected checksums | M | none |
+| A-25 | Racer slice scene files, Python reference (grid broadphase) and expected checksums for N up to 10,240 | M | none |
 | A-26 | raylib 6.0 port of the racer slice | M | A-25 |
 | A-27 | Bevy 0.20 port of the racer slice | M | A-25 |
 | A-28 | Godot 4.7 port of the racer slice | M | A-25 |
 | A-29 | Spike: Unity 6 on Linux, licence and terms | M | A-25 |
 | A-30 | Harness: `bench/run.sh`, machine checks, measurement, result schema | M | A-25 |
-| A-31 | `bench/check-budgets.py`, `measure-gate.sh` and gate wiring | S | none |
+| A-31 | `bench/check-budgets.py` (with `enforce = "report"`), `measure-gate.sh` and gate wiring | S | none |
 | A-32 | Owner: commit `bench/budgets.toml` | S | A-31 |
 | A-33 | `bench/chart.py` and `summary.json` | S | A-30 |
 | A-34 | Owner: x86 bench runner and `bench.yml` | S | A-30 |

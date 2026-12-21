@@ -1,8 +1,8 @@
 # 0003: Toolchain and CI
 
-- Status: Draft
+- Status: Accepted
 - Owner: @Kranium2002
-- Epic: #TBD
+- Epic: #3
 - Depends on: 0001, 0002
 
 ## Summary
@@ -65,16 +65,16 @@ Human output is one line per check plus a fix hint. `--json` prints `{"ok":bool,
 
 `scripts/ci-setup.sh` (called from `.github/workflows/ci.yml`, so a local run and CI do the same thing):
 1. Refuse unless `RUNNER_OS=Linux` and `RUNNER_ARCH=X64`.
-2. Add swap: up to 16 GiB at `/mnt/mimesis-swap`, shrunk to leave 12 GiB free (proving the standard library can exceed a 16 GiB runner; pattern from CS21B043/setup-rattle, reimplemented).
-3. `apt-get install` the packages listed in `scripts/ci-packages.txt` (one per line; spec 0008 appends SDL3 build deps, `mesa-vulkan-drivers`, `glslang-tools`, `spirv-tools`).
+2. Add swap: up to 16 GiB at `/mnt/mimesis-swap`, shrunk to leave 12 GiB free on `/mnt` (proving the standard library can exceed a 16 GiB runner; pattern from CS21B043/setup-rattle, reimplemented). Bazel's output base also goes to `/mnt` (`startup --output_base=/mnt/mimesis-bazel` in `user.bazelrc`), because the runner's root disk has only about 14 GB free.
+3. `apt-get install` the packages listed in `scripts/ci-packages.txt` (one per line; spec 0008 appends SDL3 build deps, `glslang-tools`, `spirv-tools`). Mesa (`mesa-vulkan-drivers`, the lavapipe ICD) is installed separately by `scripts/install-mesa.sh` from a fixed Ubuntu snapshot, `apt-get install --snapshot $(cat scripts/mesa-snapshot.txt) mesa-vulkan-drivers libllvm*` (snapshot.ubuntu.com; a dated ID like `20261201T000000Z`), because `noble-updates` lists only the newest Mesa, so a plain version pin breaks as soon as Mesa is updated. Bumping the snapshot is an owner PR that regenerates the goldens (0011).
 4. `scripts/fetch-toolchain.sh --with-source` with `RATTLE_SRC=$HOME/rattle-src`, then write `common --override_module=rattle=$HOME/rattle-src/rattle` to `user.bazelrc`.
 
-`.bazelrc` gains a `ci` config: `common:ci --disk_cache=~/.cache/mimesis/bazel-disk --repository_cache=~/.cache/mimesis/bazel-repo --color=no --curses=no --show_progress_rate_limit=60`, `test:ci --test_output=errors`, and a disk-cache size cap (`--experimental_disk_cache_gc_max_size=5G`, or its non-experimental name if Bazel 9.3.1 has one; check `bazel help build`). `scripts/gate.sh` passes `--config=$MIMESIS_BAZEL_CONFIG` when that variable is set.
+`.bazelrc` gains a `ci` config: `common:ci --disk_cache=~/.cache/mimesis/bazel-disk --repository_cache=~/.cache/mimesis/bazel-repo --color=no --curses=no --show_progress_rate_limit=60`, `build:ci --local_resources=memory=12000 --local_resources=cpu=4 --jobs=3` (so proof steps don't all swap at once on a 16 GiB runner), `test:ci --test_output=errors`, and a disk-cache size cap of 3 GB (`--experimental_disk_cache_gc_max_size=3G`, or its non-experimental name if Bazel 9.3.1 has one; check `bazel help build`). The repository cache keeps the Rust nightly toolchain and other fetched archives that building AnTT from source (`@antt_src`) needs, so a cold proof run doesn't download them again. The whole cache stays under about 3.5 GB, well inside GitHub's 10 GB per repository. `scripts/gate.sh` passes `--config=$MIMESIS_BAZEL_CONFIG` when that variable is set.
 
 The `gate` job (one PR with the skeleton fix, see A-RATTLE-BUILD):
 - `timeout-minutes: 150`; env `MIMESIS_REQUIRE_RATTLE=1`, `MIMESIS_BAZEL_CONFIG=ci`.
-- `actions/cache/restore` (pinned by commit sha) of `~/.cache/mimesis` with key `mimesis-${{ hashFiles('RATTLE_REV','toolchain/pins.tsv','MODULE.bazel','.bazelversion') }}-${{ github.sha }}` and restore prefix `mimesis-${{ hashFiles(...) }}-`.
-- `actions/cache/save` only `if: github.event_name == 'push' && github.ref == 'refs/heads/main'`. PRs, including fork PRs, read main's cache and never write one, so a PR can't plant a proof result that later PRs trust. GitHub already scopes a PR's own caches to its ref; this also saves quota.
+- `actions/cache/restore` (pinned by commit sha) of `~/.cache/mimesis` with restore prefix `mimesis-${{ hashFiles('RATTLE_REV','toolchain/pins.tsv','MODULE.bazel','MODULE.bazel.lock','.bazelversion') }}-` (the most recent save under that prefix wins).
+- The gate never saves a cache. `.github/workflows/cache-warm.yml` saves it: on `schedule` (`cron: '41 2 * * *'`) and on `workflow_dispatch`, on `main` only, it runs `bazel test //... --config=ci` and saves under the key `mimesis-<that hash>-<content key>`, where the content key is `hashFiles('**/*.rt','**/*.antt','**/BUILD.bazel')`; if a cache with that exact key exists the save step is skipped. So at most one multi-GB entry is uploaded per day and only when sources changed, instead of one per push. PRs, including fork PRs, read main's cache and never write one, so a PR can't plant a proof result that later PRs trust.
 - No `secrets.*` in the gate job; `permissions: contents: read` stays.
 
 `cold-proof.yml` runs nightly (`cron: '17 3 * * *'`) and on dispatch: same steps with no cache restore and `--disk_cache=` empty, so any stale or poisoned cache entry that hid a failing proof shows up within a day (prior-art §3.2: stale AnTT caches have accepted false statements).
@@ -91,7 +91,8 @@ Read, not used. It is a 0-star third-party action whose tag can move; its `cache
 - Add `#[test]` functions in `engine/core` (`add` and `scale` on known values, `Vec2f` arithmetic on non-NaN inputs) so `bazel test //engine/core:engine_core.tests` runs real tests.
 - Add `demo/hello/hello_test.sh` (an `sh_test` from `rules_shell`) that runs `//demo/hello` and checks stdout is exactly `hello from mimesis: (3, 4) + (1, 2), times 10, is (40, 60)`.
 - Wire the CI changes above and set `MIMESIS_REQUIRE_RATTLE=1`; update the gate.sh comment ("the CI gate sets it").
-- Record cold and warm CI wall times in the PR body; they seed the build budget in spec 0012.
+- Add `demo/hello:hello_ffi`, the same program as a `rattle_binary` with `cc_deps = []`, which links Rattle's FFI image with Rust's std (the FFI README warns this "can add a few megabytes"). Strip the image before `rattle link`, never the joined file (the FFI README: "`strip` breaks the joined file"), and record the joined sizes of `hello` and `hello_ffi` in the PR body and in `bench/out/sizes.json`. They are the baseline for the 2 MB binary budget (0001, 0012).
+- Record cold and warm CI wall times and the cold proof-check time of Rattle's library on the 4-vCPU runner in the PR body; they seed the build budget in spec 0012.
 
 ### Free-runner bootstrap spike
 
@@ -132,7 +133,7 @@ The gate, benchmarks and releases stay x86-64 Linux. On a Mac (docs/BUILDING-RAT
 ## Open questions
 
 - Does `rattle/tests/outside`'s pattern build fully from our module, or does it need Rattle's Rust toolchain block? Answered by A-RATTLE-BUILD.
-- Cold CI time on 4 vCPU with swap: if a cold gate exceeds 150 min, split `bazel test` per package across jobs. Measured in A-RATTLE-BUILD.
+- Cold CI time on 4 vCPU with swap: Rattle documents about 5 minutes on 12 cores for the library's proofs, so expect 20 minutes or more here before mimesis's own crates. If a cold gate exceeds 150 min, split `bazel test` per package across jobs. Measured in A-RATTLE-BUILD.
 - Does Rosetta in an OrbStack amd64 machine expose AVX2 on Vidhu's macOS version? Answered by A-8.
 
 ## Issues
@@ -141,7 +142,7 @@ The gate, benchmarks and releases stay x86-64 Linux. On a Mac (docs/BUILDING-RAT
 |---|---|---|---|
 | A-1 | Add `toolchain/pins.tsv` and `scripts/fetch-toolchain.sh` with hash-verified install | S | none |
 | A-2 | Add `scripts/doctor.sh` with human and JSON output | S | A-1 |
-| A-3 | Add `scripts/ci-setup.sh`, `ci-packages.txt` and the `ci` Bazel config | S | A-1 |
+| A-3 | Add `scripts/ci-setup.sh`, `ci-packages.txt`, snapshot-pinned Mesa and the `ci` Bazel config (resource limits, `/mnt` output base, 3 GB cache cap) | S | A-1 |
 | A-RATTLE-BUILD | First real proved build: fix `engine/core` and `demo/hello`, wire the toolchain into CI, require Rattle | M | A-1, A-3 |
 | A-4 | Nightly cold-proof workflow without cache | S | A-RATTLE-BUILD |
 | A-5 | `toolchain-release.yml` and the first `toolchain-3237c1496bb7` release | S | A-1 |
@@ -149,3 +150,4 @@ The gate, benchmarks and releases stay x86-64 Linux. On a Mac (docs/BUILDING-RAT
 | A-7 | `scripts/bump-rattle.sh` and the bump procedure | S | A-1 |
 | A-8 | Verify and document the Mac path (OrbStack/UTM, native ports, GPL caveat) | S | A-2 |
 | A-9 | Owner chores: branch protection, lander secret, protected pins | S | A-1 |
+| A-37 | `cache-warm.yml`: scheduled, content-keyed cache saves on `main`; the gate only restores | S | A-RATTLE-BUILD |

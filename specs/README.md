@@ -28,16 +28,16 @@ and file them only after I approve them.
 | # | Spec | Status |
 |---|---|---|
 | 0001 | [Vision and scope](0001-vision.md) | Accepted |
-| 0002 | [Engine architecture](0002-architecture.md) | Draft |
-| 0003 | [Toolchain and CI](0003-toolchain-ci.md) | Draft |
-| 0004 | [Maths: fixed point and f32x8 lanes](0004-math.md) | Draft |
-| 0005 | [ECS, scenes and the app loop](0005-ecs-scene.md) | Draft |
-| 0006 | [Racer simulation](0006-sim-physics.md) | Draft |
-| 0007 | [Render command generation and audio mixing](0007-render-audio.md) | Draft |
-| 0008 | [Platform layer and GPU backend](0008-platform.md) | Draft |
-| 0009 | [Component schema, asset import and track files](0009-assets-schema.md) | Draft |
-| 0010 | [Agent interface: CLI, MCP server, diagnostics, Claude Code plugin](0010-agent-interface.md) | Draft |
-| 0011 | [Quality guardrails: presets, golden images, review](0011-quality-guardrails.md) | Draft |
-| 0012 | [Benchmarks and engine comparison](0012-benchmarks.md) | Draft |
-| 0013 | [Gilt Coast, the flagship racer](0013-game-racer.md) | Draft |
-| 0014 | [Showcase and Twitter/X launch](0014-showcase-launch.md) | Draft |
+| 0002 | [Engine architecture](0002-architecture.md) | Accepted |
+| 0003 | [Toolchain and CI](0003-toolchain-ci.md) | Accepted |
+| 0004 | [Maths: fixed point and f32x8 lanes](0004-math.md) | Accepted |
+| 0005 | [ECS, scenes and the app loop](0005-ecs-scene.md) | Accepted |
+| 0006 | [Racer simulation](0006-sim-physics.md) | Accepted |
+| 0007 | [Render command generation and audio mixing](0007-render-audio.md) | Accepted |
+| 0008 | [Platform layer and GPU backend](0008-platform.md) | Accepted |
+| 0009 | [Component schema, asset import and track files](0009-assets-schema.md) | Accepted |
+| 0010 | [Agent interface: CLI, MCP server, diagnostics, Claude Code plugin](0010-agent-interface.md) | Accepted |
+| 0011 | [Quality guardrails: presets, golden images, review](0011-quality-guardrails.md) | Accepted |
+| 0012 | [Benchmarks and engine comparison](0012-benchmarks.md) | Accepted |
+| 0013 | [Gilt Coast, the flagship racer](0013-game-racer.md) | Accepted |
+| 0014 | [Showcase and Twitter/X launch](0014-showcase-launch.md) | Accepted |

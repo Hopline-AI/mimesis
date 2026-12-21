@@ -1,9 +1,9 @@
 # 0006: Racer simulation: motorcycles, combat, traffic, rivals, laps
 
-- Status: Draft
+- Status: Accepted
 - Owner: @2002Bishwajeet
-- Epic: #TBD
-- Depends on: 0004, 0005, 0009, 0013
+- Epic: #46
+- Depends on: 0004, 0005, 0009 (0013 supplies the tuning values and is the game layer on top)
 
 ## Summary
 
@@ -23,7 +23,7 @@ The racer is the showcase (0001): it has to be fun, deterministic down to the bi
 | `sim_race` | `engine/sim/race/` | neighbour sort, contacts, melee, crash/respawn, traffic, progress, `step` | 1,000 |
 | `sim_ai` | `engine/sim/ai/` | racing line, target speeds, rival controller | 500 |
 
-Racer components live in `engine/sim/components.txt`, which `engine/schema/schema.list` includes (0009), so they get generated text, binary and hash codecs. 0013's `games/gilt_coast/src/{bike,collide,melee,ai,traffic,race}.rt` become thin schedule entries over these systems (see Open questions). All quantities are `Fx` (Q16.16; metres, seconds, m/s); `dt = 1/60`. Track space: `s` along the centreline, `d` lateral (+ right), from `engine/track`'s `Track` (0009: `sample_at`, `to_world`, `wrap_delta`, `lane_center`, curvature + for right turns).
+Racer components live in `engine/sim/components.txt`, which `engine/schema/schema.list` includes (0009), so they get generated text, binary and hash codecs. These are all the racer's simulation systems: 0013 is the game layer, and its `gc_game::step` calls `sim_race::step` without adding simulation systems of its own. All quantities are `Fx` (Q16.16; metres, seconds, m/s); `dt = 1/60`. Track space: `s` along the centreline, `d` lateral (+ right), from `engine/track`'s `Track` (0009: `sample_at`, `to_world`, `wrap_delta`, `lane_center`, curvature + for right turns).
 
 ### Motorcycle (`sim_bike`)
 
@@ -36,20 +36,20 @@ Racer components live in `engine/sim/components.txt`, which `engine/schema/schem
     pub mode: BikeMode, pub timer: u16, pub dist: Fxw,   // dist: total distance including laps
 }
 pub enum BikeMode { Grid, Riding, Drifting, Wheelie, Wobble, Crashing, Respawning, Finished }
-#[derive(Clone, Copy)] pub struct Controls { pub throttle: bool, pub brake: bool, pub steer: Fx /*[-1,1]*/, pub attack: Attack /*None|Auto|Left|Right*/ }
+#[derive(Clone, Copy)] pub struct Controls { pub throttle: Fx /*[0,1]*/, pub brake: Fx /*[0,1]*/, pub steer: Fx /*[-1,1]*/, pub attack: Attack /*None|Auto|Left|Right*/ }
 ```
-`BikeTuning` is a schema resource loaded from `games/gilt_coast/tuning.txt` (0013's path; `key = value` lines via `textio`; ranges in the schema; out of range is `MIM-S01xx`; hot reloaded, 0005). Defaults from 0013: `V_MAX 62 m/s`, `A_MAX 9 m/s²`, `BRAKE 14 m/s²`, `DRAG 0.0004 /m`, `TURN_K 1.4 rad/s`, `LEAN_RATE 4 /s`, `OFFROAD_VMAX 0.55` (factor), `GRIP_RATE 0.25`, `DRIFT_RATE 0.06` (per tick).
+`BikeTuning` is a schema resource loaded from `games/gilt_coast/tuning/bike.tuning` (0013's path; `key = value` lines via `textio`; ranges in the schema; out of range is `TUN0xx`; hot reloaded, 0005). Defaults from 0013: `V_MAX 62 m/s`, `A_MAX 9 m/s²`, `BRAKE 14 m/s²`, `DRAG 0.0004 /m`, `TURN_K 1.4 rad/s`, `LEAN_RATE 4 /s`, `OFFROAD_VMAX 0.55` (factor), `GRIP_RATE 0.25`, `DRIFT_RATE 0.06` (per tick).
 
-`bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike`, in this order:
-1. **Longitudinal**: `v_cap = V_MAX · (OFFROAD_VMAX if |d| > half_width else 1)`; `a = throttle · A_MAX · (1 − speed/v_cap)² − brake · BRAKE − DRAG · speed²`; above `v_cap` the bike decelerates at `BRAKE/2` towards it; `speed = clamp(speed + a·dt, 0, V_MAX)`.
+`bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike` is a short function that calls **one function per phase**, in this order. Each phase function (`longitudinal`, `lean_yaw`, `grip_drift`, `wheelie`, `kinematics`, `offroad`, `rails`) has its own `requires`/`ensures` over the fields it touches and **ends in a clamp** of those fields to their `BikeInRange` bounds, so each proof is a handful of bounded products and the clamp re-establishes the invariant cheaply; no declaration nears AnTT's step limit (0002 "keep functions small"). `throttle` and `brake` are analog (keyboard gives 0 or 1, a gamepad trigger anything between, 0005):
+1. **Longitudinal**: `v_cap = V_MAX · (OFFROAD_VMAX if |d| > half_width else 1)`; `a = throttle · A_MAX · (1 − speed/v_cap)² − brake · BRAKE − DRAG · speed²` (with `throttle`, `brake` in [0, 1]); above `v_cap` the bike decelerates at `BRAKE/2` towards it; `speed = clamp(speed + a·dt, 0, V_MAX)`.
 2. **Lean and yaw**: `lean` moves towards `c.steer` by at most `LEAN_RATE·dt`; `yaw_rate = TURN_K · lean / (1 + speed/20)` (0013's formula with lean as the smoothed steer), converted to BAM per tick by a constant.
-3. **Grip and drift**: Riding: `course` moves towards `heading` by `GRIP_RATE` of the difference per tick. If `brake && |steer| > 0.5 && speed > 20`, enter `Drifting`: `course` follows at `DRIFT_RATE`, yaw gain ×1.3, `speed −= 0.5 · |heading − course|` (radians) per tick; leave after 10 ticks under 4° of slip.
+3. **Grip and drift**: Riding: `course` moves towards `heading` by `GRIP_RATE` of the difference per tick. If `brake > 0.5 && |steer| > 0.5 && speed > 20`, enter `Drifting`: `course` follows at `DRIFT_RATE`, yaw gain ×1.3, `speed −= 0.5 · |heading − course|` (radians) per tick; leave after 10 ticks under 4° of slip.
 4. **Wheelie** (optional, B-44): throttle held from below 12 m/s for 30 ticks → `Wheelie` for up to 90 ticks, steering ×0.3, `A_MAX` +10 %; brake ends it. Render derives the pitch from `mode` and `timer`.
-5. **Track-space kinematics**: with `κ = curvature(s)`, `heading −= κ · ds` (the road turning under the bike, in BAM), `ds = speed · cos(course) · dt / (1 − κ·d)`, `d += (speed · sin(course) + v_lat) · dt`; `v_lat` decays ×0.9 per tick; `s` wraps on a loop and clamps at the ends otherwise; `dist += ds`. `|κ·d| ≤ 12/25 < 0.5` because radius ≥ 25 m (0009 `T0111`) and `|d| ≤ 12`, so the division is safe and bounded.
+5. **Track-space kinematics**: with `κ = curvature(s)`, `heading −= κ · ds` (the road turning under the bike, in BAM), `ds = speed · cos(course) · dt / (1 − κ·d)`, `d += (speed · sin(course) + v_lat) · dt`; `v_lat` decays ×0.9 per tick; `s` wraps on a loop and clamps at the ends otherwise; `dist += ds`. `|κ·d| ≤ 12/25 < 0.5` because radius ≥ 25 m (0009 `TRK011`) and `|d| ≤ 12`, so the division is safe and bounded.
 6. **Off-road**: past `half_width` the bike is on the shoulder or runoff: `Wobble` for as long as it stays there (steering ×0.6, visual shake).
 7. **Rails** (`constrain.rt`) at `|d| = half_width + shoulder` on a side whose barrier is `guardrail` or `wall`: `d` is clamped; if `|course| > 0.35 rad` (≈ 20°) or `speed > 30` → `Crashing` (0013); otherwise a glance: lateral velocity reflected with restitution 0.3, `speed −= 15 %`, 20 ticks `Wobble`. A `sea` side crashes on contact. A `none` side allows runoff to `|d| = 12`, then acts as a wall.
 
-**Range invariant** (`engine/sim/bike/specs/Bike.antt`, `BikeInRange b`): `0 ≤ speed ≤ V_MAX`, `|lean| ≤ 1`, `|d| ≤ 12`, `|v_lat| ≤ 16`, `0 ≤ s < 6000`, `0 ≤ dist < 6000 · 10` (≤ 9 laps), `timer ≤ 600`. `bike_step` **requires `BikeInRange b`, `TuningInRange t` and `TrackInRange track` (radius ≥ 25, length ≤ 6 km, half width + shoulder ≤ 10) and ensures `BikeInRange result`**; every intermediate is bounded from these, so no `Fx` operation in the step can overflow. Where carrying a bound is impractical the code uses `_sat` operations, each with a `sat: <why>` comment that review checks.
+**Range invariant** (`engine/sim/bike/specs/Bike.antt`, `BikeInRange b`): `0 ≤ speed ≤ V_MAX`, `|lean| ≤ 1`, `|d| ≤ 12`, `|v_lat| ≤ 16`, `0 ≤ s < 6000`, `0 ≤ dist < 6000 · 10` (≤ 9 laps), `timer ≤ 600`. `bike_step` **requires `BikeInRange b`, `TuningInRange t` and `TrackInRange track` (radius ≥ 25, length ≤ 6 km, half width + shoulder ≤ 11, the cap of 0009's grammar; runoff on a `none` side still ends at `|d| = 12`) and ensures `BikeInRange result`**; every intermediate is bounded from these, so no `Fx` operation in the step can overflow. `BikeInRange` for every bike, and the car and rider range invariants below, are part of the generated `World`'s model invariant (0009), so `Game::step` (0005), which can carry no `requires`, has them on entry and must re-establish them on exit. Where carrying a bound is impractical the code uses `_sat` operations, each with a `sat: <why>` comment that review checks.
 
 ### Contacts, combat, crashes (`sim_race`)
 
@@ -57,7 +57,7 @@ pub enum BikeMode { Grid, Riding, Drifting, Wheelie, Wobble, Crashing, Respawnin
 
 **Rider vs rider**: riders are capsules 0.45 m wide and 2.0 m long in `(s, d)` (0013). On overlap: separate along `d` by half the overlap each, exchange lateral velocity (equal mass, restitution 0.4) into `v_lat`, and if one is behind it loses `min(Δspeed, 4)` while the one ahead keeps its speed. No crash from rider contact (0013); a side impact above 3 m/s lateral gives both 30 ticks of `Wobble`.
 
-**Melee** (`melee.rt`, 0013's rules made exact). `Rider { balance: u8 /*0..100*/, strike_t: u8, strike_side: Side, strike_kind: Kind, cooldown: u8, invuln: u16 }`. A strike starts when `Controls.attack ≠ None`, `cooldown = 0` and the bike is `Riding`, `Drifting` or `Wobble`: it lasts 12 ticks and is active in ticks 4–7, then `cooldown = 30`. Side: `Left`/`Right` as given, or for `Auto` (0013's single attack key) the side of the nearest rival in reach at the start, right on a tie. Kind: `Punch` if the target's `s` is ahead of the attacker's shoulder (`Δs > 0.2`), else `Kick`. Reach: lateral gap 0.4–1.7 m and `|Δs| ≤ 1.2`. Resolution is **two-phase**: during active ticks each attacker selects at most one target (nearest `|Δs|`, then lower entity index) from the start-of-phase state and writes a `Hit { attacker, target, kind }` event (one hit per strike); then all hits apply, so mutual hits both land and entity order never matters. Effects: punch `balance −= 14`; kick `balance −= 20` and `v_lat += 3.0` away from the attacker, 20 ticks `Wobble`. At `balance = 0`, or knocked into a rail fast enough to crash, the target crashes. Balance regenerates 1 per 20 ticks. Targets with `invuln > 0` are skipped. Rivals strike by the same rules.
+**Melee** (`melee.rt`, 0013's rules made exact). `Rider { balance: u8 /*0..100*/, strike_t: u8, strike_side: Side, strike_kind: Kind, cooldown: u8, invuln: u16 }`. A strike starts when `Controls.attack ≠ None`, `cooldown = 0` and the bike is `Riding`, `Drifting` or `Wobble`: it lasts 12 ticks and is active in ticks 4–7, then `cooldown = 30`. Side: `Left`/`Right` as given, or for `Auto` (0013's single attack key) the side of the nearest rival in reach at the start, right on a tie, and with nobody in reach the side the bike leans towards (right when `lean = 0`); a whiff still costs the cooldown. Kind: `Punch` if the target's `s` is ahead of the attacker's shoulder (`Δs > 0.2`), else `Kick`. Reach: lateral gap 0.4–1.7 m and `|Δs| ≤ 1.2`. Resolution is **two-phase**: during active ticks each attacker selects at most one target (nearest `|Δs|`, then lower entity index) from the start-of-phase state and writes a `Hit { attacker, target, kind }` event (one hit per strike); then all hits apply, so mutual hits both land and entity order never matters. Effects: punch `balance −= 14`; kick `balance −= 20` and `v_lat += 3.0` away from the attacker, 20 ticks `Wobble`. At `balance = 0`, or knocked into a rail fast enough to crash, the target crashes. Balance regenerates 1 per 20 ticks. Targets with `invuln > 0` are skipped. Rivals strike by the same rules.
 
 **Rider vs car**: cars are boxes 4.4 × 1.9 m (0013). Rear-end or head-on contact with closing speed above 8 m/s crashes the rider; otherwise a bump (`speed = car speed − 1` behind, `v_lat ±2` from the side). Cars are not deflected; a bumped car brakes to a stop for 60 ticks, then resumes.
 
@@ -69,7 +69,7 @@ pub enum BikeMode { Grid, Riding, Drifting, Wheelie, Wobble, Crashing, Respawnin
 
 ### Rivals (`sim_ai`)
 
-At track load, per sample: the racing line `d*(s) = clamp(−K_LINE · κ_avg(s ± 40 m) · half_width, −(half_width − 1.2), half_width − 1.2)` then a 9-tap smoothing pass; target speed `v(s) = isqrt(A_LAT / |κ_avg|)` capped at `V_MAX` (0013's `√(a_lat·R)`), then a backward pass enforcing `v(s)² ≤ v(s+1)² + 2 · BRAKE_AI · 1 m` so rivals brake before corners. `AiDriver { skill: Fx /*0.85..1*/, aggression: Fx /*0..1*/, line_bias: Fx /*m*/, rng: Rng }` from 0013's `riders.txt`, with `rng = race_rng.fork(entity index)`. Per tick, producing `Controls`:
+At track load, per sample: the racing line `d*(s) = clamp(−K_LINE · κ_avg(s ± 40 m) · half_width, −(half_width − 1.2), half_width − 1.2)` then a 9-tap smoothing pass; target speed `v(s) = V_MAX` if `|κ_avg| · V_MAX² ≤ A_LAT` (straights, including `κ_avg = 0`, where dividing would fail or overflow), else `isqrt(A_LAT / |κ_avg|)` (0013's `√(a_lat·R)`; here `|κ_avg| > A_LAT / V_MAX²`, so the quotient is below `V_MAX²` and in range), then a backward pass enforcing `v(s)² ≤ v(s+1)² + 2 · BRAKE_AI · 1 m` so rivals brake before corners. `AiDriver { skill: Fx /*0.85..1*/, aggression: Fx /*0..1*/, line_bias: Fx /*m*/, rng: Rng }` from 0013's `riders.txt`, with `rng = race_rng.fork(entity index)`. Per tick, producing `Controls`:
 - **Steering**: lookahead `L = 8 + 0.6 · speed` m; target `d_t = d*(s + L) + line_bias + avoid`, where `avoid` moves to the freer lane when a car or slower rider occupies the target within 30 m (0013); desired course `atan2(d_t − d, L)`; `steer = clamp((desired − course) · K_STEER, −1, 1)`.
 - **Speed**: `v_t = v(s + 40 m) · skill · rubber`; throttle if `speed < v_t − 0.5`, brake if `speed > v_t + 2`.
 - **Rubber band**: `gap = dist(rival) − dist(player)`; `rubber = clamp(1 − gap / 500, 0.94, 1.06)` (0013's ±6 %). Off in Time Trial (no rivals there anyway).
@@ -81,14 +81,14 @@ At track load, per sample: the racing line `d*(s) = clamp(−K_LINE · κ_avg(s 
 
 ### The step
 
-`sim_race::step(w: &mut World, actions: &Actions, f: &Frame)` phase order, matching 0013's schedule (`input → race → ai → bike → traffic → collide → melee → crash`) and adding the bookkeeping 0005 needs:
+`sim_race::step(w: &mut World, actions: &Actions, f: &Frame)` phase order (0013's `gc_game::step` calls it between its `flow` and `camera` systems; `player_controls` maps the game's `Actions` to `Controls`, the `attack` action to `Attack::Auto`):
 `player_controls → race_clock → ai_controls → bike_dynamics → traffic_update → sort_by_s → rider_contacts → car_contacts → melee_select → melee_apply → crash_respawn → progress → triggers → transforms_from_track → events_swap`. `transforms_from_track` writes `Transform` from `to_world(s, d, 0)`, heading and lean, for render extract (0007) and the camera (0013).
 
-Leaderboards and ghosts: a run is its replay (0005; 0013 wraps it as race replay v1) whose header pins the track and tuning hashes; verification calls `run_headless` with this `step` and accepts the time only if every hash and the final `RaceProgress` match.
+Leaderboards and ghosts: a run is its replay (0005; 0013 wraps it as race replay v1) whose header pins the track and tuning hashes; verification calls `run_headless` with the game's `Game` impl (0013 `GcGame`, whose `step` calls this one) and accepts the time only if every hash and the final `RaceProgress` match.
 
 ## Verification
 
-- **Proved**: `bike_step` preserves `BikeInRange` (overflow freedom of the motorcycle model); car and rider updates keep their range invariants; every index in pair walks, pools and sample lookups is in bounds; each strike produces at most one `Hit`; the neighbour sort allocates nothing.
+- **Proved**: each phase function keeps its fields in range and `bike_step` preserves `BikeInRange` (overflow freedom of the motorcycle model); car and rider updates keep their range invariants; every index in pair walks, pools and sample lookups is in bounds; each strike produces at most one `Hit`; the neighbour sort allocates nothing.
 - **Property tests** (`bazel test //engine/sim/race:props`): 1,000 seeds × 600 ticks of random `Controls` on `engine/track/testdata/coast_loop.track`: ranges hold; no rider passes a rail; laps and `dist` never decrease; balance in `[0, 100]`; every crash is back to `Riding` within 151 ticks; a mirrored scenario gives the mirrored outcome; identical seeds give identical traffic.
 - **Replay hashes** (`bazel test //engine/sim/race:golden`): `engine/sim/testdata/golden_lap.replay` (a lap with a drift, a rail crash and a respawn), `golden_melee.replay` (punch and kick exchanges, including a mutual hit), `golden_traffic.replay` (dense traffic, a car crash) and `golden_ai.replay` (7 rivals, no input). Each pins hashes every 60 ticks. 0013's `tests/golden/racer/race1.replay` runs the full game schedule on top.
 - **Zero allocation**: the 0005 allocation test over 1,000 ticks of `golden_lap`.
@@ -96,20 +96,18 @@ Leaderboards and ghosts: a run is its replay (0005; 0013 wraps it as race replay
 
 ## Non-goals
 
-General rigid bodies, 3D collision meshes, jumps and airtime (0013 accepts track-relative physics), bike damage, weapons and pickups, police, netcode, lane-changing traffic, branching roads, collision with props (props stand outside the rails), the road mesh (0013's `engine/track/mesh.rt`).
+General rigid bodies, 3D collision meshes, jumps and airtime (0013 accepts track-relative physics), bike damage, weapons and pickups, police, netcode, lane-changing traffic, branching roads, collision with props (props stand outside the rails), the road mesh (0009's `engine/track/mesh.rt`).
 
 ## Open questions
 
-- **Ownership overlap with 0013.** 0013 plans the same systems as game files and issues (bike model, collisions, melee, rival AI, traffic, race flow); this spec puts them in `engine/sim`. When the backlogs are merged, keep one set: proposed, B-40 to B-51 implement the systems and 0013's issues shrink to wiring, camera, HUD, menus and content.
-- **Attack input.** The settled direction says arrow keys only; 0013 adds one attack key (`Space`/`Z`) with automatic side. `Controls.attack` supports both (`Auto`, or `Left`/`Right` from an arrows-only double tap, 0005); the owner picks the shipped binding in `input.actions`.
-- Feel tuning needs play-testing; every constant above is in `tuning.txt`, so this does not block code. Whether wheelie ships (B-44 can be dropped).
+- Feel tuning needs play-testing; every constant above is in `bike.tuning`, so this does not block code. Whether wheelie ships (B-44 can be dropped).
 
 ## Issues
 
 | Key | Title | Size | Depends on |
 |---|---|---|---|
 | B-40 | Racer components, `BikeTuning` resource and tuning file | M | B-28, B-29 |
-| B-41 | `sim_bike`: longitudinal, lean, yaw, track-space kinematics, range invariant | L | B-38, B-40 |
+| B-41 | `sim_bike`: per-phase functions (longitudinal, lean, yaw, track-space kinematics), each with range `ensures` and a closing clamp | L | B-38, B-40 |
 | B-42 | Off-road and rail constraint | M | B-41 |
 | B-43 | Drift | S | B-41 |
 | B-44 | Wheelie (optional) | S | B-41 |

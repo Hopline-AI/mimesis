@@ -40,6 +40,7 @@ You need a Rattle toolchain to build anything: [docs/BUILDING-RATTLE.md](docs/BU
 - **Third-party code lives in `third_party/<owner>__<repo>/` as a git submodule** (`git submodule add <url> third_party/<owner>__<repo>`, then pin the commit). Run `git submodule update --init --recursive` after cloning. Changes to upstream code go upstream or into a mimesis crate that wraps it, never into the submodule.
 - **Run `scripts/ci-local.sh` before pushing** (or install it as a pre-push hook with `--install`). It runs the same gate, main-sync and diff-guard steps as CI.
 - **Specs change only in owner PRs.** If an issue conflicts with its spec, stop and report; don't edit `specs/` on a harness branch.
+- **Every new source file starts with the licence header**: `Copyright 2026 Hopline Private Limited` and `SPDX-License-Identifier: AGPL-3.0-or-later`, as comments in the file's syntax. Ported files keep their original header and add `Modified by Hopline Private Limited`.
 - **No AI attribution** in commits or PRs: no `Co-Authored-By`, no "Generated with" lines, no session links.
 - Don't edit `.claude/skills/rattle` or `.claude/skills/antt`; they are synced from upstream by `scripts/sync-rattle-skills.sh`.
 

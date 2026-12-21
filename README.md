@@ -68,6 +68,6 @@ docs/       guides, research, decisions
 
 ## Licence
 
-[AGPL-3.0](LICENSE). Third-party material is listed in [NOTICE](NOTICE).
+Copyright © 2026 Hopline Private Limited. Licensed under the [GNU AGPL-3.0](LICENSE); third-party material is listed in [NOTICE](NOTICE).
 
 Banner: Rembrandt, Aristotle with a Bust of Homer (1653), The Metropolitan Museum of Art, public domain (Open Access).

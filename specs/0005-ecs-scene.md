@@ -1,9 +1,9 @@
 # 0005: ECS, scenes and the app loop
 
-- Status: Draft
+- Status: Accepted
 - Owner: @2002Bishwajeet
-- Epic: #TBD
-- Depends on: 0002, 0004, 0009, 0010
+- Epic: #45
+- Depends on: 0002, 0004, 0009 (generated `World` and `engine/diag`; 0009 in turn builds on this spec's `ecs` and `textio` at issue level)
 
 ## Summary
 
@@ -49,7 +49,7 @@ impl<T: Copy> SparseSet<T> {
     pub fn clear(&mut self);
 }
 ```
-**`dense` is kept sorted by `Entity.index`.** Insert finds the slot by binary search and shifts the tail right (O(n) worst case, at spawn time only); remove shifts left and patches `sparse` for the moved tail. Iteration `for i in 0..set.len()` therefore visits entities in ascending index, as 0002 requires, and the column contents depend only on the set of (entity, value) pairs, never on history. Proved invariant: `sparse[owners[i].index] ≡ i` for all `i < len`, every non-`NONE` sparse entry `< len` and points back, `owners` strictly ascending by index, `length dense = length owners ≤ cap`. All storage is reserved in `with_capacity`; `insert` within capacity never allocates (checked by the allocation test, since `Vec::push` has no "no realloc" contract). Generic code is compiled once with runtime layout (docs/rattle-for-engines.md §1); B-16 measures the cost with `o3`/`whole_program` and the bench spec tracks it.
+**Swap-remove, unsorted.** Insert appends to `dense`/`owners` and sets `sparse[e.index]` (O(1)); remove moves the last element into the hole and patches its one `sparse` entry (O(1)). Iteration `for i in 0..set.len()` visits entities in dense order, which is a deterministic function of the sequence of inserts and removes, so the same replay gives the same order on every machine (0002). Snapshots record each set in dense order and `decode` re-inserts in that order (below), so a decoded world iterates exactly as the original did; only the canonical scene writer sorts (by entity index). Sorting dense columns would add an O(n) shift to every spawn and a quantified "strictly ascending" invariant across the shift loops to the proof, for no determinism gain. Proved invariant: `sparse[owners[i].index] ≡ i` for all `i < len`, every non-`NONE` sparse entry `< len` and points back, `owners` has no two entries with the same index, `length dense = length owners ≤ cap`. All storage is reserved in `with_capacity`; `insert` within capacity never allocates (checked by the allocation test, since `Vec::push` has no "no realloc" contract). Generic code is compiled once with runtime layout (docs/rattle-for-engines.md §1); the bench spec (0012) measures and tracks that cost with `o3`/`whole_program`.
 
 **Joins** are explicit loops over the smallest set with `index_of` lookups into the others. **Systems are plain functions over the sets they touch**, e.g. `fn integrate(pos: &mut SparseSet<Transform>, vel: &SparseSet<Velocity>, f: &Frame)`. The read/write set is the signature, disjoint field borrows of `World` are provable, and an agent can read data flow from the signature. This refines 0002's `fn(&mut World, &Frame)`: the *schedule* entries have that type, and each is a two-line wrapper calling one system with `&mut w.transform, &w.velocity`.
 
@@ -57,13 +57,15 @@ impl<T: Copy> SparseSet<T> {
 
 **Frame and schedule** (`src/frame.rt`): `Frame { tick: u64, dt: Fx /* 1/60 s, raw 1092 */ }` and `pub const TICK_HZ: u32 = 60`. A game's schedule is one function `pub fn step(w: &mut World, input: &Actions, f: &Frame)` that calls its systems in the fixed phase order of 0002: actions → gameplay → physics → transforms → events-swap. No `dyn`, no registration, no parallelism.
 
-**Errors**: `enum EcsError { Full, Stale, CapacityTooLarge, Alloc }`; each maps to a `MIM-E05xx` code in 0010's registry (`tools/diag/codes.txt`; ranges in 0009).
+**Errors**: `enum EcsError { Full, Stale, CapacityTooLarge, Alloc }`; each maps to an `ECS0xx` code in the registry `engine/diag/codes.txt` (0009).
 
 ### `engine/textio` (`//engine/textio:textio`)
 
 Shared by scene, prefab, input map, replay, tuning and track files. `Lexer::new(text: &[u8])`, `next_line() -> Option<Line>` (skips blank lines and `#` comments, records 1-based line number), and on a `Line`: `ident()`, `keyword(&[u8])`, `int_i64()`, `uint_u64()`, `hex_u64()` (`0x` prefix), `fx()`, `fxw()`, `string()` (double quotes, escapes `\"` `\\` `\n` only, max 255 bytes), `vec3()` = `(fx, fx, fx)`, `key_value() -> (ident, rest)`, `end()`. Errors carry `(line, col, TextErr)`. Writers: `write_fx(out: &mut Vec<u8>, x: Fx)`, `write_fxw`, `write_int`, `write_string`, `write_vec3`.
 
-**Decimal ↔ `Fx`**: parsing reads an optional `-`, digits, optional `.` and up to 9 fraction digits, and rounds to the nearest raw value (half away from zero), rejecting out-of-range with `TextErr::Range`. Writing prints the **shortest decimal with at most 5 fraction digits** that parses back to the same raw value (5 digits suffice: the decimal step 10^-5 is below half the `Fx` step 2^-16 ≈ 1.53·10^-5), with trailing zeros and a bare `.` trimmed: `1`, `-0.5`, `3.14159`. So `parse(write(x)) ≡ x` for every `Fx`, which B-12 tests exhaustively over all 65,536 fractions at integer parts 0, -1, 1, 32767, -32768 and on 10^6 random values.
+**Decimal ↔ `Fx`**: the strict mode (every engine text format: scenes, prefabs, tuning, tracks, presets) reads an optional `-`, digits, optional `.` and up to 9 fraction digits, and rounds to the nearest raw value (half away from zero), rejecting out-of-range with `TextErr::Range`. Writing prints the **shortest decimal with at most 5 fraction digits** that parses back to the same raw value (5 digits suffice: the decimal step 10^-5 is below half the `Fx` step 2^-16 ≈ 1.53·10^-5), with trailing zeros and a bare `.` trimmed: `1`, `-0.5`, `3.14159`. So `parse(write(x)) ≡ x` for every `Fx`, which B-12 tests exhaustively over all 65,536 fractions at integer parts 0, -1, 1, 32767, -32768 and on 10^6 random values.
+
+**Import mode** (`fx_import()`, `fxw_import()`, used only by the OBJ and glTF importers, 0009): also accepts a leading `+`, any number of fraction digits and an exponent `[eE][+-]?digits` (|exponent| ≤ 400), because real exporters write numbers like `0.7071067690849304` and `-4.371138828673793e-08`. It converts **exactly**: the digits become a big integer `m` (in a fixed `[u64; 24]` limb array, no allocation) and the value `m·10^e` is rounded to the nearest `Fxw` raw value (half away from zero) by integer multiplication and division; values whose magnitude rounds to zero give `0`, out of range gives `TextErr::Range`. Proved: total, no overflow; tested against `engine/textio/tests/import_vectors.txt` (2,000 strings with exact results computed offline by Python's `fractions.Fraction`).
 
 ### `engine/scene` (`//engine/scene:scene`)
 
@@ -103,9 +105,9 @@ entity cam parent player
   Transform pos=(0,2.5,6) rot=(0,0,0,1)
   Camera fov=60deg near=0.1 far=900
 ```
-Fields omitted take the schema default; unknown components or fields, duplicate names, a forward `parent` reference and out-of-range values are diagnostics (`MIM-E01xx`, 0010's `Diagnostic` with file, line, column and a suggested fix). Quaternions are written `(x,y,z,w)` via a 4-tuple form of `vec3` (`quat` literal). **Canonical writer**: entities in ascending entity index, components in schema order, fields in schema order, fields equal to the default omitted, numbers via `write_fx`. `write(read(write(w))) ≡ write(w)` byte for byte.
+Fields omitted take the schema default; unknown components or fields, duplicate names, a forward `parent` reference and out-of-range values are diagnostics (`SCN0xx`, 0009's `engine/diag` `Diagnostic` with file, line, column and a suggested fix). Quaternions are written `(x,y,z,w)` via a 4-tuple form of `vec3` (`quat` literal). **Canonical writer**: entities in ascending entity index, components in schema order, fields in schema order, fields equal to the default omitted, numbers via `write_fx`. `write(read(write(w))) ≡ write(w)` byte for byte.
 
-**Prefabs**: a prefab is a `.scene` file whose first entity is its root. `entity rival_1 from "prefabs/bike_rider.scene"` instantiates it: the root takes the name `rival_1`, other prefab entities become `rival_1/<name>` parented as in the prefab, and component lines under the instance line override (field by field) the root's components. Nesting depth ≤ 4; a cycle is a `MIM-E01xx` error. Paths are relative to the scene file and must stay inside the game's directory.
+**Prefabs**: a prefab is a `.scene` file whose first entity is its root. `entity rival_1 from "prefabs/bike_rider.scene"` instantiates it: the root takes the name `rival_1`, other prefab entities become `rival_1/<name>` parented as in the prefab, and component lines under the instance line override (field by field) the root's components. Nesting depth ≤ 4; a cycle is an `SCN0xx` error. Paths are relative to the scene file and must stay inside the game's directory.
 
 **Generic part vs generated part.** `src/doc.rt` parses into a `SceneDoc { capacities, entities: Vec<EntityDoc { name, parent, prefab, comps: Vec<CompLine { name, fields: Vec<(Ident, RawValue)> }> }> }` with no knowledge of components. The generated `scene_io.rt` (0009) maps `CompLine`s to typed components and back. `scene::load(text, fs) -> Result<World, Vec<Diagnostic>>` and `scene::save(&World) -> Vec<u8>` glue the two.
 
@@ -113,18 +115,18 @@ Fields omitted take the schema default; unknown components or fields, duplicate 
 ```
 magic "MSNP" | version u16 = 1 | flags u16 = 0 | schema_hash u64 | tick u64 | rng: 4 × u64
 entities: cap u32 | gens: cap × u32 | alive bitmap: ceil(cap/8) bytes
-per non-derived component set, in schema order: comp_id u16 | count u32 | count × (index u32, generation u32, fields per schema codec)
+per non-derived component set, in schema order: comp_id u16 | count u32 | count × (index u32, generation u32, fields per schema codec)   (in dense order; decode re-inserts in this order, so iteration order survives a round trip)
 per resource, in schema order: res_id u16 | fields
 per event type, in schema order: event_id u16 | dropped u32 | count u32 | count × fields   (the `prev` buffer; `cur` is empty between ticks)
 crc32 u32 (of all preceding bytes)
 ```
-`encode(&World, out: &mut Vec<u8>)` and `decode(&[u8]) -> Result<World, SnapErr>`. Hierarchy and `GlobalTransform` are rebuilt after decode. Errors are `MIM-E02xx`; a schema-hash mismatch is its own code, so an agent knows to regenerate rather than debug.
+`encode(&World, out: &mut Vec<u8>)` and `decode(&[u8]) -> Result<World, SnapErr>`. Hierarchy and `GlobalTransform` are rebuilt after decode. Errors are `SNP0xx`; a schema-hash mismatch is its own code, so an agent knows to regenerate rather than debug.
 
 ### `engine/app` (`//engine/app:app`)
 
 **Stepper** (`src/stepper.rt`): `Stepper { acc_ns: u64 }`, `advance(&mut self, elapsed_ns: u64) -> (u32, Fx)` returning the number of ticks (≤ `MAX_STEPS = 5`; excess time is dropped, which is fine because input is recorded per tick, not per frame) and the interpolation `alpha` in `[0, ONE)`. Proved bounds. `TICK_NS = 16_666_667` with a remainder carried so 60 ticks = exactly 1 s over 3 ticks (16,666,667 + 16,666,666 + 16,666,667).
 
-**Input** (`src/input.rt`): `InputFrame { keys: u16 }` with bits `UP=1, DOWN=2, LEFT=4, RIGHT=8, SPACE=16, Z=32, RETURN=64, ESCAPE=128` (bits 8–15 reserved). The app builds one `InputFrame` per tick from the shim's key events (0008 `KEY_DOWN`/`KEY_UP`, unmapped keys dropped); headless runs read it from a replay. `Actions { held: u32, pressed: u32, released: u32 }`, one bit per action. The input map file (`input.actions`, the name 0013 uses):
+**Input** (`src/input.rt`): `InputFrame { keys: u16, steer: i8, throttle: u8, brake: u8 }`. `keys` has bits `UP=1, DOWN=2, LEFT=4, RIGHT=8, SPACE=16, Z=32, RETURN=64, ESCAPE=128` (bits 8–15 reserved). The analog fields come from the first gamepad (0008 `PAD_AXIS`): `steer` is the left stick X quantised to −127..127 with a dead zone of 8,000 (of 32,767) and `throttle`/`brake` are the right/left triggers quantised to 0..255; the D-pad and face buttons map onto `keys`. The quantisation happens in the app **before** the step, so the step only ever sees these integers, and they are recorded in replays and fed to `state_hash` through the world. The app builds one `InputFrame` per tick from the shim's events (0008 `KEY_DOWN`/`KEY_UP`, unmapped keys dropped). A key that goes down and up again between two ticks is **latched**: the next tick sees it held for one tick, so taps shorter than a frame are never lost. Headless runs read frames from a replay. `Actions { held: u32, pressed: u32, released: u32 }`, one bit per action. The input map file (`games/<g>/input.actions`, 0013; errors are `INP0xx`):
 
 ```ebnf
 file    = "mimesis-input 1" , NL , { ( "action" , SP , ident , SP , gesture | comment | blank ) , NL } ;
@@ -132,32 +134,43 @@ gesture = "hold" , SP , binds | "tap" , SP , binds | "double_tap" , SP , binds ,
 binds   = keys , { "|" , keys } ;  keys = key , { "+" , key } ;   (* "|" = alternatives, "+" = chord *)
 key     = "Up" | "Down" | "Left" | "Right" | "Space" | "Z" | "Return" | "Escape" ;
 ```
-e.g. `action throttle hold Up`, `action attack tap Space|Z` (0013's single attack key), or, for an arrows-only layout, `action attack_left double_tap Left within 12`. ≤ 32 actions. `InputMapper::update(&mut self, f: InputFrame) -> Actions` runs **inside the step** from the recorded raw keys, so gestures are deterministic and replays record only keys.
+e.g. `action throttle hold Up`, `action attack tap Space|Return` (0013's single attack key), or, for an arrows-only layout, `action attack_left double_tap Left within 12`. ≤ 32 actions. `InputMapper::update(&mut self, f: InputFrame) -> Actions` runs **inside the step** from the recorded raw frames, so gestures are deterministic and replays record only raw input. `Actions` also carries the analog values as fixed point: `steer: Fx` (`steer / 127`, in [−1, 1]), `throttle: Fx` and `brake: Fx` (`/ 255`, in [0, 1]); a held digital key overrides them with ±1 or 1.
 
 **Replay** (`.replay`, text):
 ```ebnf
 file   = "mimesis-replay 1" , NL , meta , { run | hash | comment } ;
-meta   = "schema" , SP , hex , NL , "scene" , SP , string , SP , hex , NL , { "data" , SP , string , SP , hex , NL } ,
+meta   = "engine" , SP , hex40 , SP , hex , NL ,                  (* git commit and FNV-1a 64 of the stripped image of the binary that recorded it *)
+         "schema" , SP , hex , NL , "scene" , SP , string , SP , hex , NL , { "data" , SP , string , SP , hex , NL } ,
          "seed" , SP , uint , NL , "ticks" , SP , uint , NL ;
-run    = "k" , SP , uint , SP , keyset , NL ;          (* uint ticks with this key set; keyset "-" = none, else letters U D L R S Z N Q (Space, Z, Return, Escape) *)
+run    = "k" , SP , uint , SP , keyset , [ SP , analog ] , NL ; (* uint ticks with this input; keyset "-" = none, else letters U D L R S Z N Q (Space, Z, Return, Escape) *)
+analog = "a" , int , "," , uint , "," , uint ;                 (* steer -127..127, throttle 0..255, brake 0..255; absent = 0,0,0 *)
 hash   = "h" , SP , uint , SP , hex , NL ;             (* state_hash after tick n *)
 ```
-`scene` and `data` lines pin the FNV-1a 64 of the scene, track, tuning and input-map bytes, so a replay never runs against different data silently (`MIM-E03xx`). Runs sum to `ticks`. The recorder writes an `h` line every 60 ticks and at the last tick (0010's `replay_hash` reports every tenth of them). `Recorder::push(InputFrame)`, `Recorder::finish() -> Vec<u8>`, `Player::next() -> Option<InputFrame>`, and `verify(replay, load_fn, step_fn) -> VerifyReport { first_mismatch: Option<(u64, u64, u64)> }` (tick, expected, actual).
+`scene` and `data` lines pin the FNV-1a 64 of the scene, track, tuning and input-map bytes, so a replay never runs against different data silently (`RPL0xx`). The `engine` line names the build that recorded it: verification runs the same commit's binary (the leaderboard downloads that release, 0013), and a mismatch is its own `RPL` warning so an agent knows to rebuild rather than debug. Runs sum to `ticks`. The recorder writes an `h` line every 60 ticks and at the last tick (0010's `replay_hash` reports every tenth of them). `Recorder::push(InputFrame)`, `Recorder::finish() -> Vec<u8>`, `Player::next() -> Option<InputFrame>`, and `verify(replay, load_fn, step_fn) -> VerifyReport { first_mismatch: Option<(u64, u64, u64)> }` (tick, expected, actual).
 
-**state_hash**: generated `world_hash(&World, &mut Hasher)` (0009) feeds tick, RNG state, entity generations and alive bits, every non-derived set (index, generation, fields) in order, every resource, and each `Events` `dropped` counter. `state_hash(&World) -> u64`. Allocation-free and total.
+**state_hash**: generated `world_hash(&World, &mut WordHasher)` (0009; `WordHasher` is 0004's one-multiply-per-`u64` hash) feeds tick, RNG state, entity generations and alive bits, every non-derived set (index, generation, fields, one word per field) in dense order, every resource, and each `Events` `dropped` counter. `state_hash(&World) -> u64`. Allocation-free and total. It runs every 60 ticks (the replay `h` lines) and on demand (MCP `sim_step`, tests), never every tick, so it stays out of the 1 ms tick budget.
 
-**Headless run** (`src/run.rt`): `run_headless(world: &mut World, replay: &mut Player, step: fn(&mut World, &Actions, &Frame), ticks: u64, on_tick: ..)` with no clock; this is what tests, the CLI (0010) and leaderboard re-simulation (0006) call. The real-time loop (`run_realtime`, unconfined: `Instant::now`, `Stepper`, shim poll and present) lives here too but is wired to a window in 0008/0010.
+**Headless run** (`src/run.rt`): a game is a type implementing
+
+```rattle
+pub trait Game {
+    fn step(&mut self, w: &mut World, input: &Actions, f: &Frame);   // no requires: every invariant step needs is part of World's model invariant
+}
+pub fn run_headless<G: Game, F: FnMut(u64, &World) + Unconditional>(game: &mut G, world: &mut World, replay: &mut Player, ticks: u64, on_tick: F);
+```
+
+with no clock. A plain `fn` pointer can't carry a `requires`, and calling a closure leaves a goal for its `requires` unless it is `Unconditional` (Rattle GUIDE "Other features"), so `run_headless` is generic over `G: Game` (compiled once, verified once for all games) and the invariants `step` relies on (range invariants of bikes, cars and riders, 0006) live in the generated `World`'s model invariant, which `step` must re-establish. This is what tests, the CLI (0010) and leaderboard re-simulation (0006) call. The real-time loop (`run_realtime`, unconfined: `Instant::now`, `Stepper`, shim poll and present) lives here too but is wired to a window in 0008/0010.
 
 **Golden replay**: `engine/app/testdata/golden.scene` (≈ 200 entities with `Transform`, `Velocity`, a parent chain and spawn/despawn churn driven by `Rng`) plus `golden.replay` (1,200 ticks). `bazel test //engine/app:golden_replay` replays it and requires every `h` line to match. Regenerating is a deliberate act: `bazel run //engine/app:golden_record -- engine/app/testdata/golden.replay`, and the PR must say why the hashes moved. 0006 adds racer goldens on the same machinery.
 
-**Zero allocation**: `bazel test //engine/app:no_alloc_step` installs a counting `#[global_allocator]`, loads the golden scene, then runs 1,000 ticks and requires the allocation count to be unchanged across them.
+**Zero allocation**: `bazel test //engine/app:no_alloc_step` installs a counting `#[global_allocator]`, loads the golden scene, then runs 1,000 ticks and requires the allocation count to be unchanged across them. The same allocator (`engine/app/alloc_count`, wrapping Rattle's default `Heap`, total and syscall-free as `library/std/README.md` requires of a `#[global_allocator]`, with `("", fallible_allocations)` in its `specs/Allows.antt`) also keeps the **high-water mark** of live bytes; `mimesis headless --heap-report` prints it, and that is the `memory.engine_heap_peak_kb` budget (0001, 0012).
 
 **Data hot reload** (`src/reload.rt`): an unconfined `Watcher` over `inotify_init1`/`inotify_add_watch`/non-blocking `read` from `std::os::linux` watches the scene, prefab, input-map, tuning and track files. On change, at the next tick boundary: re-parse; on failure, print the diagnostics as JSON lines and keep the old data; on success, tuning and input map are swapped in place, while a scene, prefab or track change rebuilds the world from the new file and re-runs the recorded inputs from tick 0 to the current tick (determinism makes this "hot reload with state kept", 0002). The decision logic `plan_reload(kind: FileKind) -> ReloadPlan` is pure and tested; only the watcher is unconfined.
 
 ## Verification
 
-- **Proved**: `Entities` and `SparseSet` invariants (sorted owners, sparse/dense back-pointers, counts); no overflow or out-of-bounds anywhere in `ecs`, `textio`, `scene`, `app`; `Stepper` bounds; `set_parent` never creates a cycle (ensures: following `Parent` from `child` reaches a root within 16 steps); snapshot round trip `decode(encode(w)) ≡ Ok(w)` for each generated component codec (0009) and for the container (header, entity table, CRC).
-- **Tested**: whole-world snapshot round trip and scene text round trip as property tests over 500 random worlds built from `Rng` (`bazel test //engine/scene:roundtrip`); prefab override cases; every `MIM-E01xx`–`E04xx` diagnostic has a failing fixture in `testdata/bad/`; `Fx` decimal round trip; golden replay; zero allocation; gesture detection tables.
+- **Proved**: `Entities` and `SparseSet` invariants (unique owners, sparse/dense back-pointers, counts); no overflow or out-of-bounds anywhere in `ecs`, `textio`, `scene`, `app`; `Stepper` bounds; `set_parent` never creates a cycle (ensures: following `Parent` from `child` reaches a root within 16 steps); snapshot round trip `decode(encode(w)) ≡ Ok(w)` for each generated component codec (0009) and for the container (header, entity table, CRC).
+- **Tested**: whole-world snapshot round trip and scene text round trip as property tests over 500 random worlds built from `Rng` (`bazel test //engine/scene:roundtrip`); prefab override cases; every `SCN`, `SNP`, `RPL` and `INP` diagnostic has a failing fixture in `testdata/bad/`; `Fx` decimal round trip; import-mode vectors; snapshot round trip after spawn/despawn churn preserves dense iteration order (the next 600 ticks hash the same with and without a save/load in the middle); latched taps; analog quantisation table; golden replay; zero allocation; gesture detection tables.
 - **Benchmarked** (bench spec): `SparseSet` insert/remove/iterate at 10k entities and the generic-code overhead.
 - Unproved: nothing. The watcher and real-time loop are unconfined (no contract), not unproved.
 
@@ -177,15 +190,18 @@ Archetypes, automatic parallel scheduling, `dyn` systems, change detection, rela
 |---|---|---|---|
 | B-12 | `engine/textio`: line lexer and exact decimal ↔ `Fx` | M | B-1 |
 | B-13 | `engine/ecs`: `Entity` and `Entities`, ported from rattle-seeds `slab_pool` | M | A-RATTLE-BUILD |
-| B-14 | `SparseSet<T>` with sorted dense columns and proved invariant | L | B-13 |
+| B-14 | `SparseSet<T>` with swap-remove dense columns and proved invariant | M | B-13 |
 | B-15 | `Events<T>`, `Frame`, schedule convention | S | B-13 |
 | B-16 | Allocation-counting test harness for the step | S | B-14, B-15 |
 | B-17 | Transform hierarchy and propagation | M | B-5, B-27 |
-| B-18 | Scene text parser and canonical writer (`SceneDoc`) | M | B-12, C-20 |
+| B-18 | Scene text parser and canonical writer (`SceneDoc`) | M | B-12, B-DIAG |
 | B-19 | Scene load/save over generated codecs, prefabs | M | B-17, B-18, B-28 |
 | B-20 | Binary snapshot container | M | B-29, B-6 |
-| B-21 | `engine/app`: `Stepper` and headless run loop | S | B-15, B-27 |
-| B-22 | Input frames, input map file, gesture detection | M | B-21, C-20 |
-| B-23 | Text replay record, playback and verify | M | B-20, B-22 |
+| B-21 | `engine/app`: `Stepper`, the `Game` trait and the headless run loop | S | B-15, B-27 |
+| B-22 | Input frames (keys, latched taps, quantised analog), input map file, gesture detection | M | B-21, B-DIAG |
+| B-23 | Text replay record, playback and verify (with `engine` line and analog runs) | M | B-20, B-22 |
 | B-24 | Golden replay and zero-allocation tests in CI | M | B-16, B-19, B-23 |
 | B-25 | Data hot reload | M | B-24 |
+| B-54 | `textio` import mode: exponents, unlimited fraction digits, exact rounding | M | B-12, A-RATTLE-BUILD |
+| B-55 | Gate lint: no `HashMap`/`HashSet` in simulation crates | S | none |
+| B-56 | Heap high-water mark in the counting allocator and the `memory.engine_heap_peak_kb` measurement | S | B-16, A-31, A-RATTLE-BUILD |

@@ -7,7 +7,7 @@
 
 ## Summary
 
-mimesis is an experimental 3D game engine written in Rattle, designed so that AI agents can build good games with it quickly, and so that the result is faster, smaller and safer than what mainstream engines produce. It is a research proof of concept that we compare openly against Godot, Unity, Unreal and Bevy.
+mimesis is an experimental 3D game engine written in Rattle, designed so that AI agents can build good games with it quickly, and so that the result is faster, smaller and safer than what mainstream engines produce. It is a research proof of concept that we compare openly against Godot, Bevy and raylib, and Unity where its licence allows (0012).
 
 ## Motivation
 
@@ -33,9 +33,9 @@ Budgets are enforced by the gate (`bench/budgets.toml`), not promised in a READM
 
 | Metric | Target |
 |---|---|
-| Release binary (stripped) | < 2 MB |
-| Startup to first frame | < 50 ms |
-| Resident memory, MVP scene | < 32 MB |
+| Release binary (image stripped before `rattle link`; size of the joined file, excluding the bundled `libSDL3.so.0`) | < 2 MB |
+| Startup: `main` to the first `plat_gpu_submit`, excluding `plat_init` (GPU device and pipeline creation are reported separately) | < 50 ms |
+| Engine heap peak, MVP race (counting allocator; process RSS, which includes the GPU driver, is reported, not budgeted) | < 32 MB |
 | Simulation tick, 10k entities | < 1 ms on one core |
 | Incremental rebuild after a one-line change | < 2 s (`.dev` target) |
 
