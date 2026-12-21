@@ -26,7 +26,8 @@ You need a Rattle toolchain to build anything: [docs/BUILDING-RATTLE.md](docs/BU
 | `games/` | Games built on the engine, including the MVP demo |
 | `bench/` | The benchmark harness and the same game in other engines for comparison |
 | `docs/` | Guides, research, and `docs/decisions/` (ADRs) |
-| `scripts/` | `gate.sh` (definition of done), toolchain helpers |
+| `scripts/` | `gate.sh` (definition of done), `ci-local.sh` (the CI job, locally), toolchain helpers |
+| `third_party/` | Upstream Rattle projects as git submodules, pinned to a commit. Read and build on them; don't edit them in place |
 
 ## Rules
 
@@ -35,7 +36,9 @@ You need a Rattle toolchain to build anything: [docs/BUILDING-RATTLE.md](docs/BU
 - **Deterministic simulation.** Simulation code uses fixed-point integers, never `f32`/`f64`. Floats and SIMD are allowed in rendering only.
 - **Agents first.** Every engine feature is reachable headless through the CLI/MCP, emits JSON diagnostics, and is testable without a window. A feature that only works with a human at a screen is not done.
 - **Budgets are tests.** Binary size, startup time, frame time and memory budgets live in `bench/budgets.toml`; a PR that exceeds one fails the gate.
-- **Port before you invent.** Check [docs/prior-art.md](docs/prior-art.md). Vendored code keeps its licence header and gets a line in `NOTICE`; only AGPL-3.0-compatible licences.
+- **Port before you invent.** Check [docs/prior-art.md](docs/prior-art.md) and `third_party/`. Ported or vendored code keeps its licence header and gets a line in `NOTICE` naming the source repo and commit.
+- **Third-party code lives in `third_party/<owner>__<repo>/` as a git submodule** (`git submodule add <url> third_party/<owner>__<repo>`, then pin the commit). Run `git submodule update --init --recursive` after cloning. Changes to upstream code go upstream or into a mimesis crate that wraps it, never into the submodule.
+- **Run `scripts/ci-local.sh` before pushing** (or install it as a pre-push hook with `--install`). It runs the same gate, main-sync and diff-guard steps as CI.
 - **Specs change only in owner PRs.** If an issue conflicts with its spec, stop and report; don't edit `specs/` on a harness branch.
 - **No AI attribution** in commits or PRs: no `Co-Authored-By`, no "Generated with" lines, no session links.
 - Don't edit `.claude/skills/rattle` or `.claude/skills/antt`; they are synced from upstream by `scripts/sync-rattle-skills.sh`.
