@@ -9,3 +9,8 @@ This repository includes third-party material:
   https://github.com/anthropics/rattle (skills/), Copyright 2026 Anthropic PBC,
   licensed under the Apache License, Version 2.0.
   https://www.apache.org/licenses/LICENSE-2.0
+
+- docs/assets/banner-*.png and docs/assets/social-preview.png: derived from
+  Rembrandt van Rijn, Aristotle with a Bust of Homer (1653), The Metropolitan
+  Museum of Art, New York, object 437394, public domain (Met Open Access, CC0).
+  https://www.metmuseum.org/art/collection/search/437394

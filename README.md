@@ -1,6 +1,8 @@
-# mimesis
-
-**An agent-native 3D game engine, written in a language that proves itself.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png 1x, docs/assets/banner-dark@2x.png 2x">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.png 1x, docs/assets/banner-light@2x.png 2x">
+  <img alt="mimesis: an agent-native 3D game engine, written in a language that proves itself. Rembrandt's Aristotle with a Bust of Homer, resolving into pixels." src="docs/assets/banner-dark.png" width="100%">
+</picture>
 
 mimesis is an experiment by [Hopline](https://github.com/Hopline-AI): what does a game engine look like when it is built for AI agents, and written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language whose compiler proves memory safety down to the machine code?
 
@@ -67,3 +69,5 @@ docs/       guides, research, decisions
 ## Licence
 
 [AGPL-3.0](LICENSE). Third-party material is listed in [NOTICE](NOTICE).
+
+Banner: Rembrandt, Aristotle with a Bust of Homer (1653), The Metropolitan Museum of Art, public domain (Open Access).
