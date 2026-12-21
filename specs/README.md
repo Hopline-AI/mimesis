@@ -27,3 +27,4 @@ and file them only after I approve them.
 
 | # | Spec | Status |
 |---|---|---|
+| 0001 | [Vision and scope](0001-vision.md) | Accepted |
