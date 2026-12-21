@@ -14,3 +14,8 @@
 .claude/settings.local.json
 .claude/worktrees/
 user.bazelrc
+
+# Ergane run state
+.harness/*
+!.harness/config.toml
+!.harness/bin/

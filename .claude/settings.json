@@ -1,0 +1,15 @@
+{
+  "extraKnownMarketplaces": {
+    "ergane-harness": {
+      "source": {
+        "source": "github",
+        "repo": "2002Bishwajeet/ergane",
+        "ref": "v0.2.1"
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "ergane@ergane-harness": true
+  }
+}

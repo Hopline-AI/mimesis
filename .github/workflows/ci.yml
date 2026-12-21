@@ -1,0 +1,40 @@
+# Ergane CI gate (added by /ergane:harness-init). bin/ci-gate.sh dispatches this
+# workflow on agent branches (workflow_dispatch); the lander waits for the jobs in gate.ci_jobs on each PR.
+# Every step calls a script or the gate command, so a green PR and a green local run mean the same thing.
+# runs-on: GitHub-hosted, a self-hosted runner (private repos), or self-hosted except for fork PRs (ci.public);
+# see "Self-hosted CI and going public" in the Ergane README.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # main-sync and diff-guard are vendored into .harness/bin/ by /ergane:harness-init (refresh with `ergane vendor`).
+      # The Rattle toolchain step lands with the "Toolchain & CI" epic; until then gate.sh skips Rattle builds.
+      - name: Tools
+        run: bazel --version && shellcheck --version | head -2
+      - name: Gate
+        run: scripts/gate.sh
+      - name: Main sync
+        run: .harness/bin/main-sync.sh
+      - name: Diff guard
+        if: github.event_name != 'push'
+        run: .harness/bin/diff-guard.sh
