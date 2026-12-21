@@ -7,7 +7,7 @@
 
 ## Summary
 
-mimesis is an experimental 3D game engine written in Rattle, designed so that AI agents can build good games with it quickly, and so that the result is faster, smaller and safer than what mainstream engines produce. It is a research proof of concept that we compare openly against Godot, Unity, Unreal and Bevy.
+mimesis is an experimental 3D game engine written in Rattle, designed so that AI agents can build good games with it quickly, and so that the result is faster, smaller and safer than what mainstream engines produce. It is a research proof of concept that we compare openly against Godot, Bevy and raylib, and Unity where its licence allows (0012).
 
 ## Motivation
 
@@ -33,9 +33,9 @@ Budgets are enforced by the gate (`bench/budgets.toml`), not promised in a READM
 
 | Metric | Target |
 |---|---|
-| Release binary (stripped) | < 2 MB |
-| Startup to first frame | < 50 ms |
-| Resident memory, MVP scene | < 32 MB |
+| Release binary (image stripped before `rattle link`; size of the joined file, excluding the bundled `libSDL3.so.0`) | < 2 MB |
+| Startup: `main` to the first `plat_gpu_submit`, excluding `plat_init` (GPU device and pipeline creation are reported separately) | < 50 ms |
+| Engine heap peak, MVP race (counting allocator; process RSS, which includes the GPU driver, is reported, not budgeted) | < 32 MB |
 | Simulation tick, 10k entities | < 1 ms on one core |
 | Incremental rebuild after a one-line change | < 2 s (`.dev` target) |
 
@@ -45,8 +45,8 @@ Agents generate within guardrails instead of inventing a look from scratch: styl
 
 ### 4. Verified
 
-- The engine core (maths, ECS, simulation, rasterizer, asset parsing, serialization) is built with proofs. No undefined behaviour, no unchecked indexing.
-- The only unproved code is `platform/`: a small C shim over SDL3 (window, input, audio) reached through FFI with written contracts. Its size is a tracked metric.
+- The engine core (maths, ECS, simulation, render command generation, asset parsing, serialization) is built with proofs. No undefined behaviour, no unchecked indexing.
+- The only unproved code is `platform/`: a C layer over SDL3 (window, input, audio, and the SDL_GPU backend that submits our render commands) plus its shaders, reached through FFI with written contracts. Its size is a tracked metric.
 - Selected functional properties are proved where they pay off: deterministic `step`, round-trip serialization, overflow freedom in physics.
 
 ### Architecture at a glance
@@ -55,14 +55,14 @@ Agents generate within guardrails instead of inventing a look from scratch: styl
  agents ──► tools/ (mimesis CLI, MCP server)          games/ (MVP demo, examples)
                     │                                      │
                     ▼                                      ▼
- engine/  math (fixed-point, f32x8) · ecs · sim/physics · scene · assets · render (software raster) · audio mixing
+ engine/  math (fixed-point, f32x8) · ecs · sim/physics · scene · assets · render (command buffers) · audio mixing
                     │  proved Rattle
  ───────────────────┼──────────────────────────────────────────────────────  FFI boundary
- platform/          ▼  SDL3 shim: window + present framebuffer, input events, audio out   (unverified, small)
- outputs:   native window · headless PPM/PNG frames · browser via a wasm backend (stretch)
+ platform/          ▼  SDL3: window, input, audio out, SDL_GPU backend + shaders (Vulkan)   (unverified, small)
+ outputs:   native window · headless screenshots via lavapipe (CPU Vulkan) · browser via wasm + WebGPU host (stretch)
 ```
 
-Rendering is a CPU software rasterizer (SIMD, multi-threaded) that writes a framebuffer. A GPU backend is out of scope for the MVP: Rattle has no GPU story, and the comparison stays honest by separating simulation benchmarks from rendering benchmarks.
+Rendering is GPU-only. Rattle has no GPU bindings, so the proved Rattle side builds plain-data render command buffers (vertices, uniforms, draw calls, numeric resource handles) and the unverified C backend in `platform/` submits them through SDL_GPU. The retro look comes from a low internal resolution, nearest-neighbour upscaling and a palette/dither post-process. CI and agents render headless on lavapipe (Mesa's CPU Vulkan), so screenshots work without a GPU.
 
 ## Verification
 
@@ -71,7 +71,7 @@ This spec makes no code. Each subsystem spec states its own proof, test and benc
 ## Non-goals
 
 - A visual editor. The MCP server and CLI are the editor; a viewer may come later.
-- GPU rendering, consoles, mobile, Windows or macOS native builds (Rattle targets x86-64 Linux only).
+- A CPU software renderer, consoles, mobile, Windows or macOS native builds (Rattle targets x86-64 Linux only).
 - Competing with production engines on features. We compete on speed, size, safety and agent experience.
 - Recreating existing games. Demos are original designs.
 

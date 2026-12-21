@@ -1,0 +1,263 @@
+# 0009: Component schema generator, asset import and the track file
+
+- Status: Accepted
+- Owner: @Kranium2002
+- Epic: #47
+- Depends on: 0002, 0004, 0005
+
+## Summary
+
+Three data pipelines. `tools/schemagen` reads one closed component schema and generates the component types, text scene IO, binary snapshot codecs with proved round trips, the `World` struct and its `state_hash`, and the MCP JSON Schemas; the generated files are committed and the gate checks they are current. `engine/assets` imports OBJ, static glTF/GLB and PNG into deterministic fixed-point mesh and texture blobs and writes a content-addressed asset pack, driven by `mimesis import`. `engine/track` parses, samples, validates and reports on the text track format that agents author, generates tracks from a seed and builds the road mesh; the racer (0006, 0013) drives on it. This spec also owns `engine/diag`, the one `Diagnostic` type and code registry that every crate and tool reports through (0010 wraps it for agents).
+
+## Motivation
+
+Rattle has no procedural macros or build scripts (docs/rattle-for-engines.md §1), so without a generator every component would need four hand-written, hand-proved codecs that drift apart. One schema is the `ClassDB`/UHT of mimesis (docs/comparison/architecture.md §2.4): nothing dynamic at runtime, one source of truth for agents. Assets must import reproducibly and without floats so the runtime never parses source formats (§3.3). The track file is the main thing agents create for the racer; a precise grammar with stable diagnostics is what lets them write one in a single attempt.
+
+## Design
+
+### Schema files
+
+`engine/schema/schema.list` lists schema files in order, one repo-relative path per line (MVP: `engine/schema/components.txt`, `engine/schema/render.txt` (0007), `engine/sim/components.txt` (0006), `engine/schema/game_gilt_coast.txt` (0013)). Each file:
+
+```ebnf
+file      = "mimesis-schema 1" , NL , { ( enum | component | resource | event | retired | comment | blank ) } ;
+enum      = "enum" , SP , Name , SP , ( "u8" | "u16" ) , NL , { "  " , Name , SP , uint , NL } ;
+component = "component" , SP , Name , SP , id , { SP , ( "derived" | "cap=" , uint ) } , NL , { field } ;
+resource  = "resource" , SP , Name , SP , id , NL , { field } ;
+event     = "event" , SP , Name , SP , id , SP , "cap=" , uint , NL , { field } ;
+field     = "  " , ident , SP , type , { SP , attr } , NL ;
+type      = "fx" | "fxw" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "bool" | "angle" | "vec2" | "vec3"
+          | "quat" | "entity" | "asset" | "str32" | "rng" | "enum:" , Name | ( "fx" | "u8" | "u16" ) , "[" , uint , "]" ;  (* arrays ≤ 16 *)
+attr      = "range=" , ( num , ".." , num | "world" | "unit" ) | "default=" , literal ;
+retired   = "retired" , SP , ( "component" | "resource" | "event" ) , SP , id , NL ;
+id        = uint ;  (* 1..65535, unique per kind, never reused *)
+```
+Example (`engine/schema/components.txt`, excerpt):
+```
+mimesis-schema 1
+component Transform 1 cap=4096
+  pos   vec3 range=world
+  rot   quat
+  scale fx   range=0.0625..64 default=1
+component GlobalTransform 2 derived
+  pos   vec3 range=world
+  rot   quat
+  scale fx   range=0.0625..64 default=1
+component Parent 3
+  entity entity
+component MeshRenderer 10
+  mesh     asset
+  material u16
+  tint     u32   default=4294967295
+component Camera 11
+  pos      vec3  range=world
+  target   vec3  range=world
+  fov      angle range=10..120 default=60
+  near     fx    range=0.01..10 default=0.1
+  far      fx    range=1..4000 default=900
+```
+0007's `DirLight`, `Ambient`, `SpotLight`, `Fog`, `Sky`, `Sprite` and `Billboard` live in `engine/schema/render.txt`; render converts `Camera` and every other component to `f32` only in extract (0007).
+Fixed-size fields only: no `Vec`, so every component is `Copy`, codecs are allocation-free and sizes are known. `str32` is a length byte plus 31 bytes. `asset` is an `AssetRef(u64)`: the FNV-1a 64 of the normalized asset path (`models/bike.glb#mesh/0`), written as `asset:"models/bike.glb#mesh/0"` in text. **Schema hash**: FNV-1a 64 over all files in list order, after dropping comments and blank lines and collapsing spaces; stored in snapshots and replays.
+
+### `tools/schemagen` (`//tools/schemagen:schemagen`, a `rattle_binary`)
+
+Written as `#![dialect(Rust)]` Rattle (checked arithmetic, automatic memory-safety verdict): it runs at development time and its *output* is what the gate proves, so functional proofs of the generator itself buy little. CLI: `schemagen [--list engine/schema/schema.list] [--root .] [--check]`. Without `--check` it rewrites the outputs; with `--check` it generates in memory, compares byte for byte and exits 1 listing stale files. Exit 2 and `SCH0xx` diagnostics (JSON lines, `engine/diag` format) for an invalid schema: duplicate or reused id, unknown type or enum, bad range, default out of range, `derived` on a resource.
+
+Generated files (each begins `// GENERATED by tools/schemagen from engine/schema/schema.list. DO NOT EDIT.` and carries the schema hash):
+
+| Output | Contents |
+|---|---|
+| `engine/components/src/gen/types.rt` | one `#[derive(Clone, Copy, PartialEq, Eq)] pub struct` per component, resource and event; enums; `impl Default` from `default=`; `pub fn in_range(&self) -> bool ensures { result ≡ true ↔ specs.T-InRange self }`; `pub const SCHEMA_HASH: u64`; component ids |
+| `engine/components/specs/Gen.antt` | `T-InRange` predicates, `enc-T : T → List u8` byte-level spec of each codec |
+| `engine/components/src/gen/binary.rt` | `encode_T(x: &T, out: &mut Vec<u8>) ensures { out.new ≡ out.old ++ specs.enc-T x.now }`, `decode_T(r: &mut Reader) -> Option<T> ensures { r.old ≡ enc-T v ++ rest → result ≡ Some v × r.new ≡ rest }`, little-endian, fields in schema order |
+| `engine/components/proofs/Gen.antt` | per-struct round-trip proofs, composed from the hand-proved primitive lemmas in `engine/components/proofs/Codec.antt` (u8..u64, i8..i32, bool, `Fx`, `Angle`, `Entity`, `AssetRef`, arrays) |
+| `engine/components/src/gen/text.rt` | `read_T(line: &CompLine) -> Result<T, Diagnostic>` (unknown field, duplicate field, missing required field, out of range → `SCN0xx` codes with column), `write_T(x: &T, out: &mut Vec<u8>)` (canonical: schema order, defaults omitted) |
+| `engine/world/src/gen/world.rt` | `pub struct World { pub tick: u64, pub rng: Rng, pub entities: Entities, pub <snake_name>: SparseSet<T>, …, pub <resource>: T, …, pub ev_<event>: Events<T>, … }`; `Capacities` (from `cap=`, overridden by scene `capacity` lines); `World::new(&Capacities) -> Result<World, EcsError>`; `despawn(&mut self, e)` removing from every set; `world_hash(&World, &mut WordHasher)`; `encode_world`/`decode_world` for the snapshot body (0005). **Every whole-world function is emitted as one small function per component, resource or event type** (`new_transform`, `despawn_transform`, `hash_transform`, `encode_transform`, `decode_transform`, …) plus a top-level function that only calls them in schema order, so no single generated declaration grows with the schema and none nears AnTT's per-declaration step limit (0002 "keep functions small"). The `World` model invariant (in `engine/world/specs/Gen.antt`) states, per set, that every stored value meets its `T-InRange` predicate; 0006's range invariants (`BikeInRange` and the car and rider ranges) are written as `range=` attributes in `engine/sim/components.txt` so they are part of it, and `Game::step` (0005) relies on it on entry |
+| `engine/world/src/gen/scene_io.rt` | `apply_comp(w, e, &CompLine) -> Result<(), Diagnostic>` dispatch by component name, `write_entity(w, e, out)` |
+| `engine/schema/gen/components.schema.json` | JSON Schema 2020-12, one definition per component/resource: `fx` → `{"type":"number","minimum":lo,"maximum":hi}`, `vec3` → 3-item number array, `quat` → 4-item, `angle` → number (degrees), `entity` → string matching `^[0-9]+:[0-9]+$` (index:generation, as the MCP tools use it, 0010), `asset` → string, `enum` → string `enum` list, `bool`, integers with bounds. Consumed by the MCP server's `entity_spawn` and `entity_set` tools (0010) |
+
+The MVP has a single generated `World` (`engine/world`), including the racer's components via `engine/sim/components.txt`. A per-game world crate is an open question for the second game.
+
+### Diagnostics: `engine/diag` (`//engine/diag:diag`, issue B-DIAG)
+
+The one diagnostics crate. Every engine crate and tool reports through it; 0010 only wraps it for agents (`tools/agent_diag`, extra keys and a ring buffer).
+
+- `Severity { Error, Warning, Info }`; `Diagnostic { code: [u8; 6], severity: Severity, file, line: u32, col: u32, message, fix, edits }` (`edits` empty unless the fix is mechanical).
+- **Registry**: `engine/diag/codes.txt`, a plain table, one code per line: `CODE severity meaning`, e.g. `TRK011 error curve radius below 25 m`, sorted by code. Codes are three upper-case letters and three digits, and are never reused: a dropped code stays in the file with severity `retired`. `src/codes.rt` holds the same table as a sorted array with `lookup(code: &[u8]) -> Option<&Entry>`; `docs/diagnostics.md` lists every code. `scripts/check-diag.sh` (in the gate) fails if `codes.rt` or `docs/diagnostics.md` differ from `codes.txt`, or if a code is duplicated.
+- **JSON**: `write_json(d: &Diagnostic, out: &mut Vec<u8>)` writes exactly one line, keys in this order: `{"code", "severity", "file", "line", "col", "message", "fix"}` plus `"edits": [{"file", "line", "replace"|"insert"}]` when present; strings escaped per RFC 8259. 0010 may only add keys after these.
+- **Namespaces** (each issue appends its codes to `codes.txt` with meaning and fix): `SCN` scene and prefab text, `SNP` snapshots, `RPL` replays, `INP` input maps, `ECS` ECS capacity and storage (0005); `TUN` tuning files, `SIM` simulation runtime (0006); `SCH` schemagen, `OBJ` OBJ, `GLT` glTF, `PNG` PNG, `PAK` pack and import driver, `TRK` track files (this spec). 0010 registers `CLI`, `MCP`, `RND`, `AUD`, `STY`, `GAM`, `CAP` and `BUD` (budgets, 0012) in the same file.
+
+### `engine/assets`
+
+| Target | Path | Contents |
+|---|---|---|
+| `asset_pack` | `engine/assets/pack/` | `MeshData`, `TextureData`, blob codecs, `.mpak` writer and reader, SHA-256 |
+| `png` | `engine/assets/png/` | PNG decoder |
+| `obj_import` | `engine/assets/obj/` | OBJ + MTL importer |
+| `gltf_import` | `engine/assets/gltf/` | static glTF/GLB importer |
+| `asset_import` | `engine/assets/import/` | the import driver library and `//engine/assets/import:import` binary |
+
+**Plain data, no floats.** Imports convert everything to fixed point so the assets crates have no float goals and import is bit-reproducible; render (0007) converts with `engine_lanes::floats_from_fx`.
+
+```rattle
+pub struct MeshData { pub positions: Vec<[i32; 3]> /*Fx raw*/, pub normals: Vec<[i16; 3]> /*snorm*/, pub uvs: Vec<[i32; 2]> /*Fx raw*/,
+                      pub colors: Vec<[u8; 4]>, pub indices: Vec<u32>, pub submeshes: Vec<Submesh>, pub materials: Vec<Material>,
+                      pub aabb_min: [i32; 3], pub aabb_max: [i32; 3] }
+pub struct Submesh { pub first_index: u32, pub index_count: u32, pub material: u16 }
+pub struct Material { pub base_color: [u8; 4], pub texture: Option<AssetRef>, pub flags: u16 /*bit0 alpha-test, bit1 unlit*/ }
+pub struct TextureData { pub width: u16, pub height: u16, pub pixels: Vec<u8> /*RGBA8, row-major, top row first*/ }
+```
+Invariants checked by the decoders (proved: indices `< vertex count`, attribute arrays equal length or empty, submesh ranges inside `indices`, `pixels.len() = w·h·4`). Limits match what 0007 can upload: a mesh entry has at most 65,535 vertices, so every index fits 0007's `u16` (the importer splits a larger source mesh into entries `#mesh/0`, `#mesh/1`, … by submesh, then by triangle runs, and `MeshData.indices` values stay below 65,535), and a texture entry is a power of two from 1 to 256 on each side, as 0007 and 0011 require (`PAK0xx` at import otherwise; the import driver never resizes). The PNG decoder itself accepts up to 2048 px per side so tools can read screenshots (0011, 0014).
+
+**Pack format** (`.mpak`, little-endian; never committed, built into `build/assets/`):
+```
+header 32 B : magic "MPAK" | version u16 = 1 | flags u16 = 0 | entry_count u32 | toc_offset u64 | names_offset u64 | reserved u32 = 0
+blobs       : each starts 16-byte aligned, zero padding between
+toc         : entry_count × 40 B, sorted by path_hash ascending, unique:
+              path_hash u64 | content_key [u8; 16] | kind u8 (1 mesh, 2 texture, 3 sound) | pad [u8; 3] | offset u64 | len u32
+names       : entry_count × (len u16, UTF-8 path), in toc order (diagnostics and tooling only)
+trailer     : crc32 u32 of every preceding byte
+```
+`content_key` = first 16 bytes of SHA-256 over `importer_version u32 ‖ kind u8 ‖ source bytes ‖ bytes of every dependency (MTL, .bin, referenced PNG) in path order`. SHA-256 is ported from apenugon/rattle-seeds `sha256/` (Apache-2.0). `Pack::open(bytes: Vec<u8>) -> Result<Pack, AssetErr>` checks magic, version, CRC, toc sorted and in bounds; `get(&self, r: AssetRef) -> Option<(u8, &[u8])>` by binary search; `decode_mesh`, `decode_texture`. Same input files and importer version give a byte-identical pack.
+
+**PNG** (`png`): port the decode path of Zulut30/rattle-image `codecs/src/png.rt` (MIT, docs/prior-art.md §2.9) onto the verified upstream zlib (`examples/zlib`, `zip::decompress`; depend on `@rattle//examples/zlib/...` if visible from our module, else vendor into `third_party/rattle_zlib/` with NOTICE). `decode_png(bytes: &[u8]) -> Result<TextureData, AssetErr> ensures { Ok t → length t.pixels ≡ t.width * t.height * 4 }`. Supported: non-interlaced; colour type 0 (8-bit), 2 (8-bit), 3 (1/2/4/8-bit palette, with `tRNS`), 4 (8-bit), 6 (8-bit); filters 0–4. Rejected with `PNG0xx` codes: 16-bit, Adam7, > 2048 px, CRC mismatch, truncated or trailing data in IDAT. The inflate output buffer is sized exactly `h·(1 + row bytes)` before decompression. CRC from `fixed::crc32` (0004).
+
+**OBJ** (`obj_import`): `v x y z [w]`, `vt u v [w]`, `vn x y z`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative (relative) indices, polygons up to 16 vertices fan-triangulated; `mtllib` (sibling `.mtl`: `newmtl`, `Kd r g b` → base colour, `d`/`Tr` → alpha, `map_Kd file.png` → texture ref); `usemtl` starts a submesh. `o`, `g`, `s`, `l`, `p` and unknown statements are ignored with one `OBJ0xx` warning per keyword. Decimals parse through `textio`'s **import mode** (`fxw_import`: exponents, any number of fraction digits, exact rounding; 0005), then a range check to ±16384. Vertices deduplicated on the `(v, vt, vn)` triple in first-occurrence order. Missing normals → flat normals from the fixed-point cross product. OBJ is right-handed Y-up, like the engine.
+
+**glTF 2.0 / GLB** (`gltf_import`) on iluebbe/coilson (Apache-2.0 @7d95ef4, docs/prior-art.md §2.9), using the port at `//tools/json:json` that 0010 makes (C-19) rather than a second copy. GLB: magic `0x46546C67`, version 2, a JSON chunk then an optional BIN chunk. `.gltf`: buffers from a sibling file URI or a `data:application/octet-stream;base64,` URI. Accessors: float (5126) decoded by **integer IEEE-754 bit manipulation** to `Fx` with round-to-nearest (NaN, infinity or out of range → error), normalized `u8`/`u16` for UV and colour, indices `u8`/`u16`/`u32`; `byteStride` honoured; every accessor proved inside its buffer view and buffer. The default scene's nodes are walked depth-first in index order; node TRS or matrix (JSON numbers via `Number::as_str` → `textio`'s import mode `fxw_import`, 0005, since exporters write values like `0.7071067690849304` and `-4.371138828673793e-08`) composed with `fixed::Mat4` and baked into positions and normals (static import). Each primitive (mode 4 only) becomes a submesh; materials take `pbrMetallicRoughness.baseColorFactor` and `baseColorTexture` → image (PNG by URI or buffer view; `image/jpeg` → error "convert to PNG"). Rejected: non-empty `extensionsRequired`, morph targets, sparse accessors, modes other than 4. Ignored with a warning: skins, animations, cameras, lights. Errors and warnings are `GLT0xx`.
+
+**Import driver** (`asset_import::run(opts: &ImportOptions) -> ImportReport`; CLI `mimesis import` in 0010 and the standalone `//engine/assets/import:import` both call it):
+```
+mimesis import [--src assets/src] [--out build/assets/assets.mpak] [--cache build/assets/cache] [--preset <name>] [--check] [--json]
+mimesis import <file.obj|.gltf|.glb|.png|.wav> [--out build/assets/assets.mpak] [--preset <name>] [--check] [--json]
+```
+The second form (the one 0010 lists) imports or re-imports one file: it validates it, writes its cache blob and replaces its entries in the existing pack (creating the pack if absent), leaving other entries untouched. The first form walks `--src` recursively in byte order of paths, skipping dot-files and not following symlinks. `.obj`, `.gltf`, `.glb` → mesh entries (one per file; glTF yields `#mesh/0` for the merged scene), `.png` → texture, `.wav` → sound (stored raw; decoding is 0007's). Textures referenced by materials are also entries (deduplicated by `content_key`). A cached blob `cache/<hex key>.blob` is reused; otherwise the file is imported and cached. The pack is written to a temporary file and renamed. `--check` validates every source and writes nothing. Diagnostics go to stdout as JSON lines with `--json` (else human text to stderr), followed by `{"summary":{"entries":N,"bytes":B,"imported":I,"cached":C,"warnings":W,"errors":E}}`. Exit 0 (warnings allowed), 1 if any error, 2 for bad usage. With `--preset`, the `mimesis import` command (0010) also runs 0011's asset lint against that preset's `[assets]` rules; the library itself knows nothing of presets.
+
+### Track file (`engine/track`, `//engine/track:track`)
+
+This spec owns all of `engine/track`: the format, `parse.rt`, `write.rt`, `sample.rt` (the centreline and its queries, which the simulation uses), `validate.rt`, `report.rt`, the seeded generator `gen.rt` (behind MCP `track_generate`) and the road mesh builder `mesh.rt`. The statements cover what the game and the simulation need (lanes, surfaces, barriers, features, checkpoints, triggers). Units: metres and degrees. `s` is the distance along the centreline from the start.
+
+```ebnf
+file     = "mimesis-track 1" , NL , { ( stmt | comment | blank ) , NL } ;
+stmt     = "track" , SP , string                                        (* required; name ≤ 63 bytes *)
+         | "seed" , SP , uint                                           (* props and traffic; default 1 *)
+         | "laps" , SP , uint                                           (* 1..9, default 3; needs close *)
+         | "width" , SP , fx , [ SP , "shoulder" , SP , fx ]            (* road 6..16, default 9; shoulder 0..3, default 1.5; width/2 + shoulder ≤ 11 (0006's TrackInRange) *)
+         | "lanes" , SP , uint , SP , uint                              (* with-race 1..3, oncoming 0..2; default 1 1; lane width = width / total *)
+         | "preset" , SP , ident                                        (* style preset (0011); default: the game's *)
+         | "start" , SP , fx , SP , fx , SP , fx , SP , "heading" , SP , fx   (* x y z, y up; heading 0 = -Z, + = clockwise from above *)
+         | "segment" , SP , segment                                     (* at least one; in order *)
+         | "close" , SP , "auto"                                        (* loop; absent = point to point *)
+         | "feature" , SP , fkind , { SP , fopt }
+         | "surface" , SP , ( "asphalt" | "worn" | "gravel" | "wet" ) , SP , range
+         | "barrier" , SP , ( "guardrail" | "wall" | "sea" | "none" ) , SP , "side" , SP , side , [ SP , range ]
+         | "traffic" , SP , "density" , SP , fx , [ SP , "oncoming" , SP , fx ] , [ SP , range ]
+         | "checkpoint" , SP , "at" , SP , fx
+         | "trigger" , SP , ( "boost" | "slick" ) , SP , range , [ SP , "d" , SP , fx , ".." , fx ] ;
+segment  = "straight" , SP , fx                                         (* length 5..2000 *)
+         | "curve" , SP , ( "left" | "right" ) , SP , "radius" , SP , fx , SP , "angle" , SP , fx , [ SP , "bank" , SP , fx ]
+                                                                        (* radius ≥ 25, angle 1..270, bank -12..12 (+ tilts into the curve) *)
+         | "hill" , SP , "rise" , SP , fx , SP , "length" , SP , fx ;   (* straight with smoothstep elevation; grade ≤ 12 % *)
+fkind    = "tunnel" | "bridge" | "lighthouse" | "lamps" | "palms" | "rocks" | "cliffs" | "sea" | "town" | "signs" | "harbour" ;
+fopt     = "at" , SP , fx | range | "every" , SP , fx | "side" , SP , side | "offset" , SP , fx | "jitter" , SP , fx ;   (* each at most once *)
+range    = "from" , SP , fx , SP , "to" , SP , ( fx | "end" ) ;
+side     = "left" | "right" | "both" ;
+```
+
+Example, committed as `engine/track/testdata/coast_loop.track` (closes to within 0.4 m, 1,734 m long, 37 m minimum self-clearance):
+```
+mimesis-track 1
+track "Harbour Loop"
+seed 7
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 300
+segment curve right radius 90 angle 60 bank 4
+segment hill rise 8 length 120
+segment curve left radius 60 angle 40
+segment curve right radius 32 angle 160          # lighthouse hairpin
+segment straight 620                             # harbour straight
+segment curve right radius 70 angle 100 bank 5
+segment straight 116
+segment curve right radius 50 angle 80
+segment hill rise -8 length 161
+close auto
+feature cliffs side left from 0 to 550
+feature lighthouse at 600 side left
+feature sea side right from 646 to 1265
+feature lamps every 40 side right
+feature tunnel from 1390 to 1500
+traffic density 0.6
+checkpoint at 600
+checkpoint at 1200
+```
+
+**Semantics.** Features are visual (0013's scenery places their meshes), except that `cliffs` makes that side a `wall` barrier, `sea` a `sea` barrier and `tunnel` `wall` on both sides over their range, unless a `barrier` statement covers the same span (the later statement wins). Default barrier: `guardrail` both sides. Default surface: `asphalt`. Without `checkpoint` statements, checkpoints are the segment starts at least 200 m after the previous one (0013); with them, exactly those. `traffic density` is expected cars per 100 m per lane; `oncoming` defaults to the share of oncoming lanes. `close auto`: if the end pose is within 0.5 m and 1° of the start, the last 20 m are blended onto it; otherwise a cubic Hermite connector (tangent lengths half the gap) is appended, and the track fails with `TRK004` if that connector is longer than 400 m or tighter than radius 25 m.
+
+**Parsing and writing.** `parse(text: &[u8]) -> Result<TrackDef, Vec<Diagnostic>>` collects every diagnostic, with line and column. `TrackDef` holds `Fx`, integers and enums (degrees via `Angle::from_deg`). `write(&TrackDef) -> Vec<u8>` is canonical (singletons in grammar order, then segments, `close`, features, surfaces, barriers, traffic, checkpoints, triggers, each group in source order; defaults omitted; numbers via `write_fx`), so `parse(write(d)) ≡ Ok(d)` and MCP edits (0010 `track_*`) round-trip.
+
+**Sampling** (`sample.rt`, all fixed point, deterministic). `build(def: &TrackDef) -> Result<Track, Vec<Diagnostic>>` integrates the centreline in 1/8 m sub-steps (heading kept as BAM with 16 extra fraction bits so arcs do not drift; position `x += sin(h)·step`, `z −= cos(h)·step` in `Fxw`), applies hill elevation `rise·(3t² − 2t³)` and bank ramps (linear over the first and last `min(20 m, len/2)` of a curve), and emits one `Sample` per metre of `s`:
+
+```rattle
+pub struct Sample { pub pos: Vec3, pub tangent: Vec3, pub right: Vec3, pub curvature: Fx /* 1/m, + = right turn */,
+                    pub bank: Angle, pub grade: Fx, pub half_width: Fx, pub shoulder: Fx,
+                    pub surface: Surface, pub barrier_l: Barrier, pub barrier_r: Barrier, pub zone: u16 /* feature bits */ }
+pub struct Track { pub samples: Vec<Sample>, pub length: Fx, pub looped: bool, pub laps: u8, pub checkpoints: Vec<Fx>,
+                   pub start: StartPose, pub lanes_fwd: u8, pub lanes_onc: u8, pub traffic: Vec<TrafficSpan>, pub triggers: Vec<Trigger> }
+```
+Queries, all `#[total]`: `sample_at(s) -> SampleLerp` (interpolated; `s` wrapped on a loop, clamped otherwise), `to_world(s, d, h) -> Vec3` (`d` + to the right), `surface_height(s, d)`, `project(p: Vec3, hint: u32) -> (Fx, Fx, u32)` (searches `hint ± 16` samples, lower index wins ties), `wrap_delta(a, b) -> Fx`, `lane_center(lane: i8) -> Fx`.
+
+**Validation** (`validate.rt`, on the sampled track; codes in `engine/diag/codes.txt`): `TRK001` syntax (expected token, column), `TRK002` unknown keyword or option (fix: nearest known word), `TRK003` missing `track`, `start` or segment, `TRK005` duplicate singleton, `TRK006` value out of range (the limits in the grammar comments, including `width/2 + shoulder ≤ 11`), `TRK004` close failed, `TRK010` self-intersection (samples every 2 m, non-adjacent samples closer than `width + 2` m), `TRK011` radius < 25 m (also on the connector), `TRK012` grade > 12 %, `TRK013` length outside 1.5–6 km, `TRK020` a feature, range, checkpoint or trigger outside `[0, length]`, `TRK021` checkpoints not increasing or fewer than 2 on a loop, `TRK022` `laps` without `close`.
+
+**Report** (`report.rt`), the one track report: `report(def: &TrackDef, t: &Track) -> TrackReport { length_m, features_by_kind: [(FeatureKind, u16)], tunnels, hairpins, longest_straight_m, min_radius_m, max_grade }`, where a hairpin is a heading change ≥ 150° within 120 m with minimum radius ≤ 40 m, and a straight is a run with `|κ| < 1/500` per metre. It feeds 0010's `track_validate` and `track_generate` and the agent eval.
+
+### Track generator (`gen.rt`)
+
+`generate(seed: u64, req: &GenRequest) -> (Vec<u8>, Vec<Diagnostic>)` with `GenRequest { name, length_m, features: [(FeatureKind, near_m)], hairpins: u8, min_straight_m }`. A seeded walk over `segment` statements (straight lengths, curve radii, angles and banks, and hills drawn from tables with `Rng`) builds the course, a closing step adjusts the last two curves so `close auto` snaps within tolerance, and then `feature`, `barrier`, `surface`, `traffic`, `checkpoint` and `start` lines are placed from the request. The output is canonical (`write`), and always parses, builds and passes validation; if the request cannot be met in 64 attempts it returns the best attempt plus `TRK030` (warning) naming what is missing. Same seed and request, same bytes.
+
+### Road mesh (`mesh.rt`)
+
+`build_chunk(t: &Track, k: u32, out: &mut MeshData) -> Result<(), AssetErr>` builds metres `[100k, 100k + 100)` of the road from the samples, bank and elevation included: the road ribbon with lane paint, the shoulders, and the barrier profile per side (guardrail posts and rail, wall, or a kerb where the side is `sea` or `none`), as fixed-point `MeshData` (above) that 0007's `upload_mesh` takes, at most 65,535 vertices per chunk, UVs repeating every 4 m. Deterministic: same track, same bytes.
+
+**Baked lamp light.** 0007 lights at most four spots per frame, which can't light a row of street lamps every 40 m, so lamp pools are baked into vertex colours: `bake_lamps(t: &Track, lamps: &LampRig, out: &mut MeshData)` adds, for every `feature lamps` post within 20 m, `color × clamp(1 − d/range, 0, 1)² × max(0, n·L)` (the preset's `[lighting] lamp` colour and range, 0011) to the preset's ambient, in fixed point, saturating at 255. Road materials set flag bit 3 (multiply vertex colour, 0007), so pools appear without any per-frame light. The ribbon is subdivided to at most 1 m along `s` and to lane edges across, so pools are smooth enough at 480×270. 0013's scenery adds feature meshes in the same 100 m chunks.
+
+## Verification
+
+- **Proved**: generated binary codecs round-trip per type (`decode_T` after `encode_T` gives `Some x`), from hand-proved primitive lemmas; generated `in_range` matches its predicate; all asset decoders total with every read in bounds; PNG output length; mesh invariants established by `decode_mesh`; IEEE-754 → `Fx` conversion total and correctly rounded (stated against an exact rational spec); pack reader never reads outside its buffer; `track::parse` and the `Track` queries total, queries inside the world range.
+- **Tested**: `schemagen --check` clean in the gate (`scripts/check-gen.sh`); schema error fixtures for every `SCH` code; text codec round trip over random components; PNG against PngSuite fixtures (`engine/assets/png/testdata/pngsuite/`, freely redistributable, with its licence file) by CRC-32 of the decoded RGBA; OBJ and glTF fixtures (a cube, a textured quad, a two-node hierarchy, the Khronos `Box`/`BoxTextured` samples under their CC-BY 4.0 licence) with expected vertex/index counts and AABBs; import reproducibility (two runs, identical pack bytes); `--check` exit codes; the example track parses, closes and reports one hairpin; a track with `width 16 shoulder 3.5` fails with `TRK006`; importer fixtures with exponent and 17-digit numbers (a Blender-exported glTF) import exactly; a 300 m-radius circle has curvature within 1 % of 1/300 and closes within 0.05 m; every `TRK` code has a failing fixture in `engine/track/testdata/bad/`; the generator on 500 seeds always yields text that parses, builds and validates, and the same seed gives the same bytes; road mesh chunks of the example track have ≤ 65,535 vertices and identical bytes across two runs, and a chunk under a lamp row has vertex colours above ambient under each post; `scripts/check-diag.sh` passes; `parse(write(d))` on 200 random valid `TrackDef`s; JSON Schema output validates against the 2020-12 meta-schema.
+- **Benchmarked**: import time of the MVP asset set; pack load time (part of the startup budget, 0001).
+- Nothing is `--unproved`; `schemagen` uses the Rust dialect, which still gets a memory-safety verdict.
+
+## Non-goals
+
+Skinned or animated glTF, JPEG/WebP/KTX, texture compression, mipmap generation (0007 decides), FBX, audio decoding (0007), streaming or partial pack loading, committing packs, runtime reflection, a track editor GUI (agents edit text over MCP).
+
+## Open questions
+
+- Per-game generated `World` crates vs one `engine/world`; MVP uses one.
+- Whether `examples/zlib` targets are visible from our module (B-34 decides: depend or vendor).
+- Whether the whole-world snapshot round trip can be proved by composing generated lemmas (0005 B-20), or stays a property test.
+- Per-segment road width is left out until a track needs it.
+
+## Issues
+
+| Key | Title | Size | Depends on |
+|---|---|---|---|
+| B-DIAG | `engine/diag`: `Diagnostic`, `codes.txt` registry, one-line JSON | S | A-RATTLE-BUILD |
+| B-26 | `tools/schemagen`: schema parser, validation, hash, `types.rt`, `--check` | L | B-5, B-6, B-12, B-DIAG |
+| B-27 | schemagen: `World` emission as per-component functions, the `World` range invariant, core `components.txt`, `engine/world` | M | B-26, B-14, B-15 |
+| B-28 | schemagen: text codec and `scene_io` emission | M | B-27, B-18 |
+| B-29 | schemagen: binary codecs with proved round trip | M | B-27 |
+| B-30 | schemagen: MCP JSON Schema emission | S | B-26 |
+| B-31 | Gate step: generated files are current | S | B-26 |
+| B-32 | `engine/track`: parser and canonical writer | M | B-12, B-DIAG |
+| B-38 | `engine/track`: sampling, queries, validation | L | B-32, B-5 |
+| B-52 | `engine/track`: road mesh builder with baked lamp light in vertex colours | L | B-38, C-5 |
+| B-53 | `engine/track`: seeded generator and track report | M | B-38 |
+| B-33 | `asset_pack`: mesh/texture blobs, `.mpak` reader/writer, SHA-256 | M | B-6, B-DIAG |
+| B-34 | PNG decoder over the verified zlib | M | B-6, B-DIAG |
+| B-35 | OBJ + MTL importer | M | B-33, B-54, B-4 |
+| B-36 | Static glTF/GLB importer on the coilson port | L | B-33, B-34, B-5, B-54, C-19 |
+| B-37 | Import driver, texture rules and `mimesis import` semantics | M | B-35, B-36 |

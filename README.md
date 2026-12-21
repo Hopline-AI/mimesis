@@ -24,7 +24,7 @@ Day zero: scaffolding, specs and the backlog. Follow the [issues](https://github
 
 ## Get started with your own Claude Code
 
-Clone the repo, open Claude Code in it, and paste this:
+Clone with submodules (`git clone --recurse-submodules https://github.com/Hopline-AI/mimesis`), open Claude Code in it, and paste this:
 
 ```text
 I'm joining mimesis. Read README.md, AGENTS.md, specs/README.md and docs/BUILDING-RATTLE.md, then:
@@ -34,7 +34,7 @@ I'm joining mimesis. Read README.md, AGENTS.md, specs/README.md and docs/BUILDIN
 2. Get the Rattle toolchain: clone anthropics/rattle next to this repo at the commit in RATTLE_REV and
    fetch the prebuilt compiler as the doc describes. Never start a bootstrap without asking me.
 3. Install the Ergane harness for this repo: `claude plugin install ergane@ergane-harness --scope project`.
-4. Run scripts/gate.sh and show me the result.
+4. Run scripts/ci-local.sh --install (the CI job locally, also as a pre-push hook) and show me the result.
 5. Show me the open issues assigned to me (`gh issue list --assignee @me`), then the unassigned
    agent-ready ones whose dependencies are closed, and suggest what I should pick up first.
 Don't push anything or comment on issues without asking me.
@@ -68,6 +68,6 @@ docs/       guides, research, decisions
 
 ## Licence
 
-[AGPL-3.0](LICENSE). Third-party material is listed in [NOTICE](NOTICE).
+Copyright © 2026 Hopline Private Limited. Licensed under the [GNU AGPL-3.0](LICENSE); third-party material is listed in [NOTICE](NOTICE).
 
 Banner: Rembrandt, Aristotle with a Bust of Homer (1653), The Metropolitan Museum of Art, public domain (Open Access).
