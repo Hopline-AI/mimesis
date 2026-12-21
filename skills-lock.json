@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "architecture": {
+      "commit": "cda82fc853026cda5cfac488ea6d931cf5c89859",
+      "computedHash": "798fb80a8686ffbde8d5461f2c870f019c8cd53434bb7409babd3bc5da952c6a",
+      "skillPath": "engineering/skills/architecture/SKILL.md",
+      "source": "anthropics/knowledge-work-plugins",
+      "sourceType": "github"
+    },
+    "testing-strategy": {
+      "commit": "cda82fc853026cda5cfac488ea6d931cf5c89859",
+      "computedHash": "baedd86aacb5771735dd1174d85c7c1e0e8375f4202b4e4ca141b22d5ddcc59f",
+      "skillPath": "engineering/skills/testing-strategy/SKILL.md",
+      "source": "anthropics/knowledge-work-plugins",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
