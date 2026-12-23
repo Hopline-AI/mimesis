@@ -1,0 +1,35 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- Why a normalized vector's components stay in [-ONE, ONE]: a component is at most the length, and the length is
+-- the root that `unit_length` took.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fixed.specs use IsISqrt, UnitLength
+from native.Nat use div-le_of_le-mul, mul-le-mul, mul-le-mul_right
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- A number whose square is at most `n` is at most `n`'s root.
+pub root_le : (a r n : ℕ) → a * a ≤ n → n < suc r * suc r → a ≤ r
+root_le a r n below above =
+    let cases : (a ≤ r) ⊎ (suc r ≤ a) = omega in
+    elim cases [
+      | inl le ↦ le
+      | inr more ↦ let square : suc r * suc r ≤ a * a = mul-le-mul more more in absurd omega
+    ]
+
+-- `m · scale / len` is at most ONE when `m² ≤ s`, for the root and scale that `unit_length` gives for `s`.
+pub unit_bound : (m s len scale : ℕ) → m * m ≤ s → UnitLength s len scale → m * scale / len ≤ 65536
+unit_bound m s len scale small given =
+    elim given.2 [
+      | inl fine ↦
+          let wide : (m * 65536) * (m * 65536) ≤ s * 4294967296 = grind (mul-le-mul_right 4294967296 small) in
+          let le : m * 65536 ≤ len = root_le (m * 65536) len (s * 4294967296) wide fine.2.1 in
+          let scaled : m * scale ≤ len * 65536 = grind (fine.1, mul-le-mul_right 65536 le) in
+          div-le_of_le-mul len scaled
+      | inr coarse ↦
+          let le : m ≤ len = root_le m len s small coarse.2.1 in
+          let scaled : m * scale ≤ len * 65536 = grind (coarse.1, mul-le-mul_right 65536 le) in
+          div-le_of_le-mul len scaled
+    ]

@@ -47,5 +47,19 @@ def sqrt_tables():
     )
 
 
+def length_table():
+    """Vectors in the world, `|component| ≤ 2^30`, with their f64 lengths in raw units."""
+    edge = 2**30
+    parts = inputs(3, 2 * edge + 1, [], 3 * 253)
+    vectors = [(edge, edge, edge), (-edge, 0, 0), (1, 1, 1)]
+    vectors += [tuple(p - edge for p in parts[i : i + 3]) for i in range(0, len(parts), 3)]
+    body = "".join(f"    ({x}, {y}, {z}, {round(math.sqrt(float(x * x + y * y + z * z)))}),\n" for x, y, z in vectors)
+    return (
+        "\n/// `(x, y, z, length)`: raw values of a vector in the world and its length, from f64.\n"
+        f"pub const LENGTHS: [(i32, i32, i32, i64); {len(vectors)}] = [\n{body}];\n"
+    )
+
+
 SRC.mkdir(exist_ok=True)
 (SRC / "sqrt_ref.rt").write_text(HEADER + sqrt_tables())
+(SRC / "length_ref.rt").write_text(HEADER + length_table())
