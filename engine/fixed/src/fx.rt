@@ -1,0 +1,222 @@
+// Copyright 2026 plumb contributors
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hopline Private Limited
+
+//! `Fx`, the Q16.16 number of the simulation. `clamp` and the rounding of `mul` are adapted from `clamp_i64` and
+//! `fp_mul` in smol-hu/plumb `core/src/lib.rt` @9139547 (third_party/plumb/).
+//!
+//! Every function is `#[total]`. Use the plain form where a range invariant proves its `requires`, and the `_sat`
+//! form otherwise: no `Fx` operation wraps.
+
+use crate::wide::Fxw;
+
+/// The number of fraction bits in `Fx`.
+pub const FRAC_BITS: u32 = 16;
+
+/// A Q16.16 number: its value is `raw / 65536`. One world unit is one metre.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Fx {
+    pub raw: i32,
+}
+
+impl Fx {
+    pub const ZERO: Fx = Fx { raw: 0 };
+    pub const ONE: Fx = Fx { raw: 65536 };
+    pub const HALF: Fx = Fx { raw: 32768 };
+    pub const MAX: Fx = Fx { raw: 2147483647 };
+    pub const MIN: Fx = Fx { raw: -2147483648 };
+    /// The smallest step, `1 / 65536`.
+    pub const EPS: Fx = Fx { raw: 1 };
+
+    #[total]
+    pub fn from_int(n: i32) -> Fx
+        requires { specs.InFx (n *ℤ pos 65536) }
+        ensures { result.raw ≡ n *ℤ pos 65536 }
+    {
+        Fx { raw: n * 65536 }
+    }
+
+    /// `num / den`, rounded to the nearest with halves up.
+    #[total]
+    pub fn from_ratio(num: i32, den: i32) -> Fx
+        requires { den ≢ pos 0 }
+        requires { specs.InFx (specs.ratio_q16 num den) }
+        ensures { result.raw ≡ specs.ratio_q16 num den }
+    {
+        let (n, d) = if den < 0 { (-(num as i64), -(den as i64)) } else { (num as i64, den as i64) };
+        Fx { raw: (n * 131072 + d).div_euclid(2 * d) as i32 }
+    }
+
+    #[total]
+    pub fn add(self, o: Fx) -> Fx
+        requires { specs.InFx (self.raw +ℤ o.raw) }
+        ensures { result.raw ≡ self.raw +ℤ o.raw }
+    {
+        Fx { raw: self.raw + o.raw }
+    }
+
+    #[total]
+    pub fn sub(self, o: Fx) -> Fx
+        requires { specs.InFx (self.raw -ℤ o.raw) }
+        ensures { result.raw ≡ self.raw -ℤ o.raw }
+    {
+        Fx { raw: self.raw - o.raw }
+    }
+
+    /// The product, rounded to the nearest with halves up. A plain `>> 16` would round every product down, which
+    /// adds up to a steady drift toward negative values.
+    #[total]
+    pub fn mul(self, o: Fx) -> Fx
+        requires { specs.InFx (specs.mul_q16 self.raw o.raw) }
+        ensures { result.raw ≡ specs.mul_q16 self.raw o.raw }
+    {
+        Fx { raw: ((self.raw as i64 * o.raw as i64 + 32768) >> 16) as i32 }
+    }
+
+    /// The quotient, rounded toward zero.
+    #[total]
+    pub fn div(self, o: Fx) -> Fx
+        requires { o.raw ≢ pos 0 }
+        requires { specs.InFx (specs.div_q16 self.raw o.raw) }
+        ensures { result.raw ≡ specs.div_q16 self.raw o.raw }
+    {
+        Fx { raw: (self.raw as i64 * 65536 / o.raw as i64) as i32 }
+    }
+
+    #[total]
+    pub fn add_sat(self, o: Fx) -> Fx
+        ensures { specs.Saturated (self.raw +ℤ o.raw) result.raw }
+    {
+        Fx { raw: saturate(self.raw as i64 + o.raw as i64) }
+    }
+
+    #[total]
+    pub fn sub_sat(self, o: Fx) -> Fx
+        ensures { specs.Saturated (self.raw -ℤ o.raw) result.raw }
+    {
+        Fx { raw: saturate(self.raw as i64 - o.raw as i64) }
+    }
+
+    #[total]
+    pub fn mul_sat(self, o: Fx) -> Fx
+        ensures { specs.Saturated (specs.mul_q16 self.raw o.raw) result.raw }
+    {
+        Fx { raw: saturate((self.raw as i64 * o.raw as i64 + 32768) >> 16) }
+    }
+
+    #[total]
+    pub fn neg(self) -> Fx
+        requires { self.raw ≢ pos 0 -ℤ pos 2147483648 }
+        ensures { result.raw ≡ pos 0 -ℤ self.raw }
+    {
+        Fx { raw: -self.raw }
+    }
+
+    #[total]
+    pub fn abs(self) -> Fx
+        requires { self.raw ≢ pos 0 -ℤ pos 2147483648 }
+        ensures { pos 0 ≤ℤ self.raw → result.raw ≡ self.raw }
+        ensures { self.raw <ℤ pos 0 → result.raw ≡ pos 0 -ℤ self.raw }
+    {
+        if self.raw < 0 { Fx { raw: -self.raw } } else { self }
+    }
+
+    #[total]
+    pub fn min(self, o: Fx) -> Fx
+        ensures { self.raw ≤ℤ o.raw → result.raw ≡ self.raw }
+        ensures { o.raw <ℤ self.raw → result.raw ≡ o.raw }
+    {
+        if self.raw <= o.raw { self } else { o }
+    }
+
+    #[total]
+    pub fn max(self, o: Fx) -> Fx
+        ensures { o.raw ≤ℤ self.raw → result.raw ≡ self.raw }
+        ensures { self.raw <ℤ o.raw → result.raw ≡ o.raw }
+    {
+        if o.raw <= self.raw { self } else { o }
+    }
+
+    /// `self` moved into `[lo, hi]`.
+    #[total]
+    pub fn clamp(self, lo: Fx, hi: Fx) -> Fx
+        requires { lo.raw ≤ℤ hi.raw }
+        ensures { lo.raw ≤ℤ result.raw × result.raw ≤ℤ hi.raw }
+        ensures inside { lo.raw ≤ℤ self.raw → self.raw ≤ℤ hi.raw → result.raw ≡ self.raw }
+    {
+        if self.raw < lo.raw {
+            lo
+        } else if self.raw > hi.raw {
+            hi
+        } else {
+            self
+        }
+    }
+
+    /// `a + (b - a) * t`, with the product rounded as in `mul`. The difference is taken in `i64`, so any `a` and `b`
+    /// will do.
+    #[total]
+    pub fn lerp(a: Fx, b: Fx, t: Fx) -> Fx
+        requires { pos 0 ≤ℤ t.raw × t.raw ≤ℤ pos 65536 }
+        ensures { result.raw ≡ a.raw +ℤ specs.mul_q16 (b.raw -ℤ a.raw) t.raw }
+        ensures { specs.Between a.raw b.raw result.raw }
+    {
+        let d = b.raw as i64 - a.raw as i64;
+        Fx { raw: (a.raw as i64 + ((d * t.raw as i64 + 32768) >> 16)) as i32 }
+    }
+
+    /// The largest whole number at most `self`.
+    #[total]
+    pub fn floor_int(self) -> i32
+        ensures { result ≡ specs.floor_q16 self.raw }
+    {
+        self.raw >> 16
+    }
+
+    /// The nearest whole number, halves up.
+    #[total]
+    pub fn round_int(self) -> i32
+        ensures { result ≡ specs.round_q16 self.raw }
+    {
+        ((self.raw as i64 + 32768) >> 16) as i32
+    }
+
+    /// What is left after `floor_int`, in `[0, 1)`.
+    #[total]
+    pub fn frac(self) -> Fx
+        ensures { result.raw ≡ self.raw -ℤ specs.floor_q16 self.raw *ℤ pos 65536 }
+        ensures { pos 0 ≤ℤ result.raw × result.raw <ℤ pos 65536 }
+    {
+        Fx { raw: self.raw - (self.raw >> 16) * 65536 }
+    }
+
+    /// The same value as an `Fxw`.
+    #[total]
+    pub fn widen(self) -> Fxw
+        ensures { result.raw ≡ self.raw *ℤ pos 65536 }
+    {
+        Fxw { raw: self.raw as i64 * 65536 }
+    }
+
+    /// The exact product, as an `Fxw`.
+    #[total]
+    pub fn mul_wide(self, o: Fx) -> Fxw
+        ensures { result.raw ≡ self.raw *ℤ o.raw }
+    {
+        Fxw { raw: self.raw as i64 * o.raw as i64 }
+    }
+}
+
+/// `v` moved into `Fx`'s range.
+#[total]
+fn saturate(v: i64) -> i32
+    ensures { specs.Saturated v result }
+{
+    if v < -2147483648 {
+        -2147483648
+    } else if v > 2147483647 {
+        2147483647
+    } else {
+        v as i32
+    }
+}

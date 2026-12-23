@@ -1,0 +1,8 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/// A Q32.32 number: its value is `raw / 2^32`. `Fx::widen` and `Fx::mul_wide` make one exactly.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Fxw {
+    pub raw: i64,
+}

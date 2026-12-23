@@ -1,0 +1,49 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- The arithmetic that `Fx`'s contracts are stated in (specs/0004-math.md, "Crate engine/fixed"). A raw value is
+-- an integer: an `Fx` with raw value `x` stands for `x / 65536`.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌
+from RattleIntegers.Integer use floor_div, negsuc, neg_ℤ, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- An `i32`: the raw values an `Fx` can hold.
+abbrev pub InFx : ℤ → Type 0
+InFx x = (pos 0 -ℤ pos 2147483648) ≤ℤ x × x <ℤ pos 2147483648
+
+-- An `i64`: the raw values an `Fxw` can hold.
+abbrev pub InFxw : ℤ → Type 0
+InFxw x = (pos 0 -ℤ pos 9223372036854775808) ≤ℤ x × x <ℤ pos 9223372036854775808
+
+-- The product of two raw values, rounded to the nearest, halves up (plumb's `fp_mul`).
+abbrev pub mul_q16 : ℤ → ℤ → ℤ
+mul_q16 a b = floor_div (a *ℤ b +ℤ pos 32768) 65536
+
+-- The quotient of two raw values, rounded toward zero.
+abbrev pub div_q16 : ℤ → ℤ → ℤ
+div_q16 a b = (a *ℤ pos 65536) /ℤ b
+
+-- `num / den` as a raw value, rounded to the nearest, halves up like `mul_q16`.
+abbrev pub ratio_q16 : ℤ → ℤ → ℤ
+ratio_q16 num (pos d) = floor_div (num *ℤ pos 131072 +ℤ pos d) (2 * d)
+ratio_q16 num (negsuc d) = floor_div (neg_ℤ num *ℤ pos 131072 +ℤ pos (suc d)) (2 * suc d)
+
+-- The whole part of a raw value, rounded down, and to the nearest with halves up.
+abbrev pub floor_q16 : ℤ → ℤ
+floor_q16 x = floor_div x 65536
+
+abbrev pub round_q16 : ℤ → ℤ
+round_q16 x = floor_div (x +ℤ pos 32768) 65536
+
+-- `r` is `v` moved into `Fx`'s range: `v` itself if it fits, otherwise the nearer end.
+abbrev pub Saturated : ℤ → ℤ → Type 0
+Saturated v r =
+    (InFx v → r ≡ v)
+    × (v <ℤ pos 0 -ℤ pos 2147483648 → r ≡ pos 0 -ℤ pos 2147483648)
+    × (pos 2147483647 <ℤ v → r ≡ pos 2147483647)
+
+-- `r` lies between `a` and `b`, in whichever order they come.
+abbrev pub Between : ℤ → ℤ → ℤ → Type 0
+Between a b r = (a ≤ℤ b → a ≤ℤ r × r ≤ℤ b) × (b ≤ℤ a → b ≤ℤ r × r ≤ℤ a)
