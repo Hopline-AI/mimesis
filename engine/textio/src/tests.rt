@@ -1,0 +1,254 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The build proves every reader and writer total. These tests check what they mean: `write_fx` reads back exactly
+//! with at most 5 fraction digits, and every error names its line and column.
+
+use super::*;
+use fixed::{Fx, Fxw};
+use std::vec::Vec;
+
+/// xorshift64: the test's own seeded source.
+#[derive(Drop)]
+struct Cases {
+    state: u64,
+}
+
+impl Cases {
+    fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+}
+
+/// How many digits follow the `.`, if there is one.
+fn fraction_digits(s: &Vec<u8>) -> usize {
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == b'.' {
+            return s.len() - i - 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// `write_fx`, then `Line::fx` and `Line::end`: whether `x` comes back, in at most 5 fraction digits.
+fn round_trips(x: Fx) -> bool {
+    let mut out: Vec<u8> = Vec::new();
+    write_fx(&mut out, x);
+    if fraction_digits(&out) > 5 {
+        return false;
+    }
+    let mut lexer = Lexer::new(&out);
+    let mut line = lexer.next_line().unwrap();
+    let back = line.fx().unwrap();
+    back == x && line.end().is_ok()
+}
+
+fn written(x: Fx) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    write_fx(&mut out, x);
+    out
+}
+
+/// Whether every fraction with whole part `w` round-trips.
+fn every_fraction_of(w: i64) -> bool
+    requires { (pos 0 -ℤ pos 32768) ≤ℤ w × w ≤ℤ pos 32767 }
+{
+    let mut f: u32 = 0;
+    while f < 65536 {
+        if !round_trips(Fx { raw: (w * 65536 + f as i64) as i32 }) {
+            return false;
+        }
+        f += 1;
+    }
+    true
+}
+
+#[test]
+fn every_fraction_round_trips_at_the_edges() {
+    assert!(every_fraction_of(0) && every_fraction_of(-1) && every_fraction_of(1));
+    assert!(every_fraction_of(32767) && every_fraction_of(-32768));
+}
+
+#[test]
+fn a_million_random_values_round_trip() {
+    let mut cases = Cases { state: 0x2545f4914f6cdd1d };
+    let mut n: u32 = 0;
+    while n < 1000000 {
+        assert!(round_trips(Fx { raw: ((cases.next() % 4294967296) as i64 - 2147483648) as i32 }));
+        n += 1;
+    }
+}
+
+#[test]
+fn shortest_forms() {
+    assert!(written(Fx::ONE) == b"1".to_vec() && written(Fx { raw: -32768 }) == b"-0.5".to_vec());
+    assert!(written(Fx::EPS) == b"0.00002".to_vec() && written(Fx { raw: 205888 }) == b"3.1416".to_vec());
+    assert!(written(Fx::MAX) == b"32767.99998".to_vec() && written(Fx::MIN) == b"-32768".to_vec());
+    assert!(written(Fx { raw: 6554 }) == b"0.1".to_vec() && written(Fx::ZERO) == b"0".to_vec());
+}
+
+#[test]
+fn integers_and_wide_numbers() {
+    let text = b"-9223372036854775808 9223372036854775807 18446744073709551615 0xFFffFFffFFffFFff 0x1f\n";
+    let mut lexer = Lexer::new(text);
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.int_i64().unwrap() == -9223372036854775807 - 1 && line.int_i64().unwrap() == 9223372036854775807);
+    assert!(line.uint_u64().unwrap() == 18446744073709551615 && line.hex_u64().unwrap() == 18446744073709551615);
+    assert!(line.hex_u64().unwrap() == 31 && line.end().is_ok());
+    let wide = b"-2147483648 0.5 2147483647.999999999 -0.000000001\n";
+    let mut lexer = Lexer::new(wide);
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.fxw().unwrap() == Fxw { raw: -9223372036854775807 - 1 } && line.fxw().unwrap() == Fxw { raw: 2147483648 });
+    // 2^-32 is about 2.3 · 10^-10, so 10^-9 rounds to 4 raw units.
+    assert!(line.fxw().unwrap() == Fxw { raw: 9223372036854775804 } && line.fxw().unwrap() == Fxw { raw: -4 });
+    let mut out: Vec<u8> = Vec::new();
+    write_int(&mut out, -9223372036854775807 - 1);
+    let wides: [i64; 6] = [-6442450944, 4294967295, -1, 9223372036854775807, -9223372036854775807 - 1, 12884901887];
+    for &raw in &wides {
+        out.push(b' ');
+        write_fxw(&mut out, Fxw { raw });
+    }
+    // A fraction that rounds up to 1 carries, except where the whole part would leave the range.
+    assert!(out == b"-9223372036854775808 -1.5 1 0 2147483647.999999999 -2147483648 3".to_vec());
+}
+
+/// `v + 2^63`, which keeps the order of `i64` values.
+fn biased(v: i64) -> u64 {
+    if v < 0 { (v + 9223372036854775807 + 1) as u64 } else { v as u64 + 9223372036854775808 }
+}
+
+/// `write_fxw`, then `Line::fxw`: how far the value read back is from `x`, in units of `2^-32`, or `None` if it does
+/// not read back.
+fn fxw_error(x: Fxw) -> Option<u64> {
+    let mut out: Vec<u8> = Vec::new();
+    write_fxw(&mut out, x);
+    let mut lexer = Lexer::new(&out);
+    let mut line = lexer.next_line().unwrap();
+    match line.fxw() {
+        Ok(back) => {
+            if line.end().is_err() {
+                None
+            } else {
+                let (a, b) = (biased(back.raw), biased(x.raw));
+                Some(if a >= b { a - b } else { b - a })
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+#[test]
+fn wide_numbers_read_back_within_3_units() {
+    let mut cases = Cases { state: 0x9e3779b97f4a7c15 };
+    let mut n: u32 = 0;
+    while n < 100000 {
+        let r = cases.next();
+        let raw = if r >= 9223372036854775808 { -((r - 9223372036854775808) as i64) - 1 } else { r as i64 };
+        let e = fxw_error(Fxw { raw });
+        assert!(e.is_some() && e.unwrap() <= 3);
+        n += 1;
+    }
+    let edges: [i64; 8] = [0, 1, -1, 4294967294, 4294967295, -4294967295, 9223372036854775807, -9223372036854775807 - 1];
+    for &raw in &edges {
+        let e = fxw_error(Fxw { raw });
+        assert!(e.is_some() && e.unwrap() <= 3);
+    }
+}
+
+#[test]
+fn lines_tokens_and_literals() {
+    let text = b"# a comment\n\n   \nentity cam parent player\r\n  Transform pos=(0,2.5,-6) rot=(0,0,0,1)\n  Camera fov=60deg name=\"a \\\"b\\\"\\\\\\n\"\nmax_speed = 42.5";
+    let mut lexer = Lexer::new(text);
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.number() == 4 && line.keyword(b"entity").is_ok() && line.ident().unwrap() == b"cam");
+    assert!(line.keyword(b"parent").is_ok() && line.ident().unwrap() == b"player" && line.end().is_ok());
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.number() == 5 && line.ident().unwrap() == b"Transform" && line.key_value().unwrap().0 == b"pos");
+    let p = line.vec3().unwrap();
+    assert!(p.0 == Fx::ZERO && p.1.raw == 163840 && p.2.raw == -393216);
+    assert!(line.key_value().unwrap().0 == b"rot");
+    let q = line.quat().unwrap();
+    assert!(q.0 == Fx::ZERO && q.3 == Fx::ONE && line.end().is_ok());
+    let mut line = lexer.next_line().unwrap();
+    let (key, rest) = line.ident().and_then(|_| line.key_value()).unwrap();
+    assert!(key == b"fov" && rest == b"60deg name=\"a \\\"b\\\"\\\\\\n\"");
+    assert!(line.fx().unwrap().raw == 60 * 65536 && line.keyword(b"deg").is_ok());
+    assert!(line.key_value().unwrap().0 == b"name" && line.string().unwrap() == b"a \"b\"\\\n".to_vec());
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.number() == 7 && line.key_value().unwrap().1 == b"42.5" && line.fx().unwrap().raw == 2785280);
+    assert!(lexer.next_line().is_none());
+    let mut out: Vec<u8> = Vec::new();
+    write_vec3(&mut out, (Fx::ZERO, Fx { raw: 163840 }, Fx { raw: -393216 }));
+    out.push(b' ');
+    write_string(&mut out, b"a \"b\"\\\n");
+    assert!(out == b"(0,2.5,-6) \"a \\\"b\\\"\\\\\\n\"".to_vec());
+}
+
+/// The error that `read` gives on the only line of `text`, which is line 3.
+fn error_on_line_3(text: &[u8], read: u8) -> TextError {
+    let mut lexer = Lexer::new(text);
+    let mut line = lexer.next_line().unwrap();
+    let r = if read == 0 {
+        line.ident().map(|_| ())
+    } else if read == 1 {
+        line.keyword(b"entity")
+    } else if read == 2 {
+        line.fx().map(|_| ())
+    } else if read == 3 {
+        line.int_i64().map(|_| ())
+    } else if read == 4 {
+        line.hex_u64().map(|_| ())
+    } else if read == 5 {
+        line.string().map(|_| ())
+    } else if read == 6 {
+        line.vec3().map(|_| ())
+    } else {
+        match line.fx() {
+            Ok(_) => line.end(),
+            Err(e) => Err(e),
+        }
+    };
+    r.unwrap_err()
+}
+
+fn is(e: TextError, col: u32, err: TextErr) -> bool {
+    e.line == 3 && e.col == col && e.err == err
+}
+
+#[test]
+fn every_error_names_its_line_and_column() {
+    assert!(is(error_on_line_3(b"#\n\n  9abc", 0), 3, TextErr::Ident));
+    assert!(is(error_on_line_3(b"#\n\nentity2 x", 1), 1, TextErr::Keyword));
+    assert!(is(error_on_line_3(b"#\n\nx", 2), 1, TextErr::Number));
+    assert!(is(error_on_line_3(b"#\n\n1.", 2), 3, TextErr::Number));
+    assert!(is(error_on_line_3(b"#\n\n 32768", 2), 2, TextErr::Range));
+    assert!(is(error_on_line_3(b"#\n\n9223372036854775808", 3), 1, TextErr::Range));
+    assert!(is(error_on_line_3(b"#\n\n0.1234567891", 2), 12, TextErr::Digits));
+    assert!(is(error_on_line_3(b"#\n\n0y12", 4), 1, TextErr::Hex));
+    assert!(is(error_on_line_3(b"#\n\n0x", 4), 3, TextErr::Hex));
+    assert!(is(error_on_line_3(b"#\n\nabc", 5), 1, TextErr::Str));
+    assert!(is(error_on_line_3(b"#\n\n\"a\\tb\"", 5), 3, TextErr::Escape));
+    assert!(is(error_on_line_3(b"#\n\n\"abc", 5), 1, TextErr::Unclosed));
+    assert!(is(error_on_line_3(b"#\n\n(1,2", 6), 5, TextErr::Punct(b',')));
+    assert!(is(error_on_line_3(b"#\n\n(1,2,3", 6), 7, TextErr::Punct(b')')));
+    assert!(is(error_on_line_3(b"#\n\n1 2", 7), 3, TextErr::End));
+    let mut long: Vec<u8> = Vec::new();
+    long.push(b'#');
+    long.push(b'\n');
+    long.push(b'\n');
+    long.push(b'"');
+    let mut n: u32 = 0;
+    while n < 256 {
+        long.push(b'a');
+        n += 1;
+    }
+    long.push(b'"');
+    assert!(is(error_on_line_3(&long, 5), 257, TextErr::TooLong));
+}

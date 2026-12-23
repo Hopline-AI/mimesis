@@ -1,0 +1,177 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use fixed::{Fx, Fxw};
+use std::vec::Vec;
+
+/// `10^k`, for `k` up to 9.
+#[total]
+fn pow10(k: u32) -> u64
+    ensures { (1 ≤ result) × (result ≤ 1000000000) }
+{
+    match k {
+        0 => 1,
+        1 => 10,
+        2 => 100,
+        3 => 1000,
+        4 => 10000,
+        5 => 100000,
+        6 => 1000000,
+        7 => 10000000,
+        8 => 100000000,
+        _ => 1000000000,
+    }
+}
+
+/// `v` in decimal.
+#[total]
+fn write_uint(out: &mut Vec<u8>, v: u64) {
+    let mut buf = [0u8; 20];
+    let mut n: usize = 20;
+    let mut x = v;
+    while n > 0 {
+        n -= 1;
+        buf[n] = b'0' + (x % 10) as u8;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    while n < 20 {
+        out.push(buf[n]);
+        n += 1;
+    }
+}
+
+/// The last `count` decimal digits of `q`, zero-padded.
+#[total]
+fn write_digits(out: &mut Vec<u8>, q: u64, count: u32)
+    requires { count ≤ 9 }
+{
+    let mut k = count;
+    while k > 0 {
+        k -= 1;
+        out.push(b'0' + (q / pow10(k) % 10) as u8);
+    }
+}
+
+/// The nearest fraction with `d` digits to `frac / one`, halves up, as `q / 10^d`, and what reading `q` back gives.
+#[total]
+fn nearest(frac: u64, one: u64, d: u32) -> (u64, u64)
+    requires { (frac < one) × (one ≤ 4294967296) × (d ≤ 9) }
+{
+    let p = pow10(d);
+    prove! { frac * p ≤ 4294967296 * 1000000000 };
+    let q = (frac * p * 2 + one) / (one * 2);
+    let q = if q > p { p } else { q };
+    prove! { q * one ≤ 1000000000 * 4294967296 };
+    (q, (q * one * 2 + p) / (p * 2))
+}
+
+/// The shortest fraction with at most `max` digits that reads back as `frac / one`, as `q / 10^d`; if none does,
+/// the nearest with `max` digits, less its trailing zeros. `(1, 0)` means it rounds up to 1.
+#[total]
+fn fraction(frac: u64, one: u64, max: u32) -> (u64, u32)
+    requires { (frac < one) × (one ≤ 4294967296) × (1 ≤ max) × (max ≤ 9) }
+    ensures { result.1 ≤ 9 }
+{
+    if frac == 0 {
+        return (0, 0);
+    }
+    let mut d: u32 = 1;
+    while d < max {
+        let (q, back) = nearest(frac, one, d);
+        if back == frac {
+            return (q, d);
+        }
+        d += 1;
+    }
+    let (mut q, _) = nearest(frac, one, max);
+    let mut k = max;
+    while k > 0 && q % 10 == 0 {
+        q /= 10;
+        k -= 1;
+    }
+    (q, k)
+}
+
+/// `m / one` in decimal, after a `-` if `neg` and it is not 0, with the fraction `fraction` gives. A fraction that
+/// rounds up to 1 carries into the whole part only while that stays at most `top`.
+#[total]
+fn write_decimal(out: &mut Vec<u8>, neg: bool, m: u64, one: u64, max: u32, top: u64)
+    requires { (2 ≤ one) × (one ≤ 4294967296) × (1 ≤ max) × (max ≤ 9) }
+{
+    let (q, d) = fraction(m % one, one, max);
+    let whole = m / one;
+    let (whole, q, d) = if d == 0 && q == 1 {
+        if whole < top { (whole + 1, 0, 0) } else { (whole, pow10(max) - 1, max) }
+    } else {
+        (whole, q, d)
+    };
+    if neg && (whole > 0 || d > 0) {
+        out.push(b'-');
+    }
+    write_uint(out, whole);
+    if d > 0 {
+        out.push(b'.');
+        write_digits(out, q, d);
+    }
+}
+
+/// `v` in decimal, with a `-` if it is negative.
+#[total]
+pub fn write_int(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+        write_uint(out, (-(v + 1)) as u64 + 1);
+    } else {
+        write_uint(out, v as u64);
+    }
+}
+
+/// The shortest decimal with at most 5 fraction digits that `Line::fx` reads back as `x`: `1`, `-0.5`, `3.14159`.
+#[total]
+pub fn write_fx(out: &mut Vec<u8>, x: Fx) {
+    let neg = x.raw < 0;
+    let m = if neg { (-(x.raw as i64)) as u64 } else { x.raw as u64 };
+    write_decimal(out, neg, m, 65536, 5, if neg { 32768 } else { 32767 });
+}
+
+/// `x` as the nearest decimal with at most 9 fraction digits, the most that `Line::fxw` reads, which reads back
+/// within `3 · 2^-32` of `x`.
+#[total]
+pub fn write_fxw(out: &mut Vec<u8>, x: Fxw) {
+    let neg = x.raw < 0;
+    let m = if neg { (-(x.raw + 1)) as u64 + 1 } else { x.raw as u64 };
+    write_decimal(out, neg, m, 4294967296, 9, if neg { 2147483648 } else { 2147483647 });
+}
+
+/// `s` in double quotes, with `"`, `\` and line breaks escaped.
+#[total]
+pub fn write_string(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'"');
+    for &c in s {
+        if c == b'"' || c == b'\\' {
+            out.push(b'\\');
+            out.push(c);
+        } else if c == b'\n' {
+            out.push(b'\\');
+            out.push(b'n');
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(b'"');
+}
+
+/// `(x,y,z)`, as `Line::vec3` reads it.
+#[total]
+pub fn write_vec3(out: &mut Vec<u8>, v: (Fx, Fx, Fx)) {
+    out.push(b'(');
+    write_fx(out, v.0);
+    out.push(b',');
+    write_fx(out, v.1);
+    out.push(b',');
+    write_fx(out, v.2);
+    out.push(b')');
+}

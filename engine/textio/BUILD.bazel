@@ -1,0 +1,22 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The line lexer and decimal <-> Fx conversion that every engine text format reads and writes with
+# (specs/0005-ecs-scene.md, "engine/textio").
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "textio",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/fixed",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":textio",
+)
