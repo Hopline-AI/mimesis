@@ -1,0 +1,26 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Another JSON parser reads what write_json writes. `bazel test //engine/diag/...` builds :json_check, and that
+# fails if check.py does.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "write_sample",
+    deps = [
+        "//engine/diag",
+        "@rattle//library/std",
+    ],
+)
+
+genrule(
+    name = "json_check",
+    # In `tools`, the program and all of Rattle's library would be proved a second time, for another configuration.
+    srcs = [
+        "check.py",
+        ":write_sample",
+    ],
+    outs = ["sample.json"],
+    cmd = "$(execpath :write_sample) > $@ && python3 $(execpath check.py) < $@",
+)

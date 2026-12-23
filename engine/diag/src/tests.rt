@@ -1,0 +1,75 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{CODES, Change, Diagnostic, Edit, Severity, lookup, write_json};
+
+fn is_written_as(d: &Diagnostic, line: &[u8]) -> bool {
+    let mut out = Vec::new();
+    write_json(d, &mut out);
+    out.as_slice() == line
+}
+
+// Each test of write_json passes another severity, so that all three words are tested.
+fn sample(severity: Severity, message: &str, edits: Vec<Edit>) -> Diagnostic {
+    Diagnostic {
+        code: *b"TRK011",
+        severity,
+        file: String::from("a.track"),
+        line: 14,
+        col: 29,
+        message: String::from(message),
+        fix: String::from("raise it"),
+        edits,
+    }
+}
+
+#[test]
+fn writes_one_line_without_edits() {
+    assert!(is_written_as(
+        &sample(Severity::Error, "too tight", Vec::new()),
+        b"{\"code\":\"TRK011\",\"severity\":\"error\",\"file\":\"a.track\",\"line\":14,\"col\":29,\"message\":\"too tight\",\"fix\":\"raise it\"}\n",
+    ));
+}
+
+#[test]
+fn escapes_strings() {
+    assert!(is_written_as(
+        &sample(Severity::Warning, "say \"hi\" \\ \n\t\u{1f} é", Vec::new()),
+        b"{\"code\":\"TRK011\",\"severity\":\"warning\",\"file\":\"a.track\",\"line\":14,\"col\":29,\"message\":\"say \\\"hi\\\" \\\\ \\n\\u0009\\u001f \xc3\xa9\",\"fix\":\"raise it\"}\n",
+    ));
+}
+
+#[test]
+fn writes_edits() {
+    let mut edits = Vec::new();
+    edits.push(Edit { file: String::from("a.track"), line: 14, change: Change::Replace(String::from("new")) });
+    edits.push(Edit { file: String::from("b.track"), line: 0, change: Change::Insert(String::from("more")) });
+    assert!(is_written_as(
+        &sample(Severity::Info, "too tight", edits),
+        b"{\"code\":\"TRK011\",\"severity\":\"info\",\"file\":\"a.track\",\"line\":14,\"col\":29,\"message\":\"too tight\",\"fix\":\"raise it\",\"edits\":[{\"file\":\"a.track\",\"line\":14,\"replace\":\"new\"},{\"file\":\"b.track\",\"line\":0,\"insert\":\"more\"}]}\n",
+    ));
+}
+
+#[test]
+fn codes_are_sorted_and_unique() {
+    for i in 1..CODES.len() {
+        assert!(CODES[i - 1].code < CODES[i].code);
+    }
+}
+
+#[test]
+fn finds_every_code() {
+    for entry in &CODES {
+        match lookup(&entry.code) {
+            Some(found) => assert!(found.code == entry.code && found.meaning == entry.meaning),
+            None => panic!(),
+        }
+    }
+}
+
+#[test]
+fn unknown_codes_are_none() {
+    assert!(lookup(b"ZZZ999").is_none());
+    assert!(lookup(b"TRK01").is_none());
+    assert!(lookup(b"").is_none());
+}

@@ -11,6 +11,9 @@ cd "$root"
 echo "== specs and docs"
 scripts/check-specs.sh
 
+echo "== diagnostic codes"
+scripts/check-diag.sh
+
 echo "== shell scripts"
 if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh scripts/tests/*.sh; else echo "shellcheck not installed, skipped"; fi
 for t in scripts/tests/*-test.sh; do bash "$t"; done

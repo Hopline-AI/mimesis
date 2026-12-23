@@ -1,0 +1,27 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.diag.crate.given use json-write_edits-given, json-write_string-given
+from Rattle.diag.specs use all_escaped, edits, more_edits, quoted
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- What is written, with what the loop still has to write, is what the function promises.
+
+abbrev pub json-write_edits {𝓁} : json-write_edits-given {𝓁, _}
+json-write_edits = record {
+  loop-edit = λ now.
+    now.out.old ++ more_edits now.edit-iterator ++ bytes "]"
+      ≡ now.args.out.old ++ edits now.args.edits.now;
+}
+
+abbrev pub json-write_string {𝓁} : json-write_string-given {𝓁, _}
+json-write_string = record {
+  loop-byte = λ now.
+    now.out.old ++ all_escaped now.byte-iterator ++ bytes "\""
+      ≡ now.args.out.old ++ quoted now.args.text.now;
+}

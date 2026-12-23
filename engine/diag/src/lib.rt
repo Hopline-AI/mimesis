@@ -1,0 +1,51 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The one diagnostics crate: every engine crate and tool reports errors as a `Diagnostic`, which `write_json`
+//! writes as one line of JSON. Spec: specs/0009-assets-schema.md, "Diagnostics".
+
+#![targets("x86_64-linux")]
+
+mod codes;
+mod json;
+#[cfg(test)]
+mod tests;
+
+pub use codes::{CODES, Entry, lookup};
+pub use json::write_json;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Drop)]
+pub struct Diagnostic {
+    /// Three upper-case letters and three digits, listed in `CODES`.
+    pub code: [u8; 6],
+    pub severity: Severity,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub message: String,
+    pub fix: String,
+    /// The fix as edits. Empty unless the fix is mechanical.
+    pub edits: Vec<Edit>,
+    ghost has_code: { specs.is_code code ≡ true },
+}
+
+#[derive(Drop)]
+pub struct Edit {
+    pub file: String,
+    pub line: u32,
+    pub change: Change,
+}
+
+/// What an edit does at its line, with the new text.
+#[derive(Drop)]
+pub enum Change {
+    Replace(String),
+    Insert(String),
+}

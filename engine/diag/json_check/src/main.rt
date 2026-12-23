@@ -1,0 +1,28 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Prints one diagnostic whose text needs every kind of escape. check.py expects exactly these values.
+
+use diag::{Change, Diagnostic, Edit, Severity, write_json};
+use std::io::Write;
+
+#[unconfined]
+fn main() {
+    let mut edits = Vec::new();
+    edits.push(Edit { file: String::from("a.track"), line: 14, change: Change::Replace(String::from("name \"é\"")) });
+    edits.push(Edit { file: String::from("a.track"), line: 15, change: Change::Insert(String::from("lanes 1 1")) });
+
+    let d = Diagnostic {
+        code: *b"TRK011",
+        severity: Severity::Error,
+        file: String::from("a.track"),
+        line: 14,
+        col: 4294967295,
+        message: String::from("quote \" backslash \\ newline \n tab \t escape \u{1b} non-ASCII é 弯 🏍"),
+        fix: String::from(""),
+        edits,
+    };
+    let mut line = Vec::new();
+    write_json(&d, &mut line);
+    std::io::stdout().write_all(line.as_slice()).unwrap();
+}

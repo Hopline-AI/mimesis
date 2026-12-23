@@ -1,0 +1,130 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The JSON form of a diagnostic. `specs/Lib.antt` says which bytes that is.
+
+use crate::{Change, Diagnostic, Edit, Severity};
+
+/// Appends the diagnostic as one line of JSON, ending in a newline.
+#[total]
+pub fn write_json(d: &Diagnostic, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.line d.now }
+{
+    out.extend_from_bytes(b"{\"code\":");
+    write_string(&d.code, out);
+    out.extend_from_bytes(b",\"severity\":");
+    write_string(severity_name(d.severity), out);
+    out.push(b',');
+    write_place(&d.file, d.line, out);
+    out.extend_from_bytes(b",\"col\":");
+    write_number(d.col, out);
+    out.extend_from_bytes(b",\"message\":");
+    write_string(d.message.as_bytes(), out);
+    out.extend_from_bytes(b",\"fix\":");
+    write_string(d.fix.as_bytes(), out);
+    write_edits(&d.edits, out);
+    out.extend_from_bytes(b"}\n");
+}
+
+#[total]
+fn severity_name(severity: Severity) -> &'static [u8]
+    ensures { result.now ≡ specs.severity_name severity }
+{
+    match severity {
+        Severity::Error => b"error",
+        Severity::Warning => b"warning",
+        Severity::Info => b"info",
+    }
+}
+
+#[total]
+fn write_place(file: &String, line: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.place file.now line }
+{
+    out.extend_from_bytes(b"\"file\":");
+    write_string(file.as_bytes(), out);
+    out.extend_from_bytes(b",\"line\":");
+    write_number(line, out);
+}
+
+#[total]
+fn write_edits(edits: &[Edit], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.edits edits.now }
+{
+    if edits.len() == 0 {
+        return;
+    }
+    out.extend_from_bytes(b",\"edits\":[");
+    write_edit(&edits[0], out);
+    for edit in edits.split_at(1).1 {
+        out.push(b',');
+        write_edit(edit, out);
+    }
+    out.push(b']');
+}
+
+#[total]
+fn write_edit(edit: &Edit, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.edit edit.now }
+{
+    out.push(b'{');
+    write_place(&edit.file, edit.line, out);
+    let text = match &edit.change {
+        Change::Replace(text) => {
+            out.extend_from_bytes(b",\"replace\":");
+            text
+        }
+        Change::Insert(text) => {
+            out.extend_from_bytes(b",\"insert\":");
+            text
+        }
+    };
+    write_string(text.as_bytes(), out);
+    out.push(b'}');
+}
+
+#[total]
+fn write_number(n: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.of_natural n }
+{
+    out.extend_from_bytes(n.to_string().as_bytes());
+}
+
+/// Writes UTF-8 text in quotes, escaped as RFC 8259 asks.
+#[total]
+fn write_string(text: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.quoted text.now }
+{
+    out.push(b'"');
+    for &byte in text {
+        write_escaped(byte, out);
+    }
+    out.push(b'"');
+}
+
+#[total]
+fn write_escaped(byte: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.escaped byte }
+{
+    if byte == b'"' {
+        out.extend_from_bytes(b"\\\"");
+    } else if byte == b'\\' {
+        out.extend_from_bytes(b"\\\\");
+    } else if byte == b'\n' {
+        out.extend_from_bytes(b"\\n");
+    } else if byte < 0x20 {
+        out.extend_from_bytes(b"\\u00");
+        out.push(hex_digit(byte / 16));
+        out.push(hex_digit(byte % 16));
+    } else {
+        out.push(byte);
+    }
+}
+
+#[total]
+fn hex_digit(n: u8) -> u8
+    requires { n < 16 }
+    ensures { result ≡ specs.hex_digit n }
+{
+    if n < 10 { b'0' + n } else { b'a' + (n - 10) }
+}

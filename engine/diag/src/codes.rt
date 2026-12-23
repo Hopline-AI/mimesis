@@ -1,0 +1,42 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The registry of diagnostic codes, the same table as engine/diag/codes.txt (scripts/check-diag.sh compares them).
+
+use crate::Severity;
+
+pub struct Entry {
+    pub code: [u8; 6],
+    /// `None` if the code is retired, so nothing may report it any more.
+    pub severity: Option<Severity>,
+    pub meaning: &'static str,
+}
+
+pub static CODES: [Entry; 14] = [
+    Entry { code: *b"TRK001", severity: Some(Severity::Error), meaning: "syntax error" },
+    Entry { code: *b"TRK002", severity: Some(Severity::Error), meaning: "unknown keyword or option" },
+    Entry { code: *b"TRK003", severity: Some(Severity::Error), meaning: "missing track, start or segment statement" },
+    Entry { code: *b"TRK004", severity: Some(Severity::Error), meaning: "close auto cannot close the loop" },
+    Entry { code: *b"TRK005", severity: Some(Severity::Error), meaning: "statement given twice but allowed once" },
+    Entry { code: *b"TRK006", severity: Some(Severity::Error), meaning: "value out of range" },
+    Entry { code: *b"TRK010", severity: Some(Severity::Error), meaning: "track crosses or nearly touches itself" },
+    Entry { code: *b"TRK011", severity: Some(Severity::Error), meaning: "curve radius below 25 m" },
+    Entry { code: *b"TRK012", severity: Some(Severity::Error), meaning: "grade above 12 %" },
+    Entry { code: *b"TRK013", severity: Some(Severity::Error), meaning: "track length outside 1.5 to 6 km" },
+    Entry { code: *b"TRK020", severity: Some(Severity::Error), meaning: "feature, range, checkpoint or trigger outside the track" },
+    Entry { code: *b"TRK021", severity: Some(Severity::Error), meaning: "checkpoints not increasing, or fewer than 2 on a loop" },
+    Entry { code: *b"TRK022", severity: Some(Severity::Error), meaning: "laps given without close" },
+    Entry { code: *b"TRK030", severity: Some(Severity::Warning), meaning: "generator could not meet the whole request" },
+];
+
+#[total]
+pub fn lookup(code: &[u8]) -> Option<&'static Entry>
+    ensures { (entry : _) → result ≡ Some entry → entry.now.code ≡ code.now }
+{
+    for entry in &CODES {
+        if entry.code.as_slice() == code {
+            return Some(entry);
+        }
+    }
+    None
+}

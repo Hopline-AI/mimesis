@@ -1,0 +1,24 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.diag.crate.needs use json-write_json-returns-goal
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (with_lists, append-nil, append_assoc)
+
+-- Each call's fact, from the last to the first, says what it appended. That is too many for the default tactic.
+pub json-write_json-returns {𝓁} : json-write_json-returns-goal {𝓁}
+json-write_json-returns known =
+    rw (known.extend_from_bytes-6.ensures.value, known.write_edits.ensures.value, known.deref.ensures.value,
+        known.write_string-4.ensures.value, known.as_bytes-2.ensures.same,
+        known.extend_from_bytes-5.ensures.value, known.write_string-3.ensures.value,
+        known.as_bytes.ensures.same, known.extend_from_bytes-4.ensures.value,
+        known.write_number.ensures.value, known.extend_from_bytes-3.ensures.value,
+        known.write_place.ensures.value, known.push.ensures.value, known.write_string-2.ensures.value,
+        known.severity_name.ensures.value, known.extend_from_bytes-2.ensures.value,
+        known.write_string.ensures.value, known.extend_from_bytes.ensures.value)
+      (simp append_assoc)
