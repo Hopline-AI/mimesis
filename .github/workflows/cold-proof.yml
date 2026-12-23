@@ -1,0 +1,36 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Proves everything again each night, without any cache: a stale or poisoned cache entry could hide a failing proof
+# from the gate in ci.yml. The setup and the gate step are the same as there.
+name: cold-proof
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cold-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360 # GitHub's limit
+    env:
+      MIMESIS_REQUIRE_RATTLE: 1
+      MIMESIS_BAZEL_CONFIG: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - name: Rattle toolchain
+        run: scripts/ci-setup.sh
+      - name: Tools
+        run: bazel --version && shellcheck --version | head -2
+      # Has to be in the ci config: gate.sh passes --config=ci, whose own --disk_cache would override a plain option.
+      # .bazelrc imports user.bazelrc last, so this one wins.
+      - name: Turn off the disk cache
+        run: echo 'common:ci --disk_cache=' >> user.bazelrc
+      - name: Gate
+        run: RATTLE_SRC="$HOME/rattle-src" scripts/gate.sh
