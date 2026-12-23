@@ -1,16 +1,18 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The simulation's number system (specs/0004-math.md): `Fx`, a Q16.16 number in an `i32`, and `Fxw`, a Q32.32
-//! number in an `i64` for products and sums that would leave `Fx`'s range. Simulation code never uses floats, so
-//! the same inputs give bit-identical results on every machine.
+//! The simulation's number system (specs/0004-math.md): `Fx`, a Q16.16 number in an `i32`, `Fxw`, a Q32.32 number
+//! in an `i64` for products and sums that would leave `Fx`'s range, and `isqrt_u64`. Simulation code never uses
+//! floats, so the same inputs give bit-identical results on every machine.
 
 #![targets("x86_64-linux")]
 
 mod fx;
+mod sqrt;
 mod wide;
 #[cfg(test)]
 mod tests;
 
 pub use fx::{FRAC_BITS, Fx};
+pub use sqrt::isqrt_u64;
 pub use wide::Fxw;

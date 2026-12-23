@@ -1,8 +1,38 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-/// A Q32.32 number: its value is `raw / 2^32`. `Fx::widen` and `Fx::mul_wide` make one exactly.
+use crate::fx::Fx;
+
+/// A Q32.32 number: its value is `raw / 2^32`. Dot products, squared lengths and sums of arc lengths, which would
+/// leave `Fx`'s range, are `Fxw`. `Fx::widen` and `Fx::mul_wide` make one exactly.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fxw {
     pub raw: i64,
+}
+
+impl Fxw {
+    #[total]
+    pub fn add(self, o: Fxw) -> Fxw
+        requires { specs.InFxw (self.raw +ℤ o.raw) }
+        ensures { result.raw ≡ self.raw +ℤ o.raw }
+    {
+        Fxw { raw: self.raw + o.raw }
+    }
+
+    #[total]
+    pub fn sub(self, o: Fxw) -> Fxw
+        requires { specs.InFxw (self.raw -ℤ o.raw) }
+        ensures { result.raw ≡ self.raw -ℤ o.raw }
+    {
+        Fxw { raw: self.raw - o.raw }
+    }
+
+    /// The nearest `Fx`, halves up.
+    #[total]
+    pub fn to_fx(self) -> Fx
+        requires { specs.InFx (specs.round_q16 self.raw) }
+        ensures { result.raw ≡ specs.round_q16 self.raw }
+    {
+        Fx { raw: ((self.raw + 32768) >> 16) as i32 }
+    }
 }

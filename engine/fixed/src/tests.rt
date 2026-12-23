@@ -6,6 +6,8 @@
 
 use super::*;
 
+mod sqrt_ref;
+
 const CASES: u32 = 10000;
 
 /// xorshift64: the test's own seeded source, independent of the crate.
@@ -156,4 +158,51 @@ fn signs_and_order() {
     assert!(Fx::ONE.clamp(a, b).raw == Fx::ONE.raw);
     assert!(a < b && Fx::lerp(a, b, Fx::HALF).raw == 32768);
     assert!(Fx::from_int(7).div(Fx::from_int(-2)).raw == -229376);
+}
+
+#[test]
+fn isqrt_at_the_edges_and_every_small_square() {
+    assert!(isqrt_u64(0) == 0 && isqrt_u64(1) == 1 && isqrt_u64(18446744073709551615) == 4294967295);
+    let mut k: u64 = 0;
+    while k < 65536 {
+        // k^2 and (k + 1)^2 - 1, the ends of the inputs whose root is k.
+        assert!(isqrt_u64(k * k) == k && isqrt_u64(k * k + 2 * k) == k);
+        k += 1;
+    }
+}
+
+#[test]
+fn isqrt_brackets_random_values() {
+    let mut cases = Cases { state: 0xd1b54a32d192ed03 };
+    let mut n = 0;
+    while n < CASES {
+        let x = cases.next();
+        let r = isqrt_u64(x);
+        assert!(r * r <= x && (r == 4294967295 || x < (r + 1) * (r + 1)));
+        n += 1;
+    }
+}
+
+#[test]
+fn sqrt_is_within_one_of_f64() {
+    for &(raw, root) in &sqrt_ref::FX {
+        assert!(raw >= 0);
+        let got = Fx { raw }.sqrt().raw as i64;
+        assert!(got - 1 <= root && root <= got + 1);
+    }
+    for &(raw, root) in &sqrt_ref::FXW {
+        assert!(raw >= 0 && raw < 4611686018427387904);
+        let got = Fxw { raw }.sqrt().raw as i64;
+        assert!(got - 1 <= root && root <= got + 1);
+    }
+}
+
+#[test]
+fn wide_sums_and_narrowing() {
+    let (a, b) = (Fxw { raw: 3 * 4294967296 }, Fxw { raw: -4294967296 });
+    assert!(a.add(b).raw == 2 * 4294967296 && a.sub(b).raw == 4 * 4294967296);
+    assert!(Fx::from_int(-7).widen().to_fx().raw == Fx::from_int(-7).raw);
+    // 0.5 and -0.5 raw units round up.
+    assert!(Fxw { raw: 32768 }.to_fx().raw == 1 && Fxw { raw: -32768 }.to_fx().raw == 0);
+    assert!(Fx::from_int(9).sqrt().raw == 196608 && Fx::from_int(2).mul_wide(Fx::from_int(8)).sqrt().raw == 262144);
 }

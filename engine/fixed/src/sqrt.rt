@@ -1,0 +1,61 @@
+// Copyright 2026 plumb contributors
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hopline Private Limited
+
+//! Integer square roots. `isqrt_u64` is adapted from smol-hu/plumb `core/src/lib.rt` @9139547 (third_party/plumb/),
+//! which takes `n ≤ 2^62 - 1`. One more bracket, `2^32`, makes it total over every `u64`.
+
+use crate::fx::Fx;
+use crate::wide::Fxw;
+
+/// The square root of `n`, rounded down. A binary search inside a bracket picked from `n`'s size, so it takes at
+/// most 32 steps and no division.
+#[total]
+pub fn isqrt_u64(n: u64) -> u64
+    ensures { specs.IsISqrt n result }
+    ensures { result < 4294967296 }
+{
+    let mut lo: u64 = 0;
+    let mut hi: u64 = if n < 65536 {
+        256
+    } else if n < 16777216 {
+        4096
+    } else if n < 4294967296 {
+        65536
+    } else if n < 4611686018427387904 {
+        2147483648
+    } else {
+        4294967296
+    };
+    while lo + 1 < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if mid * mid <= n {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+impl Fx {
+    /// The square root, rounded down.
+    #[total]
+    pub fn sqrt(self) -> Fx
+        requires { pos 0 ≤ℤ self.raw }
+        ensures { specs.IsZSqrt (self.raw *ℤ pos 65536) result.raw }
+    {
+        Fx { raw: isqrt_u64(self.raw as u64 * 65536) as i32 }
+    }
+}
+
+impl Fxw {
+    /// The square root, rounded down. The root of a Q32.32 number is a Q16.16 one, and it fits `Fx` below `2^62`.
+    #[total]
+    pub fn sqrt(self) -> Fx
+        requires { pos 0 ≤ℤ self.raw × self.raw <ℤ pos 4611686018427387904 }
+        ensures { specs.IsZSqrt self.raw result.raw }
+    {
+        Fx { raw: isqrt_u64(self.raw as u64) as i32 }
+    }
+}
