@@ -1,0 +1,8 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+pub mod Methods
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.alloc_count.crate.proofs.Methods use
+    impl-Allocator-for-Counting-allocate-by_hand, impl-Allocator-for-Counting-allocate_zeroed-by_hand,
+    impl-Allocator-for-Counting-deallocate-by_hand

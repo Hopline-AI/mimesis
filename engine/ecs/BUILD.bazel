@@ -19,3 +19,9 @@ rattle_test(
     size = "small",
     crate = ":ecs",
 )
+
+# A sample schedule, run for 1,000 ticks under a counting allocator: it must allocate nothing.
+test_suite(
+    name = "no_alloc",
+    tests = ["//engine/ecs/tests/no_alloc:tests"],
+)

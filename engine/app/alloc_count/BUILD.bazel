@@ -1,0 +1,16 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# A global allocator for tests that counts allocations (specs/0005-ecs-scene.md, "Verification").
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "alloc_count",
+    const_eval = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/heap",
+        "@rattle//library/std",
+    ],
+)
