@@ -1,0 +1,87 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::fx::Fx;
+use crate::hash::mix64;
+
+/// SplitMix64's increment.
+const GAMMA: u64 = 0x9e3779b97f4a7c15;
+
+/// xoshiro256** (Blackman and Vigna), reimplemented from the public-domain reference at prng.di.unimi.it. The state
+/// is plain data, so snapshots and `state_hash` include it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rng {
+    pub s: [u64; 4],
+}
+
+impl Rng {
+    /// The next 4 outputs of SplitMix64 started at `seed`. They are never all 0: SplitMix64's output function is a
+    /// bijection and its 4 inputs differ.
+    #[total]
+    pub fn from_seed(seed: u64) -> Rng {
+        let a = seed.wrapping_add(GAMMA);
+        let b = a.wrapping_add(GAMMA);
+        let c = b.wrapping_add(GAMMA);
+        let d = c.wrapping_add(GAMMA);
+        Rng { s: [mix64(a), mix64(b), mix64(c), mix64(d)] }
+    }
+
+    #[total]
+    pub fn next_u64(&mut self) -> u64 {
+        let [s0, s1, s2, s3] = self.s;
+        let result = s1.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let s2 = s2 ^ s0;
+        let s3 = s3 ^ s1;
+        self.s = [s0 ^ s3, s1 ^ s2, s2 ^ (s1 << 17), s3.rotate_left(45)];
+        result
+    }
+
+    /// The high 32 bits of `next_u64`.
+    #[total]
+    pub fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    /// A number below `n`: `(next_u32 · n) >> 32`, with no rejection loop, so a bias under `n · 2^-32`.
+    #[total]
+    pub fn below(&mut self, n: u32) -> u32
+        requires { 0 < n }
+        ensures { result < n }
+    {
+        let x = self.next_u32() as u64;
+        prove! { x * n < 4294967296 * n };
+        ((x * n as u64) >> 32) as u32
+    }
+
+    /// A number in `[0, 1)`, in steps of `Fx::EPS`: the top 16 bits of `next_u64`.
+    #[total]
+    pub fn unit(&mut self) -> Fx
+        ensures { specs.InUnitInterval result.raw }
+    {
+        Fx { raw: (self.next_u64() >> 48) as i32 }
+    }
+
+    /// A number in `[lo, hi)`, in steps of `Fx::EPS`.
+    #[total]
+    pub fn range(&mut self, lo: Fx, hi: Fx) -> Fx
+        requires { (lo.raw <ℤ hi.raw) × specs.InFx (hi.raw -ℤ lo.raw) }
+        ensures { (lo.raw ≤ℤ result.raw) × (result.raw <ℤ hi.raw) }
+    {
+        let span = (hi.raw as i64 - lo.raw as i64) as u32;
+        Fx { raw: (lo.raw as i64 + self.below(span) as i64) as i32 }
+    }
+
+    /// `true` with probability `p`: never for `p ≤ 0`, always for `p ≥ 1`.
+    #[total]
+    pub fn chance(&mut self, p: Fx) -> bool {
+        self.unit().raw < p.raw
+    }
+
+    /// An independent generator for `stream`, one per system: `from_seed` of this generator's next output, mixed
+    /// with SplitMix64's output for `stream`. This generator does not advance.
+    #[total]
+    pub fn fork(&self, stream: u64) -> Rng {
+        let mut copy = *self;
+        Rng::from_seed(copy.next_u64() ^ mix64(stream.wrapping_add(GAMMA)))
+    }
+}

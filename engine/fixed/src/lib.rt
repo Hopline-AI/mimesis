@@ -3,13 +3,16 @@
 
 //! The simulation's number system (specs/0004-math.md): `Fx`, a Q16.16 number in an `i32`, `Fxw`, a Q32.32 number
 //! in an `i64` for products and sums that would leave `Fx`'s range, `isqrt_u64`, `Angle` with table trigonometry,
-//! and the vectors. Simulation code never uses floats, so the same inputs give bit-identical results on every
-//! machine.
+//! the vectors, the seeded `Rng`, the `Hasher` and `WordHasher` hashes and `crc32`. Simulation code never uses
+//! floats, so the same inputs give bit-identical results on every machine.
 
 #![targets("x86_64-linux")]
 
 mod angle;
+mod crc32;
 mod fx;
+mod hash;
+mod rng;
 mod sqrt;
 mod vec;
 mod wide;
@@ -17,7 +20,10 @@ mod wide;
 mod tests;
 
 pub use angle::Angle;
+pub use crc32::crc32;
 pub use fx::{FRAC_BITS, Fx};
+pub use hash::{Hasher, WordHasher};
+pub use rng::Rng;
 pub use sqrt::isqrt_u64;
 pub use vec::{Vec2, Vec3, Vec4, WORLD_HALF};
 pub use wide::Fxw;

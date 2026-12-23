@@ -100,3 +100,7 @@ UnitLength s len scale =
 -- The binary angle nearest `d / 65536` degrees, halves rounded up, wrapped into one turn: `d / 360` BAM.
 abbrev pub bam_of_deg : ℤ → ℕ
 bam_of_deg d = modulo (floor_div (d +ℤ pos 180) 360) 65536
+
+-- A raw value in `[0, 1)`.
+abbrev pub InUnitInterval : ℤ → Type 0
+InUnitInterval x = (pos 0 ≤ℤ x) × (x <ℤ pos 65536)
