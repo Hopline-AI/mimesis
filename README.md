@@ -29,7 +29,7 @@ Clone with submodules (`git clone --recurse-submodules https://github.com/Hoplin
 ```text
 I'm joining mimesis. Read README.md, AGENTS.md, specs/README.md and docs/BUILDING-RATTLE.md, then:
 1. Check my machine: OS and CPU (Rattle needs x86-64 Linux with AVX2; on a Mac, follow the Mac section
-   of docs/BUILDING-RATTLE.md), RAM, bazel (bazelisk), gcc, gh auth, node, jq, tmux. Tell me what's missing
+   of docs/BUILDING-RATTLE.md), RAM, bazel (bazelisk), g++, python3, zstd, gh auth, node, jq, tmux. Tell me what's missing
    and how to install it, but ask before installing anything.
 2. Get the Rattle toolchain: clone anthropics/rattle next to this repo at the commit in RATTLE_REV and
    fetch the prebuilt compiler as the doc describes. Never start a bootstrap without asking me.
