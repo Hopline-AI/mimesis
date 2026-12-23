@@ -5,7 +5,10 @@
 -- generation `get_or gens i 0` and is alive when `get_or alive i false` is true.
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use get_or, length
+from Rattle.ecs.types use entity-Entity
+from RattleGenerated.Prelude use Some
+from native.List use get_elem?, get_or, length
+from std.Logic use ◌≢◌
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
@@ -33,3 +36,36 @@ Lowest index free = (0 < length free) × (index ≡ get_or free (length free - 1
 abbrev pub IsAlive : List ℕ → List Bool → ℕ → ℕ → Type 0
 IsAlive gens alive index generation =
     (index < length alive) × (get_or alive index false ≡ true) × (get_or gens index 0 ≡ generation)
+
+-- A sparse set's entries: the entity at position `i` of `owners` owns the value at position `i`, and `sparse` maps
+-- an entity index to its position, or to NONE. `nobody` is what `owner` gives past the end.
+abbrev pub nobody : entity-Entity
+nobody = record { index = 4294967295; generation = 0 }
+
+abbrev pub owner : List entity-Entity → ℕ → entity-Entity
+owner owners i = get_or owners i nobody
+
+-- Each entry's index maps back to its position.
+abbrev pub PointsBack : List entity-Entity → List ℕ → Type 0
+PointsBack owners sparse = (i : ℕ) → i < length owners
+    → ((owner owners i).index < length sparse) × (get_or sparse (owner owners i).index 0 ≡ i)
+
+-- Every index that isn't NONE maps to an entry with that index.
+abbrev pub PointsForth : List entity-Entity → List ℕ → Type 0
+PointsForth owners sparse = (k : ℕ) → k < length sparse → get_or sparse k 0 ≢ 4294967295
+    → (get_or sparse k 0 < length owners) × ((owner owners (get_or sparse k 0)).index ≡ k)
+
+-- No two entries have the same index.
+abbrev pub Unique : List entity-Entity → Type 0
+Unique owners = (i j : ℕ) → i < length owners → j < length owners → (owner owners i).index ≡ (owner owners j).index → i ≡ j
+
+abbrev pub Is : entity-Entity → entity-Entity → Type 0
+Is a b = (a.index ≡ b.index) × (a.generation ≡ b.generation)
+
+-- No entry is `e`.
+abbrev pub Absent : List entity-Entity → entity-Entity → Type 0
+Absent owners e = (i : ℕ) → i < length owners → Is (owner owners i) e → ⊥
+
+-- The entry at some position is `e`, and its value is `v`.
+abbrev pub HoldsAt : {T : Type 0} → List entity-Entity → List T → entity-Entity → T → Type 0
+HoldsAt owners dense e v = (i : ℕ) × (i < length owners) × Is (owner owners i) e × (get_elem? dense i ≡ Some v)

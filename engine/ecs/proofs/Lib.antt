@@ -1,27 +1,39 @@
 -- Copyright 2026 Hopline Private Limited
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use Some, ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same
 from Rattle.ecs.crate.needs use
+    sparse-impl-SparseSet-T-insert-invariant_of-self-goal, sparse-impl-SparseSet-T-insert-invariant_of-self-2-goal,
+    sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-3-goal,
+    sparse-impl-SparseSet-T-pop_last-invariant_of-self-2-goal, sparse-impl-SparseSet-T-remove-invariant_of-self-goal,
+    sparse-impl-SparseSet-T-remove-returns-clause-unnamed-2-goal,
+    sparse-impl-SparseSet-T-with_capacity-loop-k-preserved-goal,
     entity-impl-Entities-despawn-invariant_of-self-goal, entity-impl-Entities-spawn-invariant_of-self-2-goal,
     entity-impl-Entities-with_capacity-loop-i-preserved-goal
 from Rattle.ecs.crate.proofs.Free use
     inserted, inserted-after, inserted-at, inserted-before, inserted-length, rotated, still-dead
 from Rattle.ecs.crate.proofs.Living use living-nil, living-set-false, living-set-true, living-snoc-false
+from Rattle.ecs.crate.proofs.Sparse use
+    popped-back, popped-forth, pushed-back, pushed-forth, replaced-back, replaced-forth, swapped-back, swapped-forth,
+    unique-of-back
+from Rattle.ecs.specs use HoldsAt, PointsBack, PointsForth, nobody, owner
 from native.List use
+    get_elem?, length-append, length-set, length-take_of_le,
     elements, get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, get_or-take, length, lengths,
     set, take
 from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Bool use false, true
-from std.Path use ◌≡◌
+from std.Path use subst⁻¹, sym, ◌≡◌
 
 pub mod Free
 pub mod Living
+pub mod Sparse
 
 pub ruleset default_tactic = (with_elements, living-nil, living-snoc-false, living-set-true, living-set-false)
 
@@ -165,3 +177,189 @@ entity-impl-Entities-despawn-invariant_of-self known =
       ];
     counted = grind (alive', longer, inv.counted, living-set-false old.alive idx inside was);
   }
+
+-- SparseSet. Each change is one of the lemmas in Sparse.antt, moved onto the code's lists.
+
+-- The `k`th entry made is NONE.
+pub sparse-impl-SparseSet-T-with_capacity-loop-k-preserved {𝓁} : sparse-impl-SparseSet-T-with_capacity-loop-k-preserved-goal {𝓁}
+sparse-impl-SparseSet-T-with_capacity-loop-k-preserved generics known =
+  let inv = known.loop-k.invariant in
+  let k = known.loop-k.k in
+  let sp = known.loop-k.sparse in
+  let p = known.push.ensures.value in
+  ( omega (known.loop-k-test.is, known.k.is)
+  , grind (p, inv.1, lengths, known.k.is)
+  , λ j lt.
+      let cases : (j < k) ⊎ (k ≤ j) = omega in
+      elim cases [
+        | inl below ↦ grind (p, inv.2 j below, get_or-append sp [ 4294967295 ] 0 j (omega (inv.1, below)))
+        | inr here ↦
+            let gone : j - length sp ≡ 0 = omega (lt, here, known.k.is, inv.1) in
+            grind (p, gone, get_or-append_right sp [ 4294967295 ] 0 j (omega (inv.1, here)))
+      ]
+  , inv.3
+  , inv.4 )
+
+-- Replacing: the entry keeps its index.
+pub sparse-impl-SparseSet-T-insert-invariant_of-self {𝓁} : sparse-impl-SparseSet-T-insert-invariant_of-self-goal {𝓁}
+sparse-impl-SparseSet-T-insert-invariant_of-self generics known =
+  let old = known.args.self.old in
+  let e = known.args.e in
+  let inv = known.ranges.self-invariant in
+  let s = known.element-value.value in
+  let ks : e.index < length old.sparse = grind (with_elements, known.if-k-len.is, known.len.ensures.value, known.k.is) in
+  let at : get_or old.sparse e.index 0 ≡ s = grind (with_elements, known.element-value.is, known.k.is) in
+  let f = inv.forth e.index ks (λ none. known.if-s-ne4294967295.is (grind (at, none))) in
+  let sl : s < length old.owners = grind (at, f.0) in
+  let same : e.index ≡ (owner old.owners s).index = grind (at, f.1) in
+  let os : known.borrow-deref_mut.new ≡ set old.owners s e = grind (with_elements) in
+  let ds : known.borrow-deref_mut-then-s-ne4294967295.new ≡ set old.dense s known.args.v = grind (with_elements) in
+  let back = subst⁻¹ (λ l. PointsBack l old.sparse) os (replaced-back old.owners old.sparse s e sl same inv.back) in
+  record {
+    sized =
+      ( grind (os, ds, inv.sized.0, length-set old.owners s e, length-set old.dense s known.args.v)
+      , grind (os, inv.sized.1, length-set old.owners s e) );
+    back = back;
+    forth = subst⁻¹ (λ l. PointsForth l old.sparse) os (replaced-forth old.owners old.sparse s e sl same inv.forth);
+    unique = unique-of-back known.borrow-deref_mut.new old.sparse back;
+  }
+
+pub sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-3 {𝓁}
+    : sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-3-goal {𝓁}
+sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-3 generics known = λ _.
+  let old = known.args.self.old in
+  let e = known.args.e in
+  let v = known.args.v in
+  let inv = known.ranges.self-invariant in
+  let s = known.element-value.value in
+  let ks : e.index < length old.sparse = grind (with_elements, known.if-k-len.is, known.len.ensures.value, known.k.is) in
+  let at : get_or old.sparse e.index 0 ≡ s = grind (with_elements, known.element-value.is, known.k.is) in
+  let f = inv.forth e.index ks (λ none. known.if-s-ne4294967295.is (grind (at, none))) in
+  let sl : s < length old.owners = grind (at, f.0) in
+  let os : known.borrow-deref_mut.new ≡ set old.owners s e = grind (with_elements) in
+  let ds : known.borrow-deref_mut-then-s-ne4294967295.new ≡ set old.dense s v = grind (with_elements) in
+  let it : owner known.borrow-deref_mut.new s ≡ e = grind (os, get_or-set_same old.owners s e nobody sl) in
+  let held : HoldsAt known.borrow-deref_mut.new known.borrow-deref_mut-then-s-ne4294967295.new e v =
+    ( s
+    , grind (os, sl, length-set old.owners s e)
+    , (grind (it), grind (it))
+    , grind (ds, at_set_same old.dense s v (grind (sl, inv.sized.0))) ) in
+  subst⁻¹ (λ x. HoldsAt x.owners x.dense e v) known.end-self held
+
+-- Appending a new entity.
+pub sparse-impl-SparseSet-T-insert-invariant_of-self-2 {𝓁} : sparse-impl-SparseSet-T-insert-invariant_of-self-2-goal {𝓁}
+sparse-impl-SparseSet-T-insert-invariant_of-self-2 generics known =
+  let old = known.args.self.old in
+  let e = known.args.e in
+  let inv = known.ranges.self-invariant in
+  let n = length old.owners in
+  let ks : e.index < length old.sparse = grind (with_elements, known.if-k-len.is, known.len.ensures.value, known.k.is) in
+  let empty : get_or old.sparse e.index 0 ≡ 4294967295 =
+    grind (with_elements, known.element-value.is, known.k.is, known.if-s-ne4294967295.is) in
+  let ln : known.len-len.result ≡ n = known.len-len.ensures.value in
+  let short : n < 4294967295 = omega (known.if-len-cap.is, ln, inv.sized.1, known.ranges.self-cap) in
+  let os : known.borrow-push.new ≡ old.owners ++ [ e ] = known.push.ensures.value in
+  let ds : known.borrow-push-2.new ≡ old.dense ++ [ known.args.v ] = known.push-2.ensures.value in
+  let sp : known.borrow-deref_mut-2.new ≡ set old.sparse e.index n = grind (with_elements, known.k.is, ln) in
+  let back =
+    subst⁻¹ (λ l. PointsBack l known.borrow-deref_mut-2.new) os
+      (subst⁻¹ (λ m. PointsBack (old.owners ++ [ e ]) m) sp (pushed-back old.owners old.sparse e inv.back ks empty short)) in
+  record {
+    sized =
+      ( grind (os, ds, inv.sized.0, length-append old.owners [ e ], length-append old.dense [ known.args.v ])
+      , grind (os, length-append old.owners [ e ], inv.sized.1, known.if-len-cap.is, ln) );
+    back = back;
+    forth =
+      subst⁻¹ (λ l. PointsForth l known.borrow-deref_mut-2.new) os
+        (subst⁻¹ (λ m. PointsForth (old.owners ++ [ e ]) m) sp (pushed-forth old.owners old.sparse e inv.forth ks));
+    unique = unique-of-back known.borrow-push.new known.borrow-deref_mut-2.new back;
+  }
+
+-- Taking the last entry out.
+pub sparse-impl-SparseSet-T-pop_last-invariant_of-self-2 {𝓁} : sparse-impl-SparseSet-T-pop_last-invariant_of-self-2-goal {𝓁}
+sparse-impl-SparseSet-T-pop_last-invariant_of-self-2 generics known =
+  let old = known.args.self.old in
+  let inv = known.ranges.self-invariant in
+  let n = length old.owners in
+  let o = known.in-Some.field-0 in
+  let got : get_elem? old.owners (n - 1) ≡ Some o = grind (known.pop-o.ensures.last, known.in-Some.is) in
+  let c : (n ≡ 0) ⊎ (0 < n) = omega in
+  let nonempty : 0 < n = elim c [ | inl z ↦ absurd (grind (with_elements, got, z)) | inr p ↦ p ] in
+  let is_last : o ≡ owner old.owners (n - 1) = grind (with_elements, got, nonempty) in
+  let os : known.borrow-pop.new ≡ take (n - 1) old.owners = known.pop-o.ensures.rest in
+  let ds : known.borrow-pop-2.new ≡ take (length old.dense - 1) old.dense = known.pop-v.ensures.rest in
+  let sp : known.borrow-deref_mut.new ≡ set old.sparse (owner old.owners (n - 1)).index 4294967295 =
+    grind (with_elements, is_last) in
+  let len : length (take (n - 1) old.owners) ≡ n - 1 = length-take_of_le (n - 1) old.owners (omega nonempty) in
+  let back =
+    subst⁻¹ (λ l. PointsBack l known.borrow-deref_mut.new) os
+      (subst⁻¹ (λ m. PointsBack (take (n - 1) old.owners) m) sp (popped-back old.owners old.sparse inv.back nonempty)) in
+  record {
+    sized =
+      ( grind (os, ds, inv.sized.0, len, length-take_of_le (length old.dense - 1) old.dense (omega (nonempty, inv.sized.0)))
+      , grind (os, len, inv.sized.1) );
+    back = back;
+    forth =
+      subst⁻¹ (λ l. PointsForth l known.borrow-deref_mut.new) os
+        (subst⁻¹ (λ m. PointsForth (take (n - 1) old.owners) m) sp
+          (popped-forth old.owners old.sparse inv.back inv.forth nonempty));
+    unique = unique-of-back known.borrow-pop.new known.borrow-deref_mut.new back;
+  }
+
+-- Removing first swaps `e`'s entry with the last, so that `pop_last` takes it.
+pub sparse-impl-SparseSet-T-remove-invariant_of-self {𝓁} : sparse-impl-SparseSet-T-remove-invariant_of-self-goal {𝓁}
+sparse-impl-SparseSet-T-remove-invariant_of-self generics known =
+  let old = known.args.self.old in
+  let inv = known.ranges.self-invariant in
+  let n = length old.owners in
+  let s = known.in-Some.field-0 in
+  let hit = known.index_of-s.ensures.hit s known.in-Some.is in
+  let t = known.last.result in
+  let tl : t < n = omega (known.last.is, known.len.ensures.value, hit.0) in
+  let x = owner old.owners s in
+  let y = owner old.owners t in
+  let sw = known.swap.ensures.value in
+  let hx : sw.0 ≡ x = grind (with_elements, sw.2, hit.0) in
+  let hy : sw.1 ≡ y = grind (with_elements, sw.3, tl) in
+  let os : known.borrow-deref_mut.new ≡ set (set old.owners s y) t x = grind (with_elements, sw.4, hx, hy) in
+  let ev : known.element-value.value ≡ y = grind (with_elements, known.element-value.is, tl) in
+  let sp3 : known.borrow-deref_mut-3.new ≡ set old.sparse y.index s = grind (with_elements, known.end-value, known.moved.is, ev) in
+  let sp4 : known.borrow-deref_mut-4.new ≡ set known.borrow-deref_mut-3.new x.index t =
+    grind (with_elements, known.end-value-2, hit.1.0) in
+  let sp : known.borrow-deref_mut-4.new ≡ set (set old.sparse y.index s) x.index t = grind (sp3, sp4) in
+  let ds : length known.borrow-deref_mut-2.new ≡ length old.dense = grind (with_elements, lengths, known.swap-2.ensures.value.4) in
+  let len : length (set (set old.owners s y) t x) ≡ n = grind (length-set old.owners s y, length-set (set old.owners s y) t x) in
+  let back =
+    subst⁻¹ (λ l. PointsBack l known.borrow-deref_mut-4.new) os
+      (subst⁻¹ (λ m. PointsBack (set (set old.owners s y) t x) m) sp (swapped-back old.owners old.sparse s t inv.back hit.0 tl)) in
+  record {
+    sized = (grind (ds, os, len, inv.sized.0), grind (os, len, inv.sized.1));
+    back = back;
+    forth =
+      subst⁻¹ (λ l. PointsForth l known.borrow-deref_mut-4.new) os
+        (subst⁻¹ (λ m. PointsForth (set (set old.owners s y) t x) m) sp
+          (swapped-forth old.owners old.sparse s t inv.back inv.forth hit.0 tl));
+    unique = unique-of-back known.borrow-deref_mut.new known.borrow-deref_mut-4.new back;
+  }
+
+-- The value taken out is the one that was at `e`'s position.
+pub sparse-impl-SparseSet-T-remove-returns-clause-unnamed-2 {𝓁} : sparse-impl-SparseSet-T-remove-returns-clause-unnamed-2-goal {𝓁}
+sparse-impl-SparseSet-T-remove-returns-clause-unnamed-2 generics known = λ v some.
+  let old = known.args.self.old in
+  let inv = known.ranges.self-invariant in
+  let n = length old.owners in
+  let s = known.in-Some.field-0 in
+  let hit = known.index_of-s.ensures.hit s known.in-Some.is in
+  let t = known.last.result in
+  let tl : t < n = omega (known.last.is, known.len.ensures.value, hit.0) in
+  let sw = known.swap-2.ensures.value in
+  let d = old.dense in
+  let dl : length d ≡ n = inv.sized.0 in
+  let swapped : known.borrow-deref_mut-2.new ≡ set (set d s sw.1) t sw.0 = grind (with_elements, sw.4) in
+  let len2 : length known.borrow-deref_mut-2.new ≡ n = grind (swapped, dl, length-set d s sw.1, length-set (set d s sw.1) t sw.0) in
+  let got : get_elem? known.borrow-deref_mut-2.new t ≡ Some v =
+    grind (known.pop_last.ensures.last v some, len2, known.last.is, known.len.ensures.value) in
+  let top : get_elem? known.borrow-deref_mut-2.new t ≡ Some sw.0 =
+    grind (swapped, at_set_same (set d s sw.1) t sw.0 (grind (tl, dl, length-set d s sw.1))) in
+  let vx : v ≡ sw.0 = grind (with_elements, got, top) in
+  (s, hit.0, hit.1, grind (with_elements, sw.2, vx))

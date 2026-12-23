@@ -1,0 +1,202 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Sparse sets: one component's values, packed, with an array from entity index to where each value is
+//! (specs/0005-ecs-scene.md, "Sparse sets").
+
+use crate::entity::{EcsError, Entity, NONE};
+use std::vec::Vec;
+
+ghost { from native.List use get_elem? };
+
+/// The values of one component, packed in `dense`, with their entities at the same positions in `owners`.
+/// `sparse[k]` is the position of the value of the entity with index `k`, or `NONE`. Removing moves the last value
+/// into the hole, so the order is a function of the history of inserts and removes.
+#[derive(Drop)]
+pub struct SparseSet<T: Copy> {
+    dense: Vec<T>,
+    owners: Vec<Entity>,
+    sparse: Vec<u32>,
+    cap: u32,
+    ghost sized: { (length dense ≡ length owners) × (length owners ≤ cap) },
+    ghost back: { specs.PointsBack owners sparse },
+    ghost forth: { specs.PointsForth owners sparse },
+    ghost unique: { specs.Unique owners },
+}
+
+impl<T: Copy> SparseSet<T> {
+    /// Room for `cap` values, of entities with indices below `entity_cap`. This is the only allocation.
+    #[total]
+    pub fn with_capacity(entity_cap: u32, cap: u32) -> Result<SparseSet<T>, EcsError>
+        ensures { (s : _) → result ≡ Ok s → (length s.owners ≡ 0) × (length s.sparse ≡ entity_cap) × (s.cap ≡ cap) }
+    {
+        let mut dense: Vec<T> = Vec::new();
+        let mut owners: Vec<Entity> = Vec::new();
+        let mut sparse: Vec<u32> = Vec::new();
+        if dense.try_reserve_exact(cap as usize).is_err()
+            || owners.try_reserve_exact(cap as usize).is_err()
+            || sparse.try_reserve_exact(entity_cap as usize).is_err()
+        {
+            return Err(EcsError::Alloc);
+        }
+        let mut k: u32 = 0;
+        while k < entity_cap {
+            sparse.push(NONE);
+            k += 1;
+        }
+        Ok(SparseSet { dense, owners, sparse, cap })
+    }
+
+    /// Where `e`'s value is, if `e` has one.
+    #[total]
+    pub fn index_of(&self, e: Entity) -> Option<usize>
+        ensures hit { (i : ℕ) → result ≡ Some i → (i < length self.now.owners) × specs.Is (specs.owner self.now.owners i) e }
+        ensures miss { result ≡ None → specs.Absent self.now.owners e }
+    {
+        let k = e.index as usize;
+        if k >= self.sparse.len() {
+            return None;
+        }
+        let s = self.sparse[k];
+        if s == NONE {
+            return None;
+        }
+        let s = s as usize;
+        // The entry at `s` has index `k`; it may be an older entity in the same slot.
+        if self.owners[s].generation != e.generation {
+            return None;
+        }
+        Some(s)
+    }
+
+    /// Gives `e` the value `v`, replacing the one it has. `Full` if it has none and the set is full; `Stale` if its
+    /// index is past `entity_cap`.
+    #[total]
+    pub fn insert(&mut self, e: Entity, v: T) -> Result<(), EcsError>
+        ensures { result ≡ Err types.Stale → (length self.old.sparse ≤ e.index) × (self.new ≡ self.old) }
+        ensures { result ≡ Err types.Full → (length self.old.owners ≡ self.old.cap) × (self.new ≡ self.old) }
+        ensures { result ≡ Ok tt → specs.HoldsAt self.new.owners self.new.dense e v }
+        ensures { (length self.new.sparse ≡ length self.old.sparse) × (self.new.cap ≡ self.old.cap) }
+    {
+        let k = e.index as usize;
+        if k >= self.sparse.len() {
+            return Err(EcsError::Stale);
+        }
+        let s = self.sparse[k];
+        if s != NONE {
+            self.owners[s as usize] = e;
+            self.dense[s as usize] = v;
+            return Ok(());
+        }
+        let len = self.owners.len();
+        if len == self.cap as usize {
+            return Err(EcsError::Full);
+        }
+        self.sparse[k] = len as u32;
+        self.owners.push(e);
+        self.dense.push(v);
+        Ok(())
+    }
+
+    /// Takes `e`'s value out, moving the last value into its place.
+    #[total]
+    pub fn remove(&mut self, e: Entity) -> Option<T>
+        ensures { result ≡ None → specs.Absent self.old.owners e × (self.new ≡ self.old) }
+        ensures { (v : T) → result ≡ Some v → specs.HoldsAt self.old.owners self.old.dense e v }
+        ensures { (v : T) → result ≡ Some v → length self.new.owners + 1 ≡ length self.old.owners }
+        ensures { (length self.new.sparse ≡ length self.old.sparse) × (self.new.cap ≡ self.old.cap) }
+    {
+        let Some(s) = self.index_of(e) else {
+            return None;
+        };
+        let last = self.owners.len() - 1;
+        let moved = self.owners[last].index as usize;
+        self.owners.swap(s, last);
+        self.dense.swap(s, last);
+        self.sparse[moved] = s as u32;
+        self.sparse[e.index as usize] = last as u32;
+        self.pop_last()
+    }
+
+    /// Takes the last value out.
+    #[total]
+    fn pop_last(&mut self) -> Option<T>
+        ensures none { result ≡ None → (length self.old.owners ≡ 0) × (self.new ≡ self.old) }
+        ensures last { (v : T) → result ≡ Some v → get_elem? self.old.dense (length self.old.dense - 1) ≡ Some v }
+        ensures shorter { length self.new.owners ≡ length self.old.owners - 1 }
+        ensures keeps { (length self.new.sparse ≡ length self.old.sparse) × (self.new.cap ≡ self.old.cap) }
+    {
+        let Some(o) = self.owners.pop() else {
+            return None;
+        };
+        let Some(v) = self.dense.pop() else {
+            return None;
+        };
+        self.sparse[o.index as usize] = NONE;
+        Some(v)
+    }
+
+    #[total]
+    pub fn get(&self, e: Entity) -> Option<&T>
+        ensures { (r : _) → result ≡ Some r → specs.HoldsAt self.now.owners self.now.dense e r.now }
+        ensures { result ≡ None → specs.Absent self.now.owners e }
+    {
+        match self.index_of(e) {
+            Some(i) => Some(&self.dense[i]),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn get_mut(&mut self, e: Entity) -> Option<&mut T>
+        ensures { (r : _) → result ≡ Some r → specs.HoldsAt self.old.owners self.old.dense e r.old }
+        ensures { result ≡ None → specs.Absent self.old.owners e }
+    {
+        match self.index_of(e) {
+            Some(i) => Some(&mut self.dense[i]),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.owners }
+    {
+        self.owners.len()
+    }
+
+    #[total]
+    pub fn owner_at(&self, i: usize) -> Entity
+        requires { i < length self.now.owners }
+        ensures { get_elem? self.now.owners i ≡ Some result }
+    {
+        self.owners[i]
+    }
+
+    #[total]
+    pub fn value_at(&self, i: usize) -> &T
+        requires { i < length self.now.owners }
+        ensures { get_elem? self.now.dense i ≡ Some result.now }
+    {
+        &self.dense[i]
+    }
+
+    #[total]
+    pub fn value_at_mut(&mut self, i: usize) -> &mut T
+        requires { i < length self.old.owners }
+        ensures { get_elem? self.old.dense i ≡ Some result.old }
+    {
+        &mut self.dense[i]
+    }
+
+    /// Removes every value, in time proportional to how many there are.
+    #[total]
+    pub fn clear(&mut self)
+        ensures { length self.new.owners ≡ 0 }
+        ensures { (length self.new.sparse ≡ length self.old.sparse) × (self.new.cap ≡ self.old.cap) }
+    {
+        while self.owners.len() > 0 {
+            self.pop_last();
+        }
+    }
+}

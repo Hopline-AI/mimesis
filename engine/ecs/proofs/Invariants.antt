@@ -4,7 +4,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.ecs.crate.given use entity-impl-Entities-despawn-given, entity-impl-Entities-with_capacity-given
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.ecs.crate.given use
+    entity-impl-Entities-despawn-given, entity-impl-Entities-with_capacity-given, sparse-SparseSet-is_parametric-goal,
+    sparse-impl-SparseSet-T-clear-given, sparse-impl-SparseSet-T-with_capacity-given
 from Rattle.ecs.specs use living
 from RattleGenerated.Prelude use ℕ, ◌-◌, ◌<◌, ◌≤◌
 from native.List use get_or, length
@@ -33,4 +36,29 @@ entity-impl-Entities-despawn = record {
     × (now.at ≤ length now.self.old.free)
     × ((k : ℕ) → k < now.at → now.e.index < get_or now.self.old.free k 0);
   loop-at-measure = λ now. length now.self.free - now.at;
+}
+
+-- The invariant sees `dense` only through its length, which doesn't depend on how a value is read.
+pub sparse-SparseSet-is_parametric {𝓁} : sparse-SparseSet-is_parametric-goal {𝓁}
+sparse-SparseSet-is_parametric _ _ _ _ _ =
+  ( λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } }
+  , λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } } )
+
+-- The first `k` entries of `sparse` are made, all NONE.
+abbrev pub sparse-impl-SparseSet-T-with_capacity {𝓁} : (T : _) → sparse-impl-SparseSet-T-with_capacity-given {𝓁, _} T
+sparse-impl-SparseSet-T-with_capacity _ = record {
+  loop-k = λ now.
+    (now.k ≤ now.entity_cap)
+    × (length now.sparse ≡ now.k)
+    × ((j : ℕ) → j < now.k → get_or now.sparse j 0 ≡ 4294967295)
+    × (length now.dense ≡ 0)
+    × (length now.owners ≡ 0);
+  loop-k-measure = λ now. now.entity_cap - now.k;
+}
+
+-- Each turn takes the last value out, keeping the rest.
+abbrev pub sparse-impl-SparseSet-T-clear {𝓁} : (T : _) → sparse-impl-SparseSet-T-clear-given {𝓁, _} T
+sparse-impl-SparseSet-T-clear _ = record {
+  loop-self = λ now. (length now.self.old.sparse ≡ length now.args.self.old.sparse) × (now.self.old.cap ≡ now.args.self.old.cap);
+  loop-self-measure = λ now. length now.self.owners;
 }

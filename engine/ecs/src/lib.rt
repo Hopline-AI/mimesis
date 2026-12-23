@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The ECS (specs/0005-ecs-scene.md). Entities are generational handles into a fixed number of slots, so a handle to
-//! a despawned entity is detected instead of silently naming its slot's next occupant.
+//! a despawned entity is detected instead of silently naming its slot's next occupant. A component's values live in a `SparseSet`.
 
 #![targets("x86_64-linux")]
 
 mod entity;
+mod sparse;
 #[cfg(test)]
 mod tests;
 
 pub use entity::{EcsError, Entities, Entity, NONE};
+pub use sparse::SparseSet;
