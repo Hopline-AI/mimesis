@@ -1,0 +1,48 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Proves everything on main once a night and saves the Bazel cache that the gate in ci.yml restores. No other workflow
+# saves one, so no PR can plant a proof result that later PRs trust. A cache is several GB, so it is only saved when
+# the sources have changed.
+name: Cache warm
+
+on:
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cache-warm:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      # Up to the second hash, the key has to be the same as in ci.yml: that prefix is how the gate finds this cache.
+      # It is computed before the build, which could change MODULE.bazel.lock.
+      - name: Look for a cache of these sources
+        id: lookup
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/mimesis
+          key: mimesis-${{ hashFiles('RATTLE_REV', 'toolchain/pins.tsv', 'MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-${{ hashFiles('**/*.rt', '**/*.antt', '**/BUILD.bazel') }}
+          lookup-only: true
+      - name: Rattle toolchain
+        run: scripts/ci-setup.sh
+      # Bazel trims its disk cache to the limit in .bazelrc right after the command has ended, and doesn't say when it is
+      # done. Packing the cache meanwhile can fail, and a failed save is only a warning.
+      - name: Build and prove
+        run: |
+          bazel test //... --config=ci
+          sleep 30
+      - name: Save the Bazel cache
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/mimesis
+          key: ${{ steps.lookup.outputs.cache-primary-key }}
