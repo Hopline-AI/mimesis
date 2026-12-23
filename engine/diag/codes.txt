@@ -1,0 +1,14 @@
+TRK001 error syntax error
+TRK002 error unknown keyword or option
+TRK003 error missing track, start or segment statement
+TRK004 error close auto cannot close the loop
+TRK005 error statement given twice but allowed once
+TRK006 error value out of range
+TRK010 error track crosses or nearly touches itself
+TRK011 error curve radius below 25 m
+TRK012 error grade above 12 %
+TRK013 error track length outside 1.5 to 6 km
+TRK020 error feature, range, checkpoint or trigger outside the track
+TRK021 error checkpoints not increasing, or fewer than 2 on a loop
+TRK022 error laps given without close
+TRK030 warning generator could not meet the whole request

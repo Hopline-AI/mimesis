@@ -1,0 +1,18 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The one diagnostics crate: every engine crate and tool reports through it (specs/0009-assets-schema.md).
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "diag",
+    const_eval = True,  # CODES holds an Option, a type of another crate.
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":diag",
+)

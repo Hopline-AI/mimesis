@@ -1,0 +1,79 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- What a code is, and the JSON of a diagnostic as a list of bytes (specs/0009-assets-schema.md, "Diagnostics").
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+pub from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.diag.types use
+    Change, Diagnostic, Edit, Error, Info, Insert, Replace, Severity, Warning
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from text.TextBytes use bytes
+
+abbrev pub is_upper : ℕ → Bool
+is_upper byte = leb 65 byte && leb byte 90
+
+abbrev pub is_digit : ℕ → Bool
+is_digit byte = leb 48 byte && leb byte 57
+
+-- Three upper-case letters and three digits.
+abbrev pub is_code : List ℕ → Bool
+is_code (a ∷ b ∷ c ∷ x ∷ y ∷ z ∷ []) =
+    is_upper a && is_upper b && is_upper c && is_digit x && is_digit y && is_digit z
+is_code _ = false
+
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit n = cond (ltb n 10) (48 + n) (97 + (n - 10))
+
+-- RFC 8259 asks for `"`, `\` and all below a space to be escaped. Any other byte of UTF-8 stays.
+abbrev pub escaped : ℕ → List ℕ
+escaped byte =
+    cond (eqb byte 34) (bytes "\\\"")
+      (cond (eqb byte 92) (bytes "\\\\")
+        (cond (eqb byte 10) (bytes "\\n")
+          (cond (ltb byte 32) (bytes "\\u00" ++ [ hex_digit (byte / 16), hex_digit (byte % 16) ])
+            [ byte ])))
+
+abbrev pub all_escaped : List ℕ → List ℕ
+all_escaped [] = []
+all_escaped (byte ∷ rest) = escaped byte ++ all_escaped rest
+
+abbrev pub quoted : List ℕ → List ℕ
+quoted text = bytes "\"" ++ all_escaped text ++ bytes "\""
+
+abbrev pub severity_name : Severity → List ℕ
+severity_name Error = bytes "error"
+severity_name Warning = bytes "warning"
+severity_name Info = bytes "info"
+
+abbrev pub place : (file : List ℕ) (line : ℕ) → List ℕ
+place file line = bytes "\"file\":" ++ quoted file ++ bytes ",\"line\":" ++ of_natural line
+
+abbrev pub change : Change → List ℕ
+change (Replace text) = bytes ",\"replace\":" ++ quoted text
+change (Insert text) = bytes ",\"insert\":" ++ quoted text
+
+abbrev pub edit : Edit → List ℕ
+edit it = bytes "{" ++ place it.file it.line ++ change it.change ++ bytes "}"
+
+abbrev pub more_edits : List Edit → List ℕ
+more_edits [] = []
+more_edits (it ∷ rest) = bytes "," ++ edit it ++ more_edits rest
+
+-- The key is left out if there are none.
+abbrev pub edits : List Edit → List ℕ
+edits [] = []
+edits (it ∷ rest) = bytes ",\"edits\":[" ++ edit it ++ more_edits rest ++ bytes "]"
+
+abbrev pub line : Diagnostic → List ℕ
+line d =
+    bytes "{\"code\":" ++ quoted d.code
+      ++ bytes ",\"severity\":" ++ quoted (severity_name d.severity)
+      ++ bytes "," ++ place d.file d.line
+      ++ bytes ",\"col\":" ++ of_natural d.col
+      ++ bytes ",\"message\":" ++ quoted d.message
+      ++ bytes ",\"fix\":" ++ quoted d.fix
+      ++ edits d.edits
+      ++ bytes "}\n"
