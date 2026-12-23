@@ -153,7 +153,9 @@ impl Quat {
         Quat { x: unit_part(x, s, len, scale), y: unit_part(y, s, len, scale), z: unit_part(z, s, len, scale), w: unit_part(w, s, len, scale) }
     }
 
-    /// The rotation by angle `a` about `axis`, which is taken to be unit.
+    /// The rotation by angle `a` about `axis`, which is taken to be unit. Its parts are held to 16 fractional bits, so
+    /// a small turn comes out slightly off (1° about (1, 2, 2)/3 turns 0.99900°), and composing many small turns adds
+    /// that error up: 3,600 of those 1° steps lag the exact rotation by 2.7°. Build a rotation from its total angle.
     #[total]
     pub fn from_axis_angle(axis: Vec3, a: Angle) -> Quat
         ensures { specs.InUnitQuat result }
