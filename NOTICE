@@ -10,7 +10,7 @@ This repository includes third-party material:
   licensed under the Apache License, Version 2.0.
   https://www.apache.org/licenses/LICENSE-2.0
 
-- engine/fixed/src/fx.rt and sqrt.rt: adapted from https://github.com/smol-hu/plumb
+- engine/fixed/src/fx.rt, sqrt.rt and angle.rt: adapted from https://github.com/smol-hu/plumb
   (core/src/lib.rt at 913954705ff3156592a72214dfdc3a699df80759),
   Copyright 2026 plumb contributors, licensed under the Apache License,
   Version 2.0 (third_party/plumb/LICENSE).

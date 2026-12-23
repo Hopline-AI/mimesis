@@ -6,7 +6,9 @@
 
 use super::*;
 
+mod atan_ref;
 mod length_ref;
+mod sin_ref;
 mod sqrt_ref;
 
 const CASES: u32 = 10000;
@@ -283,4 +285,135 @@ fn world_bounds_and_blends() {
     assert!(m.x.raw == 65536 && m.y.raw == 0 && m.z.raw == 0);
     assert!(Vec3::new(Fx::MAX, Fx::MIN, Fx::ONE).add_sat(Vec3::new(Fx::ONE, Fx::from_int(-1), Fx::ONE)).y.raw == Fx::MIN.raw);
     assert!(Vec3::X.scale(Fx::from_int(-3)).x.raw == -196608 && Vec2::Y.sub_sat(Vec2::Y).y.raw == 0);
+}
+
+/// `sin(2π·i/65536)` in Q30, from the table's first quarter turn by `sin(π - x) = sin x` and `sin(x + π) = -sin x`.
+fn sin_q30(i: u32) -> i64
+    requires { i < 65536 }
+    ensures { (pos 0 -ℤ pos 2147483648) ≤ℤ result × result ≤ℤ pos 2147483648 }
+{
+    let r = i % 16384;
+    let quarter = i / 16384;
+    if quarter == 0 {
+        sin_ref::SIN_Q30[r as usize] as i64
+    } else if quarter == 1 {
+        sin_ref::SIN_Q30[(16384 - r) as usize] as i64
+    } else if quarter == 2 {
+        -(sin_ref::SIN_Q30[r as usize] as i64)
+    } else {
+        -(sin_ref::SIN_Q30[(16384 - r) as usize] as i64)
+    }
+}
+
+/// `cos(2π·i/65536)` in Q30, from the same table by `cos x = sin(π/2 - x)`.
+fn cos_q30(i: u32) -> i64
+    requires { i < 65536 }
+    ensures { (pos 0 -ℤ pos 2147483648) ≤ℤ result × result ≤ℤ pos 2147483648 }
+{
+    let r = i % 16384;
+    let quarter = i / 16384;
+    if quarter == 0 {
+        sin_ref::SIN_Q30[(16384 - r) as usize] as i64
+    } else if quarter == 1 {
+        -(sin_ref::SIN_Q30[r as usize] as i64)
+    } else if quarter == 2 {
+        -(sin_ref::SIN_Q30[(16384 - r) as usize] as i64)
+    } else {
+        sin_ref::SIN_Q30[r as usize] as i64
+    }
+}
+
+/// Whether `x` is within `2^-11` of the Q30 value `q30`.
+fn near_q30(x: Fx, q30: i64) -> bool
+    requires { (pos 0 -ℤ pos 2147483648) ≤ℤ q30 × q30 ≤ℤ pos 2147483648 }
+{
+    let d = x.raw as i64 * 16384 - q30;
+    d >= -524288 && d <= 524288
+}
+
+#[test]
+fn sin_and_cos_are_within_2_pow_minus_11_at_every_angle() {
+    let mut i: u32 = 0;
+    while i < 65536 {
+        let (s, c) = Angle { bam: i as u16 }.sin_cos();
+        assert!(near_q30(s, sin_q30(i)) && near_q30(c, cos_q30(i)));
+        i += 1;
+    }
+    assert!(Angle { bam: 16384 }.sin().raw == 65536 && Angle { bam: 32768 }.cos().raw == -65536);
+    assert!(Angle { bam: 0 }.sin().raw == 0 && Angle { bam: 0 }.cos().raw == 65536);
+}
+
+/// `atan2(y, x)` in 1/256 BAM, from the table's first quadrant by `atan2(y, -x) = π - atan2(y, x)` and
+/// `atan2(-y, x) = -atan2(y, x)`.
+fn atan2_q8(y: i32, x: i32) -> i64
+    requires { (pos 0 -ℤ pos 128) ≤ℤ y × y ≤ℤ pos 128 × (pos 0 -ℤ pos 128) ≤ℤ x × x ≤ℤ pos 128 }
+    ensures { (pos 0 -ℤ pos 4294967296) ≤ℤ result × result ≤ℤ pos 4294967296 }
+{
+    let ay = if y < 0 { -y } else { y };
+    let ax = if x < 0 { -x } else { x };
+    let mut r = atan_ref::ATAN2_Q8[(ay * 129 + ax) as usize] as i64;
+    if x < 0 {
+        r = 32768 * 256 - r;
+    }
+    if y < 0 {
+        r = -r;
+    }
+    r
+}
+
+#[test]
+fn atan2_is_within_32_bam_on_a_grid() {
+    assert!(Angle::atan2(Fx::ZERO, Fx::ZERO).bam == 0);
+    let mut i: u32 = 0;
+    while i < 257 {
+        let mut j: u32 = 0;
+        while j < 257 {
+            let (y, x) = (i as i32 - 128, j as i32 - 128);
+            if y != 0 || x != 0 {
+                let got = Angle::atan2(Fx::from_int(y), Fx::from_int(x)).bam as i64 * 256;
+                // The difference, the short way round the circle.
+                let d = (got - atan2_q8(y, x) + 8388608).rem_euclid(16777216) - 8388608;
+                assert!(d >= -8192 && d <= 8192);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn atan2_at_the_ends_of_fx() {
+    assert!(Angle::atan2(Fx::MIN, Fx::MIN).bam == 40960 && Angle::atan2(Fx::MAX, Fx::MIN).bam == 24576);
+    assert!(Angle::atan2(Fx::MIN, Fx::ZERO).bam == 49152 && Angle::atan2(Fx::ZERO, Fx::MIN).bam == 32768);
+    assert!(Angle::atan2(Fx::MAX, Fx::MAX).bam == 8192 && Angle::atan2(Fx::MAX, Fx::EPS).bam == 16384);
+    assert!(Angle::atan2(Fx::EPS, Fx::MAX).bam == 0 && Angle::atan2(Fx::EPS.neg(), Fx::MAX).bam == 0);
+}
+
+#[test]
+fn angles_wrap_and_convert() {
+    assert!(Angle { bam: 65535 }.add(Angle { bam: 2 }).bam == 1 && Angle { bam: 1 }.sub(Angle { bam: 2 }).bam == 65535);
+    assert!(Angle::from_deg(Fx::from_int(90)).bam == 16384 && Angle::from_deg(Fx::from_int(-90)).bam == 49152);
+    assert!(Angle::from_deg(Fx::from_int(360)).bam == 0 && Angle::from_deg(Fx::from_int(45)).bam == 8192);
+    // Half a BAM is 180 raw units of a degree, and halves round up.
+    assert!(Angle::from_deg(Fx { raw: 180 }).bam == 1 && Angle::from_deg(Fx { raw: 179 }).bam == 0);
+    assert!(Angle::from_deg(Fx { raw: -180 }).bam == 0 && Angle::from_deg(Fx { raw: -181 }).bam == 65535);
+    assert!(Angle::from_deg(Fx::MIN).bam == 64080 && Angle::from_deg(Fx::MAX).bam == 1456);
+    assert!(Angle { bam: 16384 }.to_deg().raw == 90 * 65536 && Angle { bam: 65535 }.to_deg().raw == 65535 * 360);
+    let mut d: u32 = 0;
+    while d < 360 {
+        let whole = d as i32;
+        let back = Angle::from_deg(Fx::from_int(whole)).to_deg().raw;
+        assert!(back - whole * 65536 >= -180 && back - whole * 65536 <= 180);
+        d += 1;
+    }
+}
+
+#[test]
+fn tangent_is_held_to_64() {
+    assert!(Angle { bam: 0 }.tan_clamped().raw == 0 && Angle { bam: 8192 }.tan_clamped().raw == 65536);
+    assert!(Angle { bam: 16384 }.tan_clamped().raw == 4194304 && Angle { bam: 49152 }.tan_clamped().raw == -4194304);
+    assert!(Angle { bam: 16383 }.tan_clamped().raw == 4194304 && Angle { bam: 16385 }.tan_clamped().raw == -4194304);
+    let t = Angle::from_deg(Fx::from_int(-30)).tan_clamped().raw;
+    // tan(-30°) = -0.57735, raw -37837.
+    assert!(t >= -37837 - 64 && t <= -37837 + 64);
 }
