@@ -10,7 +10,7 @@ A prebuilt binary with exactly that hash is byte-identical to what you would bui
 
 ## Option A: the hash-verified prebuilt (everyone)
 
-Needs x86-64 Linux with AVX2, 16 GiB RAM (or 12 GiB plus swap), about 10 GB of disk, gcc, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`.
+Needs x86-64 Linux with AVX2, 16 GiB RAM (or 12 GiB plus swap), about 10 GB of disk, curl, git, g++, python3, zstd, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`.
 
 ```sh
 # Rattle sources at the pinned commit next to this repo (../rattle), plus the compiler at
@@ -26,21 +26,6 @@ bazel test //...
 The first `bazel build` checks Rattle's logic and standard library: about 5 minutes on 12 cores, longer on fewer. After that, builds are incremental.
 
 `fetch-toolchain.sh` tries, in order: our own `toolchain-3237c1496bb7` release, then [Abreto/rattle-prebuilt](https://github.com/Abreto/rattle-prebuilt) (compiler only), then the public GitHub Actions bootstrap behind [CS21B043/setup-rattle](https://github.com/CS21B043/setup-rattle). It extracts only the binary and its licence notices, so no one else's proof caches come with it. It refuses any binary whose hash differs.
-
-**Until `scripts/fetch-toolchain.sh` lands** (backlog issue A-1), do the same by hand:
-
-```sh
-git clone https://github.com/anthropics/rattle ../rattle
-git -C ../rattle checkout "$(cat RATTLE_REV)"
-tmp=$(mktemp -d)
-curl -fsSL -o "$tmp/r.tar.zst" \
-  https://github.com/Abreto/rattle-prebuilt/releases/download/build-3237c1496/rattle-3237c1496-x86_64-linux.tar.zst
-echo "fcec0b030477421eee3fcfed62a8ffec79705e6d007699c8fb0bc8937a4d7d55  $tmp/r.tar.zst" | sha256sum -c
-tar --zstd -xf "$tmp/r.tar.zst" -C "$tmp" rattle notices/
-echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  $tmp/rattle" | sha256sum -c
-install -m 0755 "$tmp/rattle" ../rattle/rattle/build/rattle
-cp -r "$tmp/notices" ../rattle/rattle/build/rattle-notices
-```
 
 If your checkout is somewhere else, set `RATTLE_SRC` for the scripts and put `common --override_module=rattle=/abs/path/to/checkout/rattle` in a git-ignored `user.bazelrc`.
 

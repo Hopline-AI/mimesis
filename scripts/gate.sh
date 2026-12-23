@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The definition of done. CI runs this; run it locally before opening a PR.
-#   Docs/specs checks always run.
+#   Docs/specs checks and scripts/tests/*-test.sh always run.
 #   Rattle builds and proofs run when a toolchain is found (see docs/BUILDING-RATTLE.md).
 #   MIMESIS_REQUIRE_RATTLE=1 makes a missing toolchain a failure (the self-hosted CI job sets it).
 set -euo pipefail
@@ -11,7 +11,8 @@ echo "== specs and docs"
 scripts/check-specs.sh
 
 echo "== shell scripts"
-if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh; else echo "shellcheck not installed, skipped"; fi
+if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh scripts/tests/*.sh; else echo "shellcheck not installed, skipped"; fi
+for t in scripts/tests/*-test.sh; do bash "$t"; done
 
 echo "== rattle"
 if scripts/rattle-env.sh >/dev/null 2>&1; then
