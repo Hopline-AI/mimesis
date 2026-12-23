@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Hopline-AI/mimesis/blob/main/bench/schema/result.schema.json",
+  "title": "mimesis-bench/1",
+  "description": "One engine on one track and case, as bench/run.sh writes it (specs/0012-benchmarks.md, \"Results format\"). A null metric was not measured on this machine; a publishable result has none, and comes from a bare-metal x86-64 machine under the performance governor. bench/lib/validate.py checks files against this schema.",
+  "type": "object",
+  "required": ["schema", "run_id", "publishable", "machine", "engine", "track", "case", "checksum_ok", "metrics"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "mimesis-bench/1"},
+    "run_id": {"type": "string"},
+    "publishable": {"type": "boolean"},
+    "machine": {"$ref": "#/$defs/machine"},
+    "engine": {"$ref": "#/$defs/engine"},
+    "track": {"enum": ["S", "R", "B"]},
+    "case": true,
+    "checksum_ok": true,
+    "metrics": true
+  },
+  "allOf": [
+    {
+      "if": {"required": ["track"], "properties": {"track": {"const": "S"}}},
+      "then": {"properties": {"case": {"$ref": "#/$defs/case_s"}, "checksum_ok": {"type": "boolean"}, "metrics": {"$ref": "#/$defs/metrics_s"}}}
+    },
+    {
+      "if": {"required": ["track"], "properties": {"track": {"const": "R"}}},
+      "then": {"properties": {"case": {"$ref": "#/$defs/case_r"}, "checksum_ok": {"type": "boolean"}, "metrics": {"$ref": "#/$defs/metrics_r"}}}
+    },
+    {
+      "if": {"required": ["track"], "properties": {"track": {"const": "B"}}},
+      "then": {"properties": {"case": {"type": "null"}, "checksum_ok": {"type": "null"}, "metrics": {"$ref": "#/$defs/metrics_b"}}}
+    },
+    {
+      "description": "Track B metrics that only mimesis has.",
+      "if": {"required": ["track", "engine"], "properties": {"track": {"const": "B"}, "engine": {"required": ["name"], "properties": {"name": {"const": "mimesis"}}}}},
+      "then": {"properties": {"metrics": {"required": ["proof_check_cold_s", "proof_check_warm_s", "startup_engine_ms", "startup_device_ms", "startup_pipelines_ms", "engine_heap_peak_kb"]}}}
+    },
+    {
+      "description": "No VM, Rosetta, Mac or noisy-governor numbers, and no unmeasured metric, are ever published.",
+      "if": {"required": ["publishable"], "properties": {"publishable": {"const": true}}},
+      "then": {
+        "properties": {
+          "machine": {"properties": {"arch": {"const": "x86_64"}, "virt": {"const": "none"}, "governor": {"const": "performance"}}},
+          "metrics": {"additionalProperties": {"not": {"type": "null"}}}
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "machine": {
+      "type": "object",
+      "required": ["cpu", "arch", "cores", "smt", "governor", "turbo", "kernel", "ram_gb", "gpu", "gpu_driver", "virt"],
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {"type": "string"},
+        "arch": {"type": "string"},
+        "cores": {"type": "integer", "minimum": 1},
+        "smt": {"type": "boolean"},
+        "governor": {"type": "string"},
+        "turbo": {"type": ["boolean", "null"]},
+        "kernel": {"type": "string"},
+        "ram_gb": {"type": ["integer", "null"], "minimum": 0},
+        "gpu": {"type": "string"},
+        "gpu_driver": {"type": "string"},
+        "virt": {"type": "string"}
+      }
+    },
+    "engine": {
+      "type": "object",
+      "required": ["name", "version", "flags", "commit"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "version": {"type": "string"},
+        "flags": {"type": "string"},
+        "commit": {"type": "string"}
+      }
+    },
+    "case_s": {
+      "type": "object",
+      "required": ["riders", "ticks", "pinned_cpu"],
+      "additionalProperties": false,
+      "properties": {
+        "riders": {"type": "integer", "minimum": 1},
+        "ticks": {"type": "integer", "minimum": 1},
+        "pinned_cpu": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "case_r": {
+      "type": "object",
+      "required": ["riders", "frames"],
+      "additionalProperties": false,
+      "properties": {
+        "riders": {"type": "integer", "minimum": 1},
+        "frames": {"type": "integer", "minimum": 1}
+      }
+    },
+    "timing": {
+      "type": ["object", "null"],
+      "required": ["median", "p99", "max", "runs"],
+      "additionalProperties": false,
+      "properties": {
+        "median": {"type": "number", "minimum": 0},
+        "p99": {"type": "number", "minimum": 0},
+        "max": {"type": "number", "minimum": 0},
+        "runs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "count": {"type": ["integer", "null"], "minimum": 0},
+    "metrics_s": {
+      "type": "object",
+      "required": ["tick_us", "cycles", "instructions", "cache_misses", "branch_misses", "peak_rss_kb"],
+      "additionalProperties": false,
+      "properties": {
+        "tick_us": {"$ref": "#/$defs/timing"},
+        "cycles": {"$ref": "#/$defs/count"},
+        "instructions": {"$ref": "#/$defs/count"},
+        "cache_misses": {"$ref": "#/$defs/count"},
+        "branch_misses": {"$ref": "#/$defs/count"},
+        "peak_rss_kb": {"$ref": "#/$defs/count"}
+      }
+    },
+    "metrics_r": {
+      "type": "object",
+      "required": ["frame_ms", "peak_rss_kb"],
+      "additionalProperties": false,
+      "properties": {
+        "frame_ms": {"$ref": "#/$defs/timing"},
+        "peak_rss_kb": {"$ref": "#/$defs/count"}
+      }
+    },
+    "metrics_b": {
+      "type": "object",
+      "required": ["cold_build_s", "incremental_build_s", "binary_bytes", "ship_bytes", "startup_warm_ms", "startup_cold_ms", "loc", "unverified_lines"],
+      "additionalProperties": false,
+      "properties": {
+        "cold_build_s": {"$ref": "#/$defs/timing"},
+        "incremental_build_s": {"$ref": "#/$defs/timing"},
+        "proof_check_cold_s": {"$ref": "#/$defs/timing"},
+        "proof_check_warm_s": {"$ref": "#/$defs/timing"},
+        "binary_bytes": {"$ref": "#/$defs/count"},
+        "ship_bytes": {"$ref": "#/$defs/count"},
+        "startup_warm_ms": {"$ref": "#/$defs/timing"},
+        "startup_cold_ms": {"$ref": "#/$defs/timing"},
+        "startup_engine_ms": {"$ref": "#/$defs/timing"},
+        "startup_device_ms": {"$ref": "#/$defs/timing"},
+        "startup_pipelines_ms": {"$ref": "#/$defs/timing"},
+        "engine_heap_peak_kb": {"$ref": "#/$defs/count"},
+        "loc": {"$ref": "#/$defs/count"},
+        "unverified_lines": {"$ref": "#/$defs/count"}
+      }
+    }
+  }
+}
