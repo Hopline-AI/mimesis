@@ -1,6 +1,6 @@
 # Rattle for engine developers
 
-A primer for writing a game engine in Rattle. Every claim cites a file in the Rattle repo, with paths from the root of the checkout (the folder that holds `rattle/`, `antt/` and `skills/`), at the commit in [`RATTLE_REV`](../RATTLE_REV). Nothing here has been compiled: the toolchain is built on another machine (see [BUILDING-RATTLE.md](BUILDING-RATTLE.md)). Where something is inferred and not documented, the text says so.
+A primer for writing a game engine in Rattle. Every claim cites a file in the Rattle repo, with paths from the root of the checkout (the folder that holds `rattle/`, `antt/` and `skills/`), at the commit in [`RATTLE_REV`](../RATTLE_REV). The primer was written from those files alone, before we had a toolchain. The gate now builds and proves this repo's own code (see [BUILDING-RATTLE.md](BUILDING-RATTLE.md)), but most of what is described here hasn't been tried. Where something is inferred and not documented, the text says so.
 
 **Summary.** Rattle is a Rust dialect in which every unchecked operation (overflow, indexing, float NaN, raw pointers) is a proof goal instead of a runtime check. It has the Rust feature set an engine needs: traits, generics, closures, `f32`/`f64`, `Simd<T, N>`, threads, atomics, `Vec`/`Box`. There is no `mmap`, no general `ioctl`, no way to start a process, and verified FFI is only an axiom. The realistic targets today are a **headless simulation core with proved invariants**, plus output through **stdout (PPM frames, ANSI terminal)**, **files**, **`/dev/fb0` by `write`** or **TCP sockets**. A real window means a C shim over FFI, and its contracts are taken on trust.
 
@@ -137,9 +137,9 @@ Sources: `rattle/README.md` "Building without proofs", GUIDE "Setting up a crate
 
 ## 7. Build risks for this repo
 
-- The rules run the compiler at `<rattle checkout>/rattle/build/rattle`, via the `//:bootstrapped` genrule (`rattle/BUILD.bazel`, label flag `@rattle//bazel:rattle` in `rattle/bazel/BUILD.bazel`). The compiler built on the other machine has to be copied there, or the flag pointed at it.
-- `rattle/tests/outside` is only checked with `bazel build --nobuild`. Rattle registers its Rust toolchain as a `dev_dependency` and builds AnTT from source with rules_rust (`rattle/bazel/antt.bzl`, `@antt_src//:antt`). So a full build from `mimesis/MODULE.bazel` may need Rattle's `rust.toolchain(...)` block and `--@rules_rust//rust/toolchain/channel=nightly` copied in. Unverified, and noted in `MODULE.bazel`.
-- `tests/outside/.bazelrc` does `try-import %workspace%/../../user.bazelrc`. We have no `.bazelrc` yet, so add one with `try-import %workspace%/user.bazelrc` for `--override_module`.
+- The rules run the compiler at `<rattle checkout>/rattle/build/rattle`, via the `//:bootstrapped` genrule (`rattle/BUILD.bazel`, label flag `@rattle//bazel:rattle` in `rattle/bazel/BUILD.bazel`). `scripts/fetch-toolchain.sh` installs the pinned compiler there.
+- `rattle/tests/outside` is only checked with `bazel build --nobuild`. Rattle registers its Rust toolchain as a `dev_dependency` and builds AnTT from source with rules_rust (`rattle/bazel/antt.bzl`, `@antt_src//:antt`). `bazel test //...` here needs neither Rattle's `rust.toolchain(...)` block nor `--@rules_rust//rust/toolchain/channel=nightly`: it doesn't build AnTT, and the FFI image of `demo/hello:hello_ffi` builds with rules_rust's default stable Rust.
+- `tests/outside/.bazelrc` does `try-import %workspace%/../../user.bazelrc`. Ours does `try-import %workspace%/user.bazelrc`, for `--override_module`.
 - Crate names are target names, and can't be `core`, `alloc`, `os`, `access`, `heap`, `global` or `std` (std README). Hence `engine_core`.
 
 ---
@@ -164,7 +164,7 @@ Sources: `rattle/README.md` "Building without proofs", GUIDE "Setting up a crate
 - Functional proofs of float physics at scale, unless you invest ray-tracer-level effort.
 
 **Top risks:**
-1. Toolchain logistics: a 32 GB bootstrap, an unverified outside-module build path, and every new module re-checking the logic (~5 min).
+1. Toolchain logistics: a 32 GB bootstrap, and every new module re-checking the logic (~5 min).
 2. Proof effort balloons on ECS-style aliasing, `dyn` and closure-heavy code. Mitigate with typed storage, enums over `dyn`, `for` loops, small crates, and proving late.
 3. Float NaN goals make physics contracts expensive. Decide early which modules are integer or fixed-point and proved, and which are `MaybeNan`/dialect and only safe.
 4. No raw terminal or window natively: the first *playable* demo needs either a launcher script (terminal) or an FFI shim (window).

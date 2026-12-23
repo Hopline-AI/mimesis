@@ -22,9 +22,11 @@ jobs:
   gate:
     name: gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 150
     env:
       ERGANE_KEY_SET: ${{ secrets.ERGANE_DEPLOY_KEY != '' }}
+      MIMESIS_REQUIRE_RATTLE: 1
+      MIMESIS_BAZEL_CONFIG: ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,11 +39,19 @@ jobs:
         env:
           ERGANE_DEPLOY_KEY: ${{ secrets.ERGANE_DEPLOY_KEY }}
         run: scripts/ergane-helpers.sh
-      # The Rattle toolchain step lands with the "Toolchain & CI" epic; until then gate.sh skips Rattle builds.
+      - name: Rattle toolchain
+        run: scripts/ci-setup.sh
       - name: Tools
         run: bazel --version && shellcheck --version | head -2
+      # Never saved here, so no PR's proof results reach another run: cache-warm.yml saves it, on main only (#195).
+      # The key is a prefix, and the newest cache that starts with it wins. Without one, everything is proved again.
+      - name: Restore the Bazel cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/mimesis
+          key: mimesis-${{ hashFiles('RATTLE_REV', 'toolchain/pins.tsv', 'MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion') }}-
       - name: Gate
-        run: scripts/gate.sh
+        run: RATTLE_SRC="$HOME/rattle-src" scripts/gate.sh
       - name: Main sync
         if: env.ERGANE_KEY_SET == 'true'
         run: .harness/bin/main-sync.sh
