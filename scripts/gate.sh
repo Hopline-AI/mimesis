@@ -2,7 +2,8 @@
 # The definition of done. CI runs this; run it locally before opening a PR.
 #   Docs/specs checks and scripts/tests/*-test.sh always run.
 #   Rattle builds and proofs run when a toolchain is found (see docs/BUILDING-RATTLE.md).
-#   MIMESIS_REQUIRE_RATTLE=1 makes a missing toolchain a failure (the self-hosted CI job sets it).
+#   MIMESIS_REQUIRE_RATTLE=1 makes a missing toolchain a failure (the CI gate sets it).
+#   MIMESIS_BAZEL_CONFIG=ci runs Bazel with --config=ci from .bazelrc.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -16,7 +17,7 @@ for t in scripts/tests/*-test.sh; do bash "$t"; done
 
 echo "== rattle"
 if scripts/rattle-env.sh >/dev/null 2>&1; then
-  bazel test //...
+  (set -x; bazel test ${MIMESIS_BAZEL_CONFIG:+"--config=$MIMESIS_BAZEL_CONFIG"} //...)
 else
   if [[ "${MIMESIS_REQUIRE_RATTLE:-0}" == 1 ]]; then
     echo "no Rattle toolchain found and MIMESIS_REQUIRE_RATTLE=1" >&2
