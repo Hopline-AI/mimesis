@@ -1,0 +1,18 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The simulation's number system: Q16.16 `Fx` and Q32.32 `Fxw` (specs/0004-math.md).
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fixed",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":fixed",
+)
