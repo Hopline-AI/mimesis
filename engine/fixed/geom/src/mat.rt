@@ -1,0 +1,171 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::quat::{Quat, narrow, prod};
+use fixed::{Fx, Vec3, Vec4};
+
+/// A 3×3 matrix of column vectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Mat3 {
+    pub cols: [Vec3; 3],
+}
+
+/// A 4×4 matrix of column vectors, for affine transforms: the last row is `(0, 0, 0, 1)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Mat4 {
+    pub cols: [Vec4; 4],
+}
+
+/// `a · b`, rounded once, saturated.
+#[total]
+fn dot3(a: Vec3, b: Vec3) -> Fx {
+    narrow(prod(a.x, b.x) + prod(a.y, b.y) + prod(a.z, b.z), 16)
+}
+
+/// `n / d` for `d > 0`, rounded half away from zero, saturated.
+#[total]
+fn div_round(n: i128, d: i128) -> Fx
+    requires { specs.Small n × (pos 0 <ℤ d) × specs.Small d }
+{
+    let q = if n >= 0 { (2 * n + d) / (2 * d) } else { -((-2 * n + d) / (2 * d)) };
+    if q > 2147483647 {
+        Fx::MAX
+    } else if q < -2147483648 {
+        Fx::MIN
+    } else {
+        Fx { raw: q as i32 }
+    }
+}
+
+impl Mat3 {
+    /// The rotation matrix of `q`, scaled by `|q|²`, which is 1 for a unit quaternion: the terms on the diagonal are
+    /// `w² + x² - y² - z²` and its like rather than `1 - 2(y² + z²)`, so a quaternion off unit length by rounding still
+    /// gives a uniformly scaled rotation, which `Mat4::inverse_trs` inverts exactly.
+    #[total]
+    pub fn from_quat(q: Quat) -> Mat3 {
+        let (x, y, z, w) = (q.x, q.y, q.z, q.w);
+        Mat3 {
+            cols: [
+                Vec3 {
+                    x: narrow(prod(w, w) + prod(x, x) - prod(y, y) - prod(z, z), 16),
+                    y: narrow(2 * (prod(x, y) + prod(w, z)), 16),
+                    z: narrow(2 * (prod(x, z) - prod(w, y)), 16),
+                },
+                Vec3 {
+                    x: narrow(2 * (prod(x, y) - prod(w, z)), 16),
+                    y: narrow(prod(w, w) - prod(x, x) + prod(y, y) - prod(z, z), 16),
+                    z: narrow(2 * (prod(y, z) + prod(w, x)), 16),
+                },
+                Vec3 {
+                    x: narrow(2 * (prod(x, z) + prod(w, y)), 16),
+                    y: narrow(2 * (prod(y, z) - prod(w, x)), 16),
+                    z: narrow(prod(w, w) - prod(x, x) - prod(y, y) + prod(z, z), 16),
+                },
+            ],
+        }
+    }
+
+    #[total]
+    pub fn transpose(&self) -> Mat3 {
+        let [a, b, c] = self.cols;
+        Mat3 { cols: [Vec3 { x: a.x, y: b.x, z: c.x }, Vec3 { x: a.y, y: b.y, z: c.y }, Vec3 { x: a.z, y: b.z, z: c.z }] }
+    }
+
+    /// `self · v`.
+    #[total]
+    pub fn mul_vec(&self, v: Vec3) -> Vec3 {
+        let t = self.transpose();
+        Vec3 { x: dot3(t.cols[0], v), y: dot3(t.cols[1], v), z: dot3(t.cols[2], v) }
+    }
+}
+
+impl Mat4 {
+    pub const IDENTITY: Mat4 = Mat4 {
+        cols: [
+            Vec4 { x: Fx::ONE, y: Fx::ZERO, z: Fx::ZERO, w: Fx::ZERO },
+            Vec4 { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO, w: Fx::ZERO },
+            Vec4 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ONE, w: Fx::ZERO },
+            Vec4 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO, w: Fx::ONE },
+        ],
+    };
+
+    /// Translate by `t`, after rotating by `r`, after scaling by `s`.
+    #[total]
+    pub fn from_trs(t: Vec3, r: Quat, s: Fx) -> Mat4 {
+        let [a, b, c] = Mat3::from_quat(r).cols;
+        Mat4 {
+            cols: [
+                Vec4 { x: narrow(prod(a.x, s), 16), y: narrow(prod(a.y, s), 16), z: narrow(prod(a.z, s), 16), w: Fx::ZERO },
+                Vec4 { x: narrow(prod(b.x, s), 16), y: narrow(prod(b.y, s), 16), z: narrow(prod(b.z, s), 16), w: Fx::ZERO },
+                Vec4 { x: narrow(prod(c.x, s), 16), y: narrow(prod(c.y, s), 16), z: narrow(prod(c.z, s), 16), w: Fx::ZERO },
+                Vec4 { x: t.x, y: t.y, z: t.z, w: Fx::ONE },
+            ],
+        }
+    }
+
+    /// `self · v`, each component rounded once.
+    #[total]
+    fn apply(&self, v: Vec4) -> Vec4 {
+        let [a, b, c, d] = self.cols;
+        Vec4 {
+            x: narrow(prod(a.x, v.x) + prod(b.x, v.y) + prod(c.x, v.z) + prod(d.x, v.w), 16),
+            y: narrow(prod(a.y, v.x) + prod(b.y, v.y) + prod(c.y, v.z) + prod(d.y, v.w), 16),
+            z: narrow(prod(a.z, v.x) + prod(b.z, v.y) + prod(c.z, v.z) + prod(d.z, v.w), 16),
+            w: narrow(prod(a.w, v.x) + prod(b.w, v.y) + prod(c.w, v.z) + prod(d.w, v.w), 16),
+        }
+    }
+
+    /// `self · o`: `o`, then `self`.
+    #[total]
+    pub fn mul(&self, o: &Mat4) -> Mat4 {
+        Mat4 { cols: [self.apply(o.cols[0]), self.apply(o.cols[1]), self.apply(o.cols[2]), self.apply(o.cols[3])] }
+    }
+
+    #[total]
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        let r = self.apply(Vec4 { x: p.x, y: p.y, z: p.z, w: Fx::ONE });
+        Vec3 { x: r.x, y: r.y, z: r.z }
+    }
+
+    #[total]
+    pub fn transform_dir(&self, d: Vec3) -> Vec3 {
+        let r = self.apply(Vec4 { x: d.x, y: d.y, z: d.z, w: Fx::ZERO });
+        Vec3 { x: r.x, y: r.y, z: r.z }
+    }
+
+    /// The inverse of a `from_trs` matrix, whose 3×3 part is a rotation times a uniform scale `s`: that part's
+    /// transpose divided by `s²`, which is the first column's squared length, and the translation brought back
+    /// through it. `None` if the first column is 0.
+    #[total]
+    pub fn inverse_trs(&self) -> Option<Mat4> {
+        let [a, b, c, t] = self.cols;
+        let s2 = prod(a.x, a.x) + prod(a.y, a.y) + prod(a.z, a.z);
+        if s2 <= 0 {
+            return None;
+        }
+        Some(Mat4 {
+            cols: [
+                Vec4 { x: inverse_part(a.x, s2), y: inverse_part(b.x, s2), z: inverse_part(c.x, s2), w: Fx::ZERO },
+                Vec4 { x: inverse_part(a.y, s2), y: inverse_part(b.y, s2), z: inverse_part(c.y, s2), w: Fx::ZERO },
+                Vec4 { x: inverse_part(a.z, s2), y: inverse_part(b.z, s2), z: inverse_part(c.z, s2), w: Fx::ZERO },
+                Vec4 { x: brought_back(a, t, s2), y: brought_back(b, t, s2), z: brought_back(c, t, s2), w: Fx::ONE },
+            ],
+        })
+    }
+}
+
+/// `e / s²`, for the squared scale `s2` in Q32.32.
+#[total]
+fn inverse_part(e: Fx, s2: i128) -> Fx
+    requires { (pos 0 <ℤ s2) × specs.Small s2 }
+{
+    div_round(e.raw as i128 * 4294967296, s2)
+}
+
+/// `-(col · t) / s²`: a component of the inverse's translation.
+#[total]
+fn brought_back(col: Vec4, t: Vec4, s2: i128) -> Fx
+    requires { (pos 0 <ℤ s2) × specs.Small s2 }
+{
+    div_round(-(prod(col.x, t.x) + prod(col.y, t.y) + prod(col.z, t.z)) * 65536, s2)
+}

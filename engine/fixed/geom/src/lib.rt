@@ -1,0 +1,16 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Quaternions and matrices over `fixed` (specs/0004-math.md): `Quat`, `Mat3` and the column-major affine `Mat4`,
+//! for the transform hierarchy and deterministic glTF baking. Products are exact in `i128` and rounded once, half
+//! up; results that could leave `Fx`'s range saturate.
+
+#![targets("x86_64-linux")]
+
+mod mat;
+mod quat;
+#[cfg(test)]
+mod tests;
+
+pub use mat::{Mat3, Mat4};
+pub use quat::Quat;

@@ -1,0 +1,226 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use fixed::{Angle, Fx, Vec3, isqrt_u64};
+
+/// A rotation, as a unit quaternion by convention. `normalize` makes one, and every function here that returns a
+/// `Quat` returns one with components in `[-ONE, ONE]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Quat {
+    pub x: Fx,
+    pub y: Fx,
+    pub z: Fx,
+    pub w: Fx,
+}
+
+/// `v / 2^bits`, rounded half up, saturated to `Fx`.
+#[total]
+pub(crate) fn narrow(v: i128, bits: u32) -> Fx
+    requires { specs.Small v × ((bits ≡ 16) ⊎ (bits ≡ 32)) }
+{
+    let r = (v + (1 << (bits - 1))) >> bits;
+    if r > 2147483647 {
+        Fx::MAX
+    } else if r < -2147483648 {
+        Fx::MIN
+    } else {
+        Fx { raw: r as i32 }
+    }
+}
+
+/// `a · b`, exact: at most `2^62` either way.
+#[total]
+pub(crate) fn prod(a: Fx, b: Fx) -> i128
+    ensures { specs.Product result }
+{
+    a.raw as i128 * b.raw as i128
+}
+
+/// `a · t` for `|t| ≤ 2^64`, exact: at most `2^95` either way.
+#[total]
+fn prod_wide(a: Fx, t: i128) -> i128
+    requires { specs.Wide t }
+    ensures { specs.Wider result }
+{
+    a.raw as i128 * t
+}
+
+/// `|c.raw|`.
+#[total]
+fn magnitude(c: Fx) -> u64
+    ensures { pos (result * result) ≡ c.raw *ℤ c.raw }
+    ensures { pos 0 ≤ℤ c.raw → pos result ≡ c.raw }
+    ensures { c.raw <ℤ pos 0 → pos result ≡ pos 0 -ℤ c.raw }
+    ensures { result ≤ 2147483648 }
+{
+    if c.raw < 0 { (-(c.raw as i64)) as u64 } else { c.raw as u64 }
+}
+
+/// `c.raw²`, at most `2^60` for a halved component.
+#[total]
+fn square(c: Fx) -> u64
+    requires { specs.Half c.raw }
+    ensures { pos result ≡ c.raw *ℤ c.raw }
+    ensures { result ≤ 1152921504606846976 }
+{
+    let m = magnitude(c);
+    m * m
+}
+
+/// `c` with its magnitude halved, if any component of the quaternion exceeds `2^30`.
+#[total]
+fn halve(c: Fx, big: bool) -> Fx
+    ensures { (big ≡ true) → specs.Half result.raw }
+    ensures { (big ≡ false) → result ≡ c }
+{
+    if big { Fx { raw: c.raw >> 1 } } else { c }
+}
+
+/// `c · scale / len`, rounded toward zero, for the root `len` of `s · scale²` and `c² ≤ s`.
+#[total]
+fn unit_part(c: Fx, s: u64, len: u64, scale: u64) -> Fx
+    requires { c.raw *ℤ c.raw ≤ℤ pos s × specs.QuatRoot s len scale }
+    ensures { specs.InUnit result.raw }
+{
+    let m = magnitude(c);
+    // |c| is at most the root, so the quotient is at most ONE (proofs/Lib.antt).
+    prove! { m * scale ≤ len };
+    let q = m * scale * 65536 / len;
+    prove! { q ≤ 65536 };
+    if c.raw < 0 { Fx { raw: -(q as i32) } } else { Fx { raw: q as i32 } }
+}
+
+/// `c`, which is in `[-ONE, ONE]` because `c² ≤ s < 65537²`.
+#[total]
+fn within_unit(c: Fx, s: u64) -> Fx
+    requires { c.raw *ℤ c.raw ≤ℤ pos s × s ≤ 4295098368 }
+    ensures { (result ≡ c) × specs.InUnit result.raw }
+{
+    let m = magnitude(c);
+    prove! { m ≤ 65536 };
+    c
+}
+
+/// `-c`, saturated.
+#[total]
+fn neg(c: Fx) -> Fx
+    ensures { specs.InUnit c.raw → specs.InUnit result.raw }
+{
+    if c.raw == -2147483648 { Fx::MAX } else { Fx { raw: -c.raw } }
+}
+
+/// `p · (1 - t) + (±q) · t`, rounded once.
+#[total]
+fn blend(p: Fx, q: Fx, flip: bool, t: Fx) -> Fx
+    requires { pos 0 ≤ℤ t.raw × t.raw ≤ℤ pos 65536 }
+{
+    let q = if flip { neg(q) } else { q };
+    narrow(prod(p, Fx { raw: 65536 - t.raw }) + prod(q, t), 16)
+}
+
+impl Quat {
+    pub const IDENTITY: Quat = Quat { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO, w: Fx::ONE };
+
+    /// This quaternion scaled to length ONE, each component rounded toward zero, or `IDENTITY` for the zero
+    /// quaternion. One whose squared length is already within `[2^32 - 266240, 2^32 + 131072]`, as every result of
+    /// `normalize` is, comes back unchanged, so `normalize` is idempotent.
+    #[total]
+    pub fn normalize(self) -> Quat
+        ensures { specs.InUnitQuat result }
+    {
+        let big = magnitude(self.x) > 1073741824 || magnitude(self.y) > 1073741824
+            || magnitude(self.z) > 1073741824 || magnitude(self.w) > 1073741824;
+        let (x, y, z, w) = (halve(self.x, big), halve(self.y, big), halve(self.z, big), halve(self.w, big));
+        prove! { specs.Half x.raw × specs.Half y.raw × specs.Half z.raw × specs.Half w.raw };
+        let s = square(x) + square(y) + square(z) + square(w);
+        if s == 0 {
+            return Quat { x: Fx { raw: 0 }, y: Fx { raw: 0 }, z: Fx { raw: 0 }, w: Fx { raw: 65536 } };
+        }
+        if s >= 4294967296 - 266240 && s <= 4294967296 + 131072 {
+            return Quat { x: within_unit(x, s), y: within_unit(y, s), z: within_unit(z, s), w: within_unit(w, s) };
+        }
+        // Scale s up until its root has at least 24 bits.
+        let scale: u64 = if s < 65536 {
+            16777216
+        } else if s < 4294967296 {
+            65536
+        } else if s < 281474976710656 {
+            256
+        } else {
+            1
+        };
+        let len = isqrt_u64(s * (scale * scale));
+        Quat { x: unit_part(x, s, len, scale), y: unit_part(y, s, len, scale), z: unit_part(z, s, len, scale), w: unit_part(w, s, len, scale) }
+    }
+
+    /// The rotation by angle `a` about `axis`, which is taken to be unit.
+    #[total]
+    pub fn from_axis_angle(axis: Vec3, a: Angle) -> Quat
+        ensures { specs.InUnitQuat result }
+    {
+        let (s, c) = Angle { bam: a.bam / 2 }.sin_cos();
+        Quat { x: narrow(prod(axis.x, s), 16), y: narrow(prod(axis.y, s), 16), z: narrow(prod(axis.z, s), 16), w: c }
+        .normalize()
+    }
+
+    /// Yaw about Y, then pitch about the turned X, then roll about the turned Z: `yaw · pitch · roll`.
+    #[total]
+    pub fn from_yaw_pitch_roll(yaw: Angle, pitch: Angle, roll: Angle) -> Quat
+        ensures { specs.InUnitQuat result }
+    {
+        Quat::from_axis_angle(Vec3::Y, yaw).mul(Quat::from_axis_angle(Vec3::X, pitch)).mul(Quat::from_axis_angle(Vec3::Z, roll))
+    }
+
+    /// The Hamilton product: the rotation `o`, then `self`.
+    #[total]
+    pub fn mul(self, o: Quat) -> Quat
+        ensures { specs.InUnitQuat result }
+    {
+        let (a, b) = (self, o);
+        Quat {
+            x: narrow(prod(a.w, b.x) + prod(a.x, b.w) + prod(a.y, b.z) - prod(a.z, b.y), 16),
+            y: narrow(prod(a.w, b.y) - prod(a.x, b.z) + prod(a.y, b.w) + prod(a.z, b.x), 16),
+            z: narrow(prod(a.w, b.z) + prod(a.x, b.y) - prod(a.y, b.x) + prod(a.z, b.w), 16),
+            w: narrow(prod(a.w, b.w) - prod(a.x, b.x) - prod(a.y, b.y) - prod(a.z, b.z), 16),
+        }
+        .normalize()
+    }
+
+    /// The inverse rotation of a unit quaternion.
+    #[total]
+    pub fn conjugate(self) -> Quat
+        ensures { specs.InUnitQuat self → specs.InUnitQuat result }
+    {
+        Quat { x: neg(self.x), y: neg(self.y), z: neg(self.z), w: self.w }
+    }
+
+    /// `v` rotated, as `v + 2w(q×v) + 2q×(q×v)`: exact in `i128` and rounded once, so the error is half a raw unit
+    /// beyond what the quaternion's own rounding gives. The result saturates to `Fx`'s range, which a unit
+    /// quaternion never reaches for an in-world `v`.
+    #[total]
+    pub fn rotate(self, v: Vec3) -> Vec3 {
+        let q = self;
+        let (tx, ty, tz) = (prod(q.y, v.z) - prod(q.z, v.y), prod(q.z, v.x) - prod(q.x, v.z), prod(q.x, v.y) - prod(q.y, v.x));
+        let (ux, uy, uz) = (
+            prod_wide(q.y, tz) - prod_wide(q.z, ty),
+            prod_wide(q.z, tx) - prod_wide(q.x, tz),
+            prod_wide(q.x, ty) - prod_wide(q.y, tx),
+        );
+        Vec3 {
+            x: narrow(v.x.raw as i128 * 4294967296 + 2 * prod_wide(q.w, tx) + 2 * ux, 32),
+            y: narrow(v.y.raw as i128 * 4294967296 + 2 * prod_wide(q.w, ty) + 2 * uy, 32),
+            z: narrow(v.z.raw as i128 * 4294967296 + 2 * prod_wide(q.w, tz) + 2 * uz, 32),
+        }
+    }
+
+    /// From `a` to `b` along the shorter arc, at `t` in `[0, 1]`, normalized. No slerp, so no `acos`.
+    #[total]
+    pub fn nlerp(a: Quat, b: Quat, t: Fx) -> Quat
+        requires { pos 0 ≤ℤ t.raw × t.raw ≤ℤ pos 65536 }
+        ensures { specs.InUnitQuat result }
+    {
+        let flip = prod(a.x, b.x) + prod(a.y, b.y) + prod(a.z, b.z) + prod(a.w, b.w) < 0;
+        Quat { x: blend(a.x, b.x, flip, t), y: blend(a.y, b.y, flip, t), z: blend(a.z, b.z, flip, t), w: blend(a.w, b.w, flip, t) }
+            .normalize()
+    }
+}
