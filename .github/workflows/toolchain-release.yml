@@ -1,0 +1,113 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Publishes the Rattle compiler pinned in toolchain/pins.tsv as our own prerelease, toolchain-<first 12 of RATTLE_REV>,
+# with a provenance attestation (specs/0003-toolchain-ci.md). The owner runs it once per RATTLE_REV, then puts the
+# archive's hash from SHA256SUMS into the mimesis row of toolchain/pins.tsv.
+name: toolchain-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of a successful bootstrap.yml run to take the compiler from (empty = repack Abreto's prebuilt)
+
+permissions:
+  actions: read # to download the bootstrap run's artifact
+  attestations: write
+  contents: write
+  id-token: write
+
+defaults:
+  run:
+    shell: bash # unlike the default shell, this one sets pipefail
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the compiler and its notices
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          rev="$(cat RATTLE_REV)"
+          tag="toolchain-${rev:0:12}"
+          # gh release create would notice too, but only after the attestation has been published.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::$tag is already released. To replace it, first run: gh release delete $tag --cleanup-tag"
+            exit 1
+          fi
+          if [[ -n "$RUN_ID" ]]; then
+            # A pull request or a branch can run its own version of bootstrap.yml. So the event must be right, and the
+            # file must be the same in the run's commit as here.
+            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+              --jq '[.path, .event, .conclusion, .head_sha] | join(" ")')"
+            commit="${run##* }"
+            if [[ "$run" != ".github/workflows/bootstrap.yml workflow_dispatch success $commit" ]]; then
+              echo "::error::run $RUN_ID is not a successful bootstrap.yml run: $run"
+              exit 1
+            fi
+            blob="$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/bootstrap.yml?ref=$commit" --jq .sha)"
+            if [[ "$blob" != "$(git hash-object .github/workflows/bootstrap.yml)" ]]; then
+              echo "::error::run $RUN_ID used another version of bootstrap.yml, the one in commit $commit"
+              exit 1
+            fi
+            gh run download "$RUN_ID" --name rattle-bootstrap --dir pack
+            from="our own bootstrap, $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          else
+            scripts/fetch-toolchain.sh --source abreto --dest pack
+            mv pack/rattle-notices pack/notices
+            url="$(awk -F'\t' -v rev="$rev" '$1 == rev && $3 == "abreto" { print $4 }' toolchain/pins.tsv)"
+            from="not our own bootstrap, repacked from $url"
+          fi
+          echo "REV=$rev" >> "$GITHUB_ENV"
+          echo "FROM=$from" >> "$GITHUB_ENV"
+      - name: Check the compiler against the pin
+        run: |
+          pin="$(awk -F'\t' -v rev="$REV" '$1 == rev && $3 == "mimesis" { print $2 }' toolchain/pins.tsv)"
+          got="$(sha256sum < pack/rattle | cut -d' ' -f1)"
+          if [[ "$got" != "$pin" ]]; then
+            echo "::error::the compiler's sha256 is $got, but toolchain/pins.tsv pins ${pin:-nothing} for $REV"
+            exit 1
+          fi
+          echo "PIN=$pin" >> "$GITHUB_ENV"
+      - name: Pack
+        env:
+          ZSTD_CLEVEL: 19 # 34 MB instead of 45 MB
+        run: |
+          archive="rattle-${REV:0:12}-x86_64-linux.tar.zst"
+          {
+            echo "Rattle compiler for x86-64 Linux."
+            echo
+            echo "- Revision: https://github.com/anthropics/rattle/commit/$REV"
+            echo "- sha256 of \`rattle\`: $PIN"
+            echo "- Source: $FROM"
+            # Evidence for this one hash (docs/prior-art.md, 3.1), so not for the release of another revision.
+            if [[ "$PIN" == f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0 ]]; then
+              echo "- Independent bootstraps with the same sha256:"
+              echo "  - https://github.com/anthropics/rattle/issues/13"
+              echo "  - https://github.com/CS21B043/rattle-bench/actions/runs/50370021049"
+              echo "  - https://github.com/mikolalysenko/ratdis/actions/runs/50413072999"
+            fi
+          } > pack/BUILD-INFO.txt
+          chmod 0755 pack/rattle # artifacts lose the executable bit
+          ls pack/notices/LICENSE pack/notices/NOTICE # stops if one is missing: they must go with the compiler
+          tar --zstd -cf "$archive" -C pack rattle notices BUILD-INFO.txt
+          sha256sum "$archive" | tee SHA256SUMS
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            pack/rattle
+            ${{ env.ARCHIVE }}
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "toolchain-${REV:0:12}" "$ARCHIVE" SHA256SUMS --prerelease --target "$GITHUB_SHA" \
+            --title "Rattle ${REV:0:12} for x86-64 Linux" --notes-file pack/BUILD-INFO.txt
