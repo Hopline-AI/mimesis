@@ -1,0 +1,22 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Quaternions and matrices over engine/fixed (specs/0004-math.md), split from //engine/fixed to keep both crates
+# near 1,000 lines.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fixed_geom",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/fixed",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":fixed_geom",
+)

@@ -1,0 +1,189 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The build proves every function total and every returned `Quat` in `[-ONE, ONE]`. These tests check the
+//! rotations against f64 (tests/gen_tables.py), normalize's idempotence and the inverse of a transform.
+
+use super::*;
+use fixed::{Angle, Fx, Vec3, Vec4};
+
+mod quat_ref;
+
+/// xorshift64, the same stream that tests/gen_tables.py draws from.
+#[derive(Drop)]
+struct Cases {
+    state: u64,
+}
+
+impl Cases {
+    fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    /// A raw value in `[-ONE, ONE]`.
+    fn part(&mut self) -> Fx {
+        Fx { raw: ((self.next() % 131073) as i64 - 65536) as i32 }
+    }
+
+    /// Any `i32`.
+    fn any(&mut self) -> i32 {
+        ((self.next() >> 32) as i64 - 2147483648) as i32
+    }
+
+    fn quat(&mut self) -> Quat {
+        let (x, y, z, w) = (self.part(), self.part(), self.part(), self.part());
+        Quat { x, y, z, w }
+    }
+
+    fn vec3(&mut self) -> Vec3 {
+        let (x, y, z) = (self.part(), self.part(), self.part());
+        Vec3 { x, y, z }
+    }
+}
+
+const SEED: u64 = 0x2545f4914f6cdd1d;
+
+/// Whether `v`, in Q16.16, is within `2^-10` of `expected`, in Q30.
+fn near_q30(v: Fx, expected: i32) -> bool {
+    let d = v.raw as i64 * 16384 - expected as i64;
+    d >= -1048576 && d <= 1048576
+}
+
+/// Whether two values are within `tolerance` raw units.
+fn near(a: Fx, b: Fx, tolerance: u32) -> bool {
+    let d = a.raw as i64 - b.raw as i64;
+    d >= -(tolerance as i64) && d <= tolerance as i64
+}
+
+fn near3(a: Vec3, b: Vec3, tolerance: u32) -> bool {
+    near(a.x, b.x, tolerance) && near(a.y, b.y, tolerance) && near(a.z, b.z, tolerance)
+}
+
+fn near4(a: Vec4, b: Vec4, tolerance: u32) -> bool {
+    near(a.x, b.x, tolerance) && near(a.y, b.y, tolerance) && near(a.z, b.z, tolerance) && near(a.w, b.w, tolerance)
+}
+
+fn near_quat(a: Quat, b: Quat, tolerance: u32) -> bool {
+    near(a.x, b.x, tolerance) && near(a.y, b.y, tolerance) && near(a.z, b.z, tolerance) && near(a.w, b.w, tolerance)
+}
+
+const QUARTER: Angle = Angle { bam: 16384 };
+
+#[test]
+fn rotate_and_compose_are_within_2_pow_minus_10_of_f64() {
+    let mut cases = Cases { state: SEED };
+    let mut i: usize = 0;
+    while i < 5000 {
+        let q = cases.quat().normalize();
+        let r = q.rotate(cases.vec3());
+        let e = &quat_ref::ROTATE_Q30;
+        assert!(near_q30(r.x, e[3 * i]) && near_q30(r.y, e[3 * i + 1]) && near_q30(r.z, e[3 * i + 2]));
+        i += 1;
+    }
+    let mut i: usize = 0;
+    while i < 5000 {
+        let a = cases.quat().normalize();
+        let c = a.mul(cases.quat().normalize());
+        let e = &quat_ref::COMPOSE_Q30;
+        assert!(near_q30(c.x, e[4 * i]) && near_q30(c.y, e[4 * i + 1]) && near_q30(c.z, e[4 * i + 2]) && near_q30(c.w, e[4 * i + 3]));
+        i += 1;
+    }
+}
+
+#[test]
+fn normalize_is_idempotent() {
+    let mut cases = Cases { state: 99 };
+    let mut n: u32 = 0;
+    while n < 10000 {
+        // Unit-sized quaternions, and ones from 1 raw unit up to the whole range.
+        let q = cases.quat();
+        let shift = (cases.next() % 32) as u32;
+        let wide = Quat {
+            x: Fx { raw: cases.any() >> shift },
+            y: Fx { raw: cases.any() >> shift },
+            z: Fx { raw: cases.any() >> shift },
+            w: Fx { raw: cases.any() >> shift },
+        };
+        let (a, b) = (q.normalize(), wide.normalize());
+        assert!(a.normalize() == a && b.normalize() == b);
+        n += 1;
+    }
+    let zero = Quat { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO, w: Fx::ZERO };
+    let tiny = Quat { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO, w: Fx { raw: 2 } };
+    let huge = Quat { x: Fx::MIN, y: Fx::MIN, z: Fx::MIN, w: Fx::MIN };
+    assert!(zero.normalize() == Quat::IDENTITY && tiny.normalize() == Quat::IDENTITY);
+    let h = huge.normalize();
+    assert!(h.x.raw == -32768 && h.y == h.x && h.z == h.x && h.w == h.x);
+}
+
+#[test]
+fn axis_angle_euler_conjugate_and_nlerp() {
+    // A quarter turn about Z takes X to Y; about Y it takes Z to X; about X it takes Y to Z. The half angle's sine and
+    // cosine come from the table, within 2^-11, so each result is within 32 raw units.
+    assert!(near3(Quat::from_axis_angle(Vec3::Z, QUARTER).rotate(Vec3::X), Vec3::Y, 32));
+    assert!(near3(Quat::from_axis_angle(Vec3::Y, QUARTER).rotate(Vec3::Z), Vec3::X, 32));
+    assert!(near3(Quat::from_axis_angle(Vec3::X, QUARTER).rotate(Vec3::Y), Vec3::Z, 32));
+    // Yaw, then pitch about the turned X: pitch takes Z to -Y first, and yaw leaves -Y where it is.
+    let down = Vec3 { x: Fx::ZERO, y: Fx { raw: -65536 }, z: Fx::ZERO };
+    assert!(near3(Quat::from_yaw_pitch_roll(QUARTER, QUARTER, Angle { bam: 0 }).rotate(Vec3::Z), down, 64));
+    assert!(Quat::from_yaw_pitch_roll(Angle { bam: 0 }, Angle { bam: 0 }, Angle { bam: 0 }) == Quat::IDENTITY);
+    let mut cases = Cases { state: 7 };
+    let mut n: u32 = 0;
+    while n < 1000 {
+        let (a, b, v) = (cases.quat().normalize(), cases.quat().normalize(), cases.vec3());
+        assert!(near_quat(a.mul(a.conjugate()), Quat::IDENTITY, 2));
+        // normalize leaves |q|² within [1 - 2^-14, 1 + 2^-15], and each rotation scales by it.
+        assert!(near3(a.conjugate().rotate(a.rotate(v)), v, 16));
+        assert!(Quat::nlerp(a, b, Fx::ZERO) == a);
+        // The other end is b, or -b if that is nearer to a: the same rotation either way.
+        assert!(near3(Quat::nlerp(a, b, Fx::ONE).rotate(v), b.rotate(v), 3));
+        // a and -a are the same rotation, so the shorter arc between them goes nowhere.
+        let minus_a = Quat { x: Fx { raw: -a.x.raw }, y: Fx { raw: -a.y.raw }, z: Fx { raw: -a.z.raw }, w: Fx { raw: -a.w.raw } };
+        assert!(Quat::nlerp(a, minus_a, Fx::HALF) == a);
+        n += 1;
+    }
+}
+
+#[test]
+fn matrices_agree_with_the_quaternions() {
+    let mut cases = Cases { state: 11 };
+    let mut n: u32 = 0;
+    while n < 1000 {
+        let (q, v, w) = (cases.quat().normalize(), cases.vec3(), cases.vec3());
+        let m = Mat3::from_quat(q);
+        // The matrix is the rotation scaled by |q|², and rotate's formula differs from it by up to 2^-14 of |v|.
+        assert!(near3(m.mul_vec(v), q.rotate(v), 8));
+        assert!(near3(m.transpose().mul_vec(m.mul_vec(v)), v, 16));
+        let s = Fx { raw: 131072 };
+        let a = Mat4::from_trs(w, q, s);
+        let r = q.rotate(v.add_sat(v));
+        let moved = r.add_sat(w);
+        assert!(near3(a.transform_point(v), moved, 16) && near3(a.transform_dir(v), r, 16));
+        let b = Mat4::from_trs(v, cases.quat().normalize(), Fx::ONE);
+        assert!(near3(a.mul(&b).transform_point(w), a.transform_point(b.transform_point(w)), 8));
+        n += 1;
+    }
+    assert!(Mat4::from_trs(Vec3::ZERO, Quat::IDENTITY, Fx::ONE) == Mat4::IDENTITY);
+}
+
+#[test]
+fn inverse_trs_round_trips_within_4_raw_units() {
+    let mut cases = Cases { state: 13 };
+    let mut n: u32 = 0;
+    while n < 10000 {
+        let (r, t) = (cases.quat().normalize(), cases.vec3());
+        let m = Mat4::from_trs(t, r, Fx::ONE);
+        let i = m.inverse_trs().unwrap().mul(&m);
+        let e = Mat4::IDENTITY;
+        assert!(near4(i.cols[0], e.cols[0], 4) && near4(i.cols[1], e.cols[1], 4));
+        assert!(near4(i.cols[2], e.cols[2], 4) && near4(i.cols[3], e.cols[3], 4));
+        n += 1;
+    }
+    let flat = Mat4 { cols: [Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO] };
+    assert!(flat.inverse_trs().is_none());
+}

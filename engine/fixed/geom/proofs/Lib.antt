@@ -1,0 +1,42 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from Rattle.fixed_geom.crate.needs use quat-unit_part-prove-goal, quat-within_unit-prove-goal
+from RattleIntegers.Proofs.Integer use integers
+from native.Nat use mul-le-mul, mul-le-mul_right
+from std.Logic use inl, inr, ◌⊎◌
+
+pub ruleset default_tactic = (signed, with_elements)
+
+-- A number whose square is at most `n` is at most `n`'s root (the same lemma as engine/fixed's proofs/Roots.antt,
+-- which another crate's proofs can't import).
+root_le : (a r n : ℕ) → a * a ≤ n → n < suc r * suc r → a ≤ r
+root_le a r n below above =
+    let cases : (a ≤ r) ⊎ (suc r ≤ a) = omega in
+    elim cases [
+      | inl le ↦ le
+      | inr more ↦ let square : suc r * suc r ≤ a * a = mul-le-mul more more in absurd omega
+    ]
+
+-- A component is at most the length, so its scaled magnitude is at most the scaled root.
+pub quat-unit_part-prove {𝓁} : quat-unit_part-prove-goal {𝓁}
+quat-unit_part-prove known =
+    let m = known.magnitude-m.result in
+    let scale = known.args.scale in
+    let small : m * m ≤ known.args.s = grind (integers, known.magnitude-m.ensures.value, known.requires.0) in
+    let wide : (m * scale) * (m * scale) ≤ known.args.s * (scale * scale) =
+        grind (mul-le-mul_right (scale * scale) small) in
+    root_le (m * scale) known.args.len (known.args.s * (scale * scale)) wide known.requires.1.2.1
+
+-- A component whose square is below 65537² is at most ONE.
+pub quat-within_unit-prove {𝓁} : quat-within_unit-prove-goal {𝓁}
+quat-within_unit-prove known =
+    let m = known.magnitude-m.result in
+    let small : m * m ≤ known.args.s = grind (integers, known.magnitude-m.ensures.value, known.requires.0) in
+    root_le m 65536 known.args.s small (grind (known.requires.1))

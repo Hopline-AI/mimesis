@@ -1,0 +1,35 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌, ◌≤ℤ◌
+pub from Rattle.fixed.specs use InUnit, IsISqrt
+from Rattle.fixed_geom.types use quat-Quat
+
+-- Far inside `i128`: every sum of products here is.
+abbrev pub Small : ℤ → Type 0
+Small v = (pos 0 -ℤ pos (2 ^ 120)) ≤ℤ v × v ≤ℤ pos (2 ^ 120)
+
+-- A product of two `Fx` raw values.
+abbrev pub Product : ℤ → Type 0
+Product v = (pos 0 -ℤ pos (2 ^ 62)) ≤ℤ v × v ≤ℤ pos (2 ^ 62)
+
+-- A sum of a few products.
+abbrev pub Wide : ℤ → Type 0
+Wide v = (pos 0 -ℤ pos (2 ^ 64)) ≤ℤ v × v ≤ℤ pos (2 ^ 64)
+
+-- An `Fx` raw value times a `Wide` one.
+abbrev pub Wider : ℤ → Type 0
+Wider v = (pos 0 -ℤ pos (2 ^ 95)) ≤ℤ v × v ≤ℤ pos (2 ^ 95)
+
+-- A component after `normalize` halved it: `|x| ≤ 2^30`.
+abbrev pub Half : ℤ → Type 0
+Half x = (pos 0 -ℤ pos 1073741824) ≤ℤ x × x ≤ℤ pos 1073741824
+
+-- Every component in `[-ONE, ONE]`.
+abbrev pub InUnitQuat : quat-Quat → Type 0
+InUnitQuat q = InUnit q.x.raw × InUnit q.y.raw × InUnit q.z.raw × InUnit q.w.raw
+
+-- `len` is the root of `s · scale²`, which fits in a `u64`, and is at least 1.
+abbrev pub QuatRoot : ℕ → ℕ → ℕ → Type 0
+QuatRoot s len scale = (0 < len) × (s * (scale * scale) < 2 ^ 64) × IsISqrt (s * (scale * scale)) len
