@@ -33,13 +33,32 @@ If your checkout is somewhere else, set `RATTLE_SRC` for the scripts and put `co
 
 ## On a Mac
 
-The gate, benchmarks and releases are x86-64 Linux only. On a Mac you work inside an x86-64 Linux VM:
+The gate, benchmarks and releases are x86-64 Linux only. On a Mac you work in an x86-64 Linux container or VM that runs under Rosetta. Docker Desktop is verified: on macOS 27.3 (Apple M5 Pro, Docker Desktop 4.103.0), AVX2 works under Rosetta, the pinned compiler runs, and `bazel test //...` and `scripts/gate.sh` pass with all proofs. The other options are still untested. There is nothing to render yet; [specs/0008-platform.md](../specs/0008-platform.md) plans headless screenshots with lavapipe. Never publish benchmark numbers from a Mac.
 
-1. **OrbStack (recommended).** `orb create --arch amd64 ubuntu:24.04 mimesis`, give it 16 GiB+, then follow option A inside it. It runs under Rosetta, which must expose AVX2 for the compiler to run; `scripts/doctor.sh` checks this and warns that you are emulated. Rendering works headless only (lavapipe screenshots, [specs/0008-platform.md](../specs/0008-platform.md)). Expect builds to be slower than native Linux, and never publish benchmark numbers from it.
-2. **UTM.** A Linux VM on Apple Virtualization with "Use Rosetta" enabled behaves like OrbStack. Full x86 emulation (QEMU) works but is too slow for proofs.
-3. **Native arm64 ports, for the inner loop only.** [punnerud/rattle-macos](https://github.com/punnerud/rattle-macos) (Apache-2.0) runs `.dev` proof iteration natively. It is 147 commits past 3237c14 and its arm64 code generation is only tested, so it is never used for the gate, benchmarks or anything shipped. [jiayaoqijia/rattle-arm](https://github.com/jiayaoqijia/rattle-arm) **links a GPL-3.0 runtime into every binary it builds**: compatible with our AGPL but binding, so never ship or publish binaries built with it.
+1. **Docker Desktop (verified).** In its settings, turn on "Use Rosetta for x86_64/amd64 emulation on Apple Silicon" and set the memory limit to at least 16 GB. Then, in your mimesis clone on the Mac:
 
-> Status: the Mac path is written from research, not yet verified on hardware (backlog issue A-8).
+   ```sh
+   docker run -d --init --name mimesis --platform linux/amd64 --cpus 8 --memory 14g \
+     -v "$PWD:/work/mimesis" -w /work/mimesis ubuntu:24.04 sleep infinity
+   docker exec -it mimesis bash
+   ```
+
+   In the container:
+
+   ```sh
+   apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y curl g++ git python3 shellcheck zstd
+   curl -fsSL -o /usr/local/bin/bazel \
+     https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
+   chmod +x /usr/local/bin/bazel
+   scripts/fetch-toolchain.sh --with-source
+   scripts/doctor.sh
+   bazel test //...
+   ```
+
+   With these limits, and Docker's own memory limit at 24 GB, the first `bazel test //...` took 6 min 43 s, downloads included (an earlier first build took 11 min), and the next one 4 s. The first run reached the container's memory limit without failing. `scripts/doctor.sh` warns that you are emulated. Its memory line shows all of Docker's memory, not the container's 14 GB, so with Docker's limit at 16 GB it warns about memory too. No build has been timed at that limit. The toolchain and Bazel's cache are in the container: `docker stop mimesis` and `docker start mimesis` keep them, `docker rm` deletes them.
+2. **OrbStack (untested).** `orb create --arch amd64 ubuntu:24.04 mimesis`, give it 16 GiB+, then follow option A inside it. It also runs under Rosetta, but nobody has checked yet that AVX2 works there; `scripts/doctor.sh` tells you.
+3. **UTM (untested).** Its [Rosetta option](https://docs.getutm.app/advanced/rosetta/) is for arm64 Linux VMs on Apple Virtualization, so you would also need an x86-64 container inside the VM. Full x86 emulation (QEMU) works but is too slow for proofs.
+4. **Native arm64 ports, for the inner loop only.** [punnerud/rattle-macos](https://github.com/punnerud/rattle-macos) (Apache-2.0) runs `.dev` proof iteration natively. It is 147 commits past 3237c14 and its arm64 code generation is only tested, so it is never used for the gate, benchmarks or anything shipped. [jiayaoqijia/rattle-arm](https://github.com/jiayaoqijia/rattle-arm) **links a GPL-3.0 runtime into every binary it builds**: compatible with our AGPL but binding, so never ship or publish binaries built with it.
 
 ## Option B: bootstrap it yourself (toolchain maintainer)
 
