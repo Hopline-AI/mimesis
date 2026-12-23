@@ -60,10 +60,11 @@ Don't pass a compiler to `bootstrap.sh` (`./bootstrap.sh build/rattle` trusts it
 
 Owner PRs only (`RATTLE_REV` and `toolchain/pins.tsv` are protected):
 
-1. Bootstrap the new revision (option B, or the `bootstrap.yml` workflow) and keep the log that ends with "Stages 4 and 5 are equal".
-2. `scripts/bump-rattle.sh --rev <full sha> --sha <binary sha256> --log bootstrap.log` updates `RATTLE_REV` and `toolchain/pins.tsv` and re-syncs the skills.
-3. Run `toolchain-release.yml`, open the PR, fix whatever broke, and run `cold-proof.yml` on the branch.
-4. Record the bump as an ADR in `docs/decisions/`.
+1. Bootstrap the new revision and keep the log that ends with "Stages 4 and 5 are equal" and the compiler's hash: option B, or `gh workflow run bootstrap.yml -f rev=<full sha>`. That run fails, because the revision has no pin yet, but its artifact has the log.
+2. Check the new revision out in `../rattle` (or `RATTLE_SRC`). `scripts/bump-rattle.sh --rev <full sha> --sha <binary sha256> --log bootstrap.log` then updates `RATTLE_REV` and `toolchain/pins.tsv` and re-syncs the skills.
+3. Push a branch with these changes and run `bootstrap.yml` on it. With the pin there, it passes and uploads the compiler. Then run `toolchain-release.yml` on the branch with that run's ID as `run_id` (without one it repacks the `abreto` prebuilt, which only 3237c14 has).
+4. Open the PR, fix whatever broke, and run `cold-proof.yml` on the branch.
+5. Record the bump as an ADR in `docs/decisions/`.
 
 ## Iterating fast
 
