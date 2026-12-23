@@ -1,0 +1,158 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Typed access to an object's members, for tool arguments. Every getter takes the object, the object's own path
+//! (`arguments`, or `arguments.at` for a nested one) and the member's name, and its error names the member's full
+//! path, so a tool can tell an agent exactly which argument was wrong.
+
+use coilson::Json;
+
+/// What a getter wanted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Bool,
+    /// A number without fraction or exponent from -2^63 to 2^63 - 1.
+    Integer,
+    /// A number without fraction or exponent from 0 to 2^64 - 1.
+    Unsigned,
+    String,
+    Array,
+    Object,
+}
+
+/// What it found instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Missing,
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+/// A member that is missing or holds the wrong type. `path` is the member's (`arguments.ticks`), or the object's own
+/// when it is no object.
+#[derive(Drop)]
+pub struct FieldError {
+    pub path: String,
+    pub want: Want,
+    pub found: Found,
+}
+
+impl FieldError {
+    /// One line for a person or an agent: `arguments.ticks: wanted an unsigned integer, found a string`.
+    pub fn message(&self) -> String {
+        let mut line = String::from(self.path.as_str());
+        line.push_str(": wanted ");
+        line.push_str(match self.want {
+            Want::Bool => "true or false",
+            Want::Integer => "an integer",
+            Want::Unsigned => "an unsigned integer",
+            Want::String => "a string",
+            Want::Array => "an array",
+            Want::Object => "an object",
+        });
+        line.push_str(match self.found {
+            Found::Missing => ", found nothing",
+            Found::Null => ", found null",
+            Found::Bool => ", found true or false",
+            Found::Number => ", found another number",
+            Found::String => ", found a string",
+            Found::Array => ", found an array",
+            Found::Object => ", found an object",
+        });
+        line
+    }
+}
+
+fn found(json: &Json) -> Found {
+    match json {
+        Json::Null => Found::Null,
+        Json::Bool(_) => Found::Bool,
+        Json::Number(_) => Found::Number,
+        Json::String(_) => Found::String,
+        Json::Array(_) => Found::Array,
+        Json::Object(_) => Found::Object,
+    }
+}
+
+fn joined(path: &str, name: &str) -> String {
+    let mut full = String::from(path);
+    if !path.is_empty() {
+        full.push('.');
+    }
+    full.push_str(name);
+    full
+}
+
+fn wrong(path: &str, name: &str, want: Want, json: &Json) -> FieldError {
+    FieldError { path: joined(path, name), want, found: found(json) }
+}
+
+/// The member, or an error if `object` is no object or has no member of that name.
+fn member<'a>(object: &'a Json, path: &str, name: &str, want: Want) -> Result<&'a Json, FieldError> {
+    let Json::Object(_) = object else {
+        return Err(FieldError { path: String::from(path), want: Want::Object, found: found(object) });
+    };
+    match object.get(name) {
+        Some(value) => Ok(value),
+        None => Err(FieldError { path: joined(path, name), want, found: Found::Missing }),
+    }
+}
+
+/// Whether `object` is an object with a member of that name, for optional arguments.
+pub fn present(object: &Json, name: &str) -> bool {
+    object.get(name).is_some()
+}
+
+pub fn get_bool(object: &Json, path: &str, name: &str) -> Result<bool, FieldError> {
+    match member(object, path, name, Want::Bool)? {
+        Json::Bool(value) => Ok(*value),
+        other => Err(wrong(path, name, Want::Bool, other)),
+    }
+}
+
+pub fn get_i64(object: &Json, path: &str, name: &str) -> Result<i64, FieldError> {
+    let value = member(object, path, name, Want::Integer)?;
+    if let Json::Number(number) = value {
+        if let Some(integer) = number.as_i64() {
+            return Ok(integer);
+        }
+    }
+    Err(wrong(path, name, Want::Integer, value))
+}
+
+pub fn get_u64(object: &Json, path: &str, name: &str) -> Result<u64, FieldError> {
+    let value = member(object, path, name, Want::Unsigned)?;
+    if let Json::Number(number) = value {
+        if let Some(integer) = number.as_u64() {
+            return Ok(integer);
+        }
+    }
+    Err(wrong(path, name, Want::Unsigned, value))
+}
+
+pub fn get_str<'a>(object: &'a Json, path: &str, name: &str) -> Result<&'a str, FieldError> {
+    match member(object, path, name, Want::String)? {
+        Json::String(value) => Ok(value.as_str()),
+        other => Err(wrong(path, name, Want::String, other)),
+    }
+}
+
+pub fn get_array<'a>(object: &'a Json, path: &str, name: &str) -> Result<&'a [Json], FieldError> {
+    match member(object, path, name, Want::Array)? {
+        Json::Array(items) => Ok(items.as_slice()),
+        other => Err(wrong(path, name, Want::Array, other)),
+    }
+}
+
+/// The member, checked to be an object, for reading its own members with the path `path.name`.
+pub fn get_object<'a>(object: &'a Json, path: &str, name: &str) -> Result<&'a Json, FieldError> {
+    let value = member(object, path, name, Want::Object)?;
+    match value {
+        Json::Object(_) => Ok(value),
+        other => Err(wrong(path, name, Want::Object, other)),
+    }
+}
