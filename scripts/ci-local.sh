@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Runs exactly what the CI `gate` job runs, against an up-to-date origin/main, so a green run here means a green PR.
+# Without a Rattle toolchain it skips the Rattle build, which CI never does: set MIMESIS_REQUIRE_RATTLE=1 to fail instead.
 #   scripts/ci-local.sh            the full CI job
 #   scripts/ci-local.sh --install  also install it as a git pre-push hook (skip once with `git push --no-verify`)
 set -euo pipefail

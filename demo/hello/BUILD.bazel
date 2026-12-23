@@ -1,12 +1,75 @@
-# The smallest program that links the engine. NOT YET BUILT.
-# `bazel run //demo/hello` proves it and runs it.
+# The smallest programs that link the engine. `bazel run //demo/hello` proves the first and runs it.
 
-load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rattle//bazel:foreign.bzl", "link_image")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+DEPS = [
+    "//engine/core:engine_core",
+    "@rattle//library/std",
+]
 
 rattle_binary(
     name = "hello",
-    deps = [
-        "//engine/core:engine_core",
-        "@rattle//library/std",
+    deps = DEPS,
+)
+
+# hello_ffi is the same program joined to Rattle's FFI image, which uses libc and has Rust's std. It takes the steps
+# of `rattle_binary(cc_deps = [])` one by one, since that rule can't strip the image and gives no verdict to a program
+# that calls no foreign function. The crate is proved like any other, but no verdict covers the joined file.
+# The part of the crate's name before the dot has to be the joined file's.
+rattle_library(
+    name = "hello_ffi.crate",
+    cc_deps = [],
+    root = "src/main.rt",
+    deps = DEPS,
+)
+
+# Only its hello_ffi_exports.imports is used: the object with the image's `main`.
+rattle_exports(
+    name = "hello_ffi_exports",
+    crate = ":hello_ffi.crate",
+    tags = ["manual"],
+)
+
+link_image("hello_ffi_image", ":hello_ffi.crate", ":hello_ffi_exports.imports")
+
+# The image is stripped before the join, since `strip` breaks a joined file. The crate is an input because
+# rattle_join doesn't wait for proofs: without it, hello_ffi would build even if they failed.
+genrule(
+    name = "hello_ffi_stripped_image",
+    srcs = [
+        ":hello_ffi.crate",
+        ":hello_ffi_image",
+    ],
+    outs = ["hello_ffi_stripped"],
+    cmd = "strip -o $@ $(execpath :hello_ffi_image)",
+    executable = True,
+)
+
+rattle_join(
+    name = "hello_ffi",
+    crate = ":hello_ffi.crate",
+    image = ":hello_ffi_stripped_image",
+)
+
+sh_test(
+    name = "hello_test",
+    size = "small",
+    srcs = ["hello_test.sh"],
+    data = [
+        ":hello",
+        ":hello_ffi",
+    ],
+)
+
+# `bazel run //demo/hello:sizes` writes bench/out/sizes.json.
+sh_binary(
+    name = "sizes",
+    srcs = ["sizes.sh"],
+    data = [
+        ":hello",
+        ":hello_ffi",
     ],
 )

@@ -1,11 +1,7 @@
-// NOT YET COMPILED. Written by hand against rattle/docs/GUIDE.md, rattle/docs/REFERENCE.md and
-// skills/rattle/SKILL.md at the Rattle commit in RATTLE_REV. Expect syntax or proof errors on the first
-// `bazel run //engine/core:engine_core.dev`.
-
 //! 2D vectors for the engine.
 //!
 //! `Vec2` has whole-number coordinates (pixels or tiles), so its contracts are plain arithmetic that the
-//! default tactic in `proofs/Lib.antt` should prove. `Vec2f` has float coordinates as `MaybeNan<f32>`,
+//! default tactic in `proofs/Lib.antt` proves. `Vec2f` has float coordinates as `MaybeNan<f32>`,
 //! whose operators have no goals: a plain `f32` operator would need a proof that its result isn't a NaN,
 //! which the default tactic can't give (rattle/docs/REFERENCE.md, "Operators need a proof").
 
@@ -66,5 +62,34 @@ impl Vec2f {
     pub fn scale(self, factor: f32) -> Vec2f {
         let factor = MaybeNan::<f32>::new(factor);
         Vec2f { x: self.x * factor, y: self.y * factor }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec2_add_is_per_coordinate() {
+        let sum = Vec2::new(3, 4).add(Vec2::new(1, 2));
+        assert!(sum.x == 4 && sum.y == 6);
+    }
+
+    #[test]
+    fn vec2_scale_is_per_coordinate() {
+        let scaled = Vec2::new(4, 6).scale(10);
+        assert!(scaled.x == 40 && scaled.y == 60);
+    }
+
+    #[test]
+    fn vec2f_add_is_per_coordinate() {
+        let sum = Vec2f::new(1.5, 4.0).add(Vec2f::new(0.25, -6.0));
+        assert!(sum.x == MaybeNan::<f32>::new(1.75) && sum.y == MaybeNan::<f32>::new(-2.0));
+    }
+
+    #[test]
+    fn vec2f_scale_is_per_coordinate() {
+        let scaled = Vec2f::new(1.5, -4.0).scale(2.5);
+        assert!(scaled.x == MaybeNan::<f32>::new(3.75) && scaled.y == MaybeNan::<f32>::new(-10.0));
     }
 }

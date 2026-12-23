@@ -1,6 +1,3 @@
-// NOT YET COMPILED. Written by hand against rattle/docs/GUIDE.md and REFERENCE.md at the Rattle commit
-// in RATTLE_REV.
-
 //! Prints one line computed with the engine's `Vec2`.
 
 use engine_core::Vec2;

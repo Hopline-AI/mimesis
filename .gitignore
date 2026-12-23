@@ -5,6 +5,7 @@
 .rattle-env
 # Build outputs and captured frames
 /out/
+/bench/out/
 *.ppm
 # Editors / OS
 .DS_Store

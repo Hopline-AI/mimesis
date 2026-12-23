@@ -1,12 +1,15 @@
 """mimesis: an experimental game engine in Rattle.
 
 Modeled on rattle/tests/outside/MODULE.bazel in the Rattle repo (the documented way to use Rattle's rules
-from another Bazel module). Not yet built: the compiler is bootstrapped on another machine.
+from another Bazel module).
 """
 
 module(name = "mimesis")
 
 bazel_dep(name = "rattle")
+
+# For sh_test and sh_binary, which Bazel 9 doesn't build in. The version is Rattle's.
+bazel_dep(name = "rules_shell", version = "0.8.0")
 
 # PLACEHOLDER PATH. `path` names the `rattle/` folder *inside* a Rattle checkout (the folder that holds
 # Rattle's own MODULE.bazel), relative to this file. The default expects the checkout next to this repo,
@@ -23,11 +26,3 @@ local_path_override(
     module_name = "rattle",
     path = "../rattle/rattle",
 )
-
-# UNVERIFIED (see docs/rattle-for-engines.md, "Build risks"): Rattle registers its Rust toolchain with
-# dev_dependency = True, and rules_rust reads only the root module's settings. Rattle's rules build AnTT
-# from source with rules_rust (@antt_src//:antt) to check the logic. rattle/tests/outside is only checked
-# with `bazel build --nobuild`, so a full build from this module may also need the `rust.toolchain(...)`
-# block from Rattle's MODULE.bazel (nightly/2026-08-15) and
-# `build --@rules_rust//rust/toolchain/channel=nightly` in .bazelrc. Add those if the first real build
-# fails while building @antt_src.
