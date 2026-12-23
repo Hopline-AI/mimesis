@@ -1,10 +1,11 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The build proves the invariant of `Entities`. These tests check that its contracts mean what the docs say: stale
-//! handles are caught, and spawning reuses the lowest free slot.
+//! The build proves the invariants of `Entities` and `SparseSet`. These tests check that their contracts mean what the
+//! docs say: stale handles are caught, spawning reuses the lowest free slot, and a sparse set holds what a map would.
 
 use super::*;
+use std::collections::BTreeMap;
 
 fn spawned(entities: &mut Entities) -> Entity {
     entities.spawn().unwrap()
@@ -91,4 +92,195 @@ fn handles_outside_the_slots_are_not_alive() {
     assert!(!entities.is_alive(Entity { index: 3, generation: 0 }) && !entities.despawn(Entity { index: 3, generation: 0 }));
     assert!(!entities.is_alive(Entity { index: e.index, generation: e.generation.wrapping_add(1) }));
     assert!(entities.alive_count() == 1);
+}
+
+/// xorshift64.
+#[derive(Drop)]
+struct Cases {
+    state: u64,
+}
+
+impl Cases {
+    fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    /// Below `n`.
+    fn below(&mut self, n: u32) -> u32
+        requires { 0 < n }
+    {
+        (self.next() % n as u64) as u32
+    }
+
+    /// An entity in one of 18 slots, two past the sets' 16, at one of 3 generations.
+    fn entity(&mut self) -> Entity {
+        let index = self.below(18);
+        let generation = self.below(3);
+        Entity { index, generation }
+    }
+}
+
+fn e(index: u32) -> Entity {
+    Entity { index, generation: 0 }
+}
+
+fn is_ok(r: Result<(), EcsError>) -> bool {
+    match r {
+        Ok(()) => true,
+        _ => false,
+    }
+}
+
+fn is_error(r: Result<(), EcsError>, expected: EcsError) -> bool {
+    match r {
+        Err(err) => err == expected,
+        _ => false,
+    }
+}
+
+/// The value the map holds for `e`, if its generation matches.
+fn held(model: &BTreeMap<u32, (u32, u32)>, e: Entity) -> Option<u32> {
+    match model.get(&e.index) {
+        Some(p) => {
+            if p.0 == e.generation {
+                Some(p.1)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// Every entry of the set is in the map, and they hold as many.
+fn agrees(set: &SparseSet<u32>, model: &BTreeMap<u32, (u32, u32)>) -> bool {
+    if set.len() != model.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < set.len() {
+        if held(model, set.owner_at(i)) != Some(*set.value_at(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn same_columns(a: &SparseSet<u32>, b: &SparseSet<u32>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a.owner_at(i) != b.owner_at(i) || *a.value_at(i) != *b.value_at(i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn order(set: &SparseSet<u32>, expected: &[u32]) -> bool {
+    if set.len() != expected.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < set.len() && i < expected.len() {
+        if set.owner_at(i).index != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[test]
+fn sparse_sets_agree_with_a_map_and_replay_identically() {
+    let mut cases = Cases { state: 0x2545f4914f6cdd1d };
+    let mut run: u32 = 0;
+    while run < 10000 {
+        let mut set: SparseSet<u32> = SparseSet::with_capacity(16, 10).unwrap();
+        let mut twin: SparseSet<u32> = SparseSet::with_capacity(16, 10).unwrap();
+        let mut model: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut step: u32 = 0;
+        while step < 40 {
+            let e = cases.entity();
+            let v = (cases.next() >> 32) as u32;
+            if cases.below(3) < 2 {
+                let r = set.insert(e, v);
+                assert!(is_ok(twin.insert(e, v)) == is_ok(r));
+                if e.index >= 16 {
+                    assert!(is_error(r, EcsError::Stale));
+                } else if model.get(&e.index).is_none() && model.len() == 10 {
+                    assert!(is_error(r, EcsError::Full));
+                } else {
+                    assert!(is_ok(r));
+                    model.insert(e.index, (e.generation, v));
+                }
+            } else {
+                let expected = held(&model, e);
+                assert!(set.remove(e) == expected && twin.remove(e) == expected);
+                if expected.is_some() {
+                    model.remove(&e.index);
+                }
+            }
+            let probe = cases.entity();
+            let found = match set.get(probe) {
+                Some(r) => Some(*r),
+                None => None,
+            };
+            assert!(found == held(&model, probe) && set.index_of(probe).is_some() == found.is_some());
+            assert!(agrees(&set, &model));
+            step += 1;
+        }
+        assert!(same_columns(&set, &twin));
+        run += 1;
+    }
+}
+
+#[test]
+fn removing_moves_the_last_value_into_the_hole() {
+    let mut set: SparseSet<u32> = SparseSet::with_capacity(8, 8).unwrap();
+    assert!(is_ok(set.insert(e(0), 10)) && is_ok(set.insert(e(5), 11)));
+    assert!(is_ok(set.insert(e(2), 12)) && is_ok(set.insert(e(7), 13)));
+    assert!(order(&set, &[0, 5, 2, 7]));
+    assert!(set.remove(e(5)) == Some(11) && order(&set, &[0, 7, 2]) && set.index_of(e(7)) == Some(1));
+    // Removing the last entry moves nothing.
+    assert!(set.remove(e(2)) == Some(12) && order(&set, &[0, 7]));
+    assert!(is_ok(set.insert(e(5), 14)) && order(&set, &[0, 7, 5]));
+    assert!(set.index_of(e(5)) == Some(2) && set.index_of(e(2)).is_none());
+    // Writes through `get_mut` and `value_at_mut` land on the entity's value.
+    match set.get_mut(e(7)) {
+        Some(r) => *r = 99,
+        None => assert!(false),
+    }
+    match set.index_of(e(0)) {
+        Some(i) => *set.value_at_mut(i) = 98,
+        None => assert!(false),
+    }
+    assert!(set.get(e(7)) == Some(&99) && set.get(e(0)) == Some(&98));
+}
+
+#[test]
+fn replacing_capacity_stale_handles_and_clear() {
+    let mut set: SparseSet<u32> = SparseSet::with_capacity(4, 2).unwrap();
+    assert!(is_ok(set.insert(e(1), 1)) && is_ok(set.insert(e(3), 3)));
+    assert!(is_error(set.insert(e(0), 0), EcsError::Full) && set.len() == 2);
+    // Replacing needs no room, and a newer generation takes the slot over.
+    let newer = Entity { index: 1, generation: 1 };
+    assert!(is_ok(set.insert(newer, 7)) && set.len() == 2 && set.get(newer) == Some(&7));
+    assert!(set.get(e(1)).is_none() && set.remove(e(1)).is_none() && set.len() == 2);
+    assert!(is_error(set.insert(e(4), 4), EcsError::Stale) && set.get(e(4)).is_none());
+    assert!(set.get(Entity { index: NONE, generation: 0 }).is_none());
+    set.clear();
+    assert!(set.len() == 0 && set.get(newer).is_none() && set.get(e(3)).is_none());
+    assert!(is_ok(set.insert(e(3), 30)) && is_ok(set.insert(e(0), 0)) && order(&set, &[3, 0]));
+    let mut none: SparseSet<u32> = SparseSet::with_capacity(0, 0).unwrap();
+    assert!(is_error(none.insert(e(0), 0), EcsError::Stale) && none.len() == 0);
 }

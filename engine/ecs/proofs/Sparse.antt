@@ -1,0 +1,216 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- Each way that `SparseSet` changes its `owners` and `sparse` keeps `PointsBack` and `PointsForth`, and `PointsBack`
+-- alone makes the entries' indices unique. 4294967295 is NONE.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ecs.specs use PointsBack, PointsForth, Unique, nobody, owner
+from Rattle.ecs.types use entity-Entity
+from native.List use
+    get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, get_or-take, length, length-append,
+    length-set, length-take_of_le, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use refl, sym, ◌≡◌
+
+pub unique-of-back : (os : List entity-Entity) (sp : List ℕ) → PointsBack os sp → Unique os
+unique-of-back os sp back i j li lj same =
+    let bi = back i li in
+    let bj = back j lj in
+    grind (bi.1, bj.1, same)
+
+-- Two entries with the same index are at the same position.
+pub same-place : (os : List entity-Entity) (sp : List ℕ) → PointsBack os sp → (i j : ℕ) → i < length os
+    → j < length os → i ≢ j → (owner os i).index ≢ (owner os j).index
+same-place os sp back i j li lj ne same = ne (unique-of-back os sp back i j li lj same)
+
+-- Inserting a new entity appends it and points its index at the end.
+pub pushed-back : (os : List entity-Entity) (sp : List ℕ) (e : entity-Entity)
+    → PointsBack os sp → e.index < length sp → get_or sp e.index 0 ≡ 4294967295 → length os < 4294967295
+    → PointsBack (os ++ [ e ]) (set sp e.index (length os))
+pushed-back os sp e back inside empty short i lt =
+    let n = length os in
+    let len : length (os ++ [ e ]) ≡ suc n = grind (length-append os [ e ]) in
+    let cases : (i < n) ⊎ (n ≤ i) = omega in
+    elim cases [
+      | inl old ↦
+          let b = back i old in
+          let at : owner (os ++ [ e ]) i ≡ owner os i = get_or-append os [ e ] nobody i old in
+          let other : e.index ≢ (owner os i).index = λ same. grind (same, b.1, empty, old, short) in
+          ( grind (at, b.0, length-set sp e.index n)
+          , grind (at, b.1, get_or-set-ne sp e.index (owner os i).index n 0 other) )
+      | inr new ↦
+          let up : i < suc n = grind (len, lt) in
+          let here : i ≡ n = omega (up, new) in
+          let gone : i - n ≡ 0 = omega here in
+          let at : owner (os ++ [ e ]) i ≡ e = grind (gone, get_or-append_right os [ e ] nobody i new) in
+          ( grind (at, inside, length-set sp e.index n)
+          , grind (at, here, get_or-set_same sp e.index n 0 inside) )
+    ]
+
+pub pushed-forth : (os : List entity-Entity) (sp : List ℕ) (e : entity-Entity)
+    → PointsForth os sp → e.index < length sp
+    → PointsForth (os ++ [ e ]) (set sp e.index (length os))
+pushed-forth os sp e forth inside k lt some =
+    let n = length os in
+    let cases : (e.index ≡ k) ⊎ (e.index ≢ k) = grind in
+    elim cases [
+      | inl same ↦
+          let v : get_or (set sp e.index n) k 0 ≡ n = grind (same, get_or-set_same sp e.index n 0 inside) in
+          let gone : n - n ≡ 0 = omega in
+          let le : length os ≤ n = omega in
+          ( grind (v, length-append os [ e ])
+          , grind (v, same, gone, get_or-append_right os [ e ] nobody n le) )
+      | inr other ↦
+          let v : get_or (set sp e.index n) k 0 ≡ get_or sp k 0 = get_or-set-ne sp e.index k n 0 other in
+          let f = forth k (grind (lt, length-set sp e.index n)) (λ none. some (grind (v, none))) in
+          ( grind (v, f.0, length-append os [ e ])
+          , grind (v, f.1, get_or-append os [ e ] nobody (get_or sp k 0) f.0) )
+    ]
+
+-- Replacing an entry by one with the same index changes no entry's index.
+pub replaced-index : (os : List entity-Entity) (s : ℕ) (e : entity-Entity) → s < length os
+    → e.index ≡ (owner os s).index → (i : ℕ) → (owner (set os s e) i).index ≡ (owner os i).index
+replaced-index os s e lt same i =
+    let cases : (s ≡ i) ⊎ (s ≢ i) = grind in
+    elim cases [
+      | inl here ↦ grind (here, same, get_or-set_same os s e nobody lt)
+      | inr other ↦ grind (get_or-set-ne os s i e nobody other)
+    ]
+
+pub replaced-back : (os : List entity-Entity) (sp : List ℕ) (s : ℕ) (e : entity-Entity) → s < length os
+    → e.index ≡ (owner os s).index → PointsBack os sp → PointsBack (set os s e) sp
+replaced-back os sp s e lt same back i li =
+    let b = back i (grind (li, length-set os s e)) in
+    let kept = replaced-index os s e lt same i in
+    (grind (b.0, kept), grind (b.1, kept))
+
+pub replaced-forth : (os : List entity-Entity) (sp : List ℕ) (s : ℕ) (e : entity-Entity) → s < length os
+    → e.index ≡ (owner os s).index → PointsForth os sp → PointsForth (set os s e) sp
+replaced-forth os sp s e lt same forth k lk some =
+    let f = forth k lk some in
+    (grind (f.0, length-set os s e), grind (f.1, replaced-index os s e lt same (get_or sp k 0)))
+
+-- Taking the last entry out and marking its index NONE.
+pub popped-back : (os : List entity-Entity) (sp : List ℕ) → PointsBack os sp → 0 < length os
+    → PointsBack (take (length os - 1) os) (set sp (owner os (length os - 1)).index 4294967295)
+popped-back os sp back nonempty i li =
+    let n = length os in
+    let a = (owner os (n - 1)).index in
+    let len : length (take (n - 1) os) ≡ n - 1 = length-take_of_le (n - 1) os (omega nonempty) in
+    let below : i < n - 1 = grind (li, len) in
+    let at : owner (take (n - 1) os) i ≡ owner os i = get_or-take (n - 1) os i nobody below in
+    let other : a ≢ (owner os i).index = same-place os sp back (n - 1) i (omega nonempty) (omega below) (omega below) in
+    let b = back i (omega below) in
+    ( grind (at, b.0, length-set sp a 4294967295)
+    , grind (at, b.1, get_or-set-ne sp a (owner os i).index 4294967295 0 other) )
+
+pub popped-forth : (os : List entity-Entity) (sp : List ℕ) → PointsBack os sp → PointsForth os sp → 0 < length os
+    → PointsForth (take (length os - 1) os) (set sp (owner os (length os - 1)).index 4294967295)
+popped-forth os sp back forth nonempty k lk some =
+    let n = length os in
+    let a = (owner os (n - 1)).index in
+    let l = back (n - 1) (omega nonempty) in
+    let cases : (a ≡ k) ⊎ (a ≢ k) = grind in
+    elim cases [
+      | inl same ↦ absurd (some (grind (same, get_or-set_same sp a 4294967295 0 l.0)))
+      | inr other ↦
+          let v : get_or (set sp a 4294967295) k 0 ≡ get_or sp k 0 = get_or-set-ne sp a k 4294967295 0 other in
+          let f = forth k (grind (lk, length-set sp a 4294967295)) (λ none. some (grind (v, none))) in
+          let t = get_or sp k 0 in
+          let tn : t < n = f.0 in
+          let not_last : t ≢ n - 1 = λ last. other (grind (last, f.1)) in
+          let c : (t < n - 1) ⊎ (t ≡ n - 1) = omega tn in
+          let below : t < n - 1 = elim c [ | inl x ↦ x | inr x ↦ absurd (not_last x) ] in
+          ( grind (v, below, length-take_of_le (n - 1) os (omega nonempty))
+          , grind (v, f.1, get_or-take (n - 1) os t nobody below) )
+    ]
+
+-- Swapping the entries at `s` and `t` and pointing each one's index at its new position: `x` was at `s`, `y` at `t`.
+pub swapped-back : (os : List entity-Entity) (sp : List ℕ) (s t : ℕ) → PointsBack os sp → s < length os
+    → t < length os
+    → PointsBack (set (set os s (owner os t)) t (owner os s)) (set (set sp (owner os t).index s) (owner os s).index t)
+swapped-back os sp s t back ls lt i li =
+    let x = owner os s in
+    let y = owner os t in
+    let os1 = set os s y in
+    let sp1 = set sp y.index s in
+    let len1 : length os1 ≡ length os = length-set os s y in
+    let lsp1 : length sp1 ≡ length sp = length-set sp y.index s in
+    let bs = back s ls in
+    let bt = back t lt in
+    let li2 : i < length os = grind (li, len1, length-set os1 t x) in
+    let c1 : (i ≡ t) ⊎ (i ≢ t) = grind in
+    elim c1 [
+      | inl it ↦
+          let at : owner (set os1 t x) i ≡ x = grind (it, get_or-set_same os1 t x nobody (grind (lt, len1))) in
+          let v : get_or (set sp1 x.index t) x.index 0 ≡ t = get_or-set_same sp1 x.index t 0 (grind (bs.0, lsp1)) in
+          (grind (at, bs.0, lsp1, length-set sp1 x.index t), grind (at, it, v))
+      | inr nt ↦
+          let c2 : (i ≡ s) ⊎ (i ≢ s) = grind in
+          elim c2 [
+            | inl is ↦
+                let st : s ≢ t = λ e. nt (grind (is, e)) in
+                let at : owner (set os1 t x) i ≡ y =
+                    grind (is, get_or-set-ne os1 t i x nobody (λ e. nt (sym e)), get_or-set_same os s y nobody ls) in
+                let ab : x.index ≢ y.index = same-place os sp back s t ls lt st in
+                let v : get_or (set sp1 x.index t) y.index 0 ≡ s =
+                    grind (get_or-set-ne sp1 x.index y.index t 0 ab, get_or-set_same sp y.index s 0 bt.0) in
+                (grind (at, bt.0, lsp1, length-set sp1 x.index t), grind (at, is, v))
+            | inr ns ↦
+                let at : owner (set os1 t x) i ≡ owner os i =
+                    grind (get_or-set-ne os1 t i x nobody (λ e. nt (sym e)),
+                           get_or-set-ne os s i y nobody (λ e. ns (sym e))) in
+                let c = (owner os i).index in
+                let bi = back i li2 in
+                let ca : x.index ≢ c = same-place os sp back s i ls li2 (λ e. ns (sym e)) in
+                let cb : y.index ≢ c = same-place os sp back t i lt li2 (λ e. nt (sym e)) in
+                let v : get_or (set sp1 x.index t) c 0 ≡ i =
+                    grind (get_or-set-ne sp1 x.index c t 0 ca, get_or-set-ne sp y.index c s 0 cb, bi.1) in
+                (grind (at, bi.0, lsp1, length-set sp1 x.index t), grind (at, v))
+          ]
+    ]
+
+pub swapped-forth : (os : List entity-Entity) (sp : List ℕ) (s t : ℕ) → PointsBack os sp → PointsForth os sp
+    → s < length os → t < length os
+    → PointsForth (set (set os s (owner os t)) t (owner os s)) (set (set sp (owner os t).index s) (owner os s).index t)
+swapped-forth os sp s t back forth ls lt k lk some =
+    let x = owner os s in
+    let y = owner os t in
+    let os1 = set os s y in
+    let sp1 = set sp y.index s in
+    let len : length (set os1 t x) ≡ length os = grind (length-set os s y, length-set os1 t x) in
+    let lsp1 : length sp1 ≡ length sp = length-set sp y.index s in
+    let bs = back s ls in
+    let bt = back t lt in
+    let ca : (x.index ≡ k) ⊎ (x.index ≢ k) = grind in
+    elim ca [
+      | inl xk ↦
+          let v : get_or (set sp1 x.index t) k 0 ≡ t =
+              grind (xk, get_or-set_same sp1 x.index t 0 (grind (bs.0, lsp1))) in
+          let at : owner (set os1 t x) t ≡ x = get_or-set_same os1 t x nobody (grind (lt, length-set os s y)) in
+          (grind (v, lt, len), grind (v, at, xk))
+      | inr xn ↦
+          let cb : (y.index ≡ k) ⊎ (y.index ≢ k) = grind in
+          elim cb [
+            | inl yk ↦
+                let v : get_or (set sp1 x.index t) k 0 ≡ s =
+                    grind (yk, get_or-set-ne sp1 x.index k t 0 xn, get_or-set_same sp y.index s 0 bt.0) in
+                let st : s ≢ t = λ e. xn (grind (e, yk)) in
+                let at : owner (set os1 t x) s ≡ y =
+                    grind (get_or-set-ne os1 t s x nobody (λ e. st (sym e)), get_or-set_same os s y nobody ls) in
+                (grind (v, ls, len), grind (v, at, yk))
+            | inr yn ↦
+                let v : get_or (set sp1 x.index t) k 0 ≡ get_or sp k 0 =
+                    grind (get_or-set-ne sp1 x.index k t 0 xn, get_or-set-ne sp y.index k s 0 yn) in
+                let f = forth k (grind (lk, lsp1, length-set sp1 x.index t)) (λ none. some (grind (v, none))) in
+                let u = get_or sp k 0 in
+                let us : u ≢ s = λ e. xn (grind (e, f.1)) in
+                let ut : u ≢ t = λ e. yn (grind (e, f.1)) in
+                let at : owner (set os1 t x) u ≡ owner os u =
+                    grind (get_or-set-ne os1 t u x nobody (λ e. ut (sym e)),
+                           get_or-set-ne os s u y nobody (λ e. us (sym e))) in
+                (grind (v, f.0, len), grind (v, at, f.1))
+          ]
+    ]
