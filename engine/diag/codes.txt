@@ -1,3 +1,6 @@
+BUD001 error budget exceeded
+BUD002 warning budget unmeasured; an error when the budget is required
+BUD003 info within budget
 TRK001 error syntax error
 TRK002 error unknown keyword or option
 TRK003 error missing track, start or segment statement

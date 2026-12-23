@@ -10,6 +10,9 @@ A code's meaning never changes and a code is never reused: one that is dropped s
 
 | Code | Severity | Meaning |
 |---|---|---|
+| <a id="bud001"></a>BUD001 | error | budget exceeded |
+| <a id="bud002"></a>BUD002 | warning | budget unmeasured; an error when the budget is required |
+| <a id="bud003"></a>BUD003 | info | within budget |
 | <a id="trk001"></a>TRK001 | error | syntax error |
 | <a id="trk002"></a>TRK002 | error | unknown keyword or option |
 | <a id="trk003"></a>TRK003 | error | missing track, start or segment statement |

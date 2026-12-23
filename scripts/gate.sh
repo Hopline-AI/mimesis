@@ -15,7 +15,7 @@ echo "== diagnostic codes"
 scripts/check-diag.sh
 
 echo "== shell scripts"
-if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh scripts/tests/*.sh; else echo "shellcheck not installed, skipped"; fi
+if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh scripts/tests/*.sh bench/*.sh; else echo "shellcheck not installed, skipped"; fi
 for t in scripts/tests/*-test.sh; do bash "$t"; done
 
 echo "== rattle"
@@ -28,5 +28,12 @@ else
     exit 1
   fi
   echo "no Rattle toolchain found: skipped Rattle build (docs/BUILDING-RATTLE.md)"
+fi
+echo "== budgets"
+if [[ -f bench/budgets.toml ]]; then
+  bench/measure-gate.sh
+  python3 bench/check-budgets.py --enforce gate --measured bench/out/measured.json
+else
+  echo "no bench/budgets.toml yet: skipped the budget check"
 fi
 echo "gate: ok"

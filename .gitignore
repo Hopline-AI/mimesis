@@ -6,6 +6,7 @@
 # Build outputs and captured frames
 /out/
 /bench/out/
+__pycache__/
 *.ppm
 # Editors / OS
 .DS_Store
