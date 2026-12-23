@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Writes the float references that engine/fixed's tests compare with (specs/0004-math.md, "Verification").
+"""Writes the references that engine/fixed's tests compare with (specs/0004-math.md, "Verification").
 
 A Rattle test can't compute in floats without a NaN goal on every operator, so the references are computed here in
-f64 and committed as Rattle constants. The output is the same on every run. After changing this script, run it from
+f64 and committed as Rattle constants. The RNG vectors come from the reference C in rng_vectors.c, checked here
+against a second model; the hash vectors are written to hash_vectors.txt too. The output is the same on every run. After changing this script, run it from
 the repository root and commit what it writes:
 
     python3 engine/fixed/tests/gen_tables.py
@@ -13,7 +14,9 @@ the repository root and commit what it writes:
 import math
 import pathlib
 
-SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "tests"
+TESTS = pathlib.Path(__file__).resolve().parent
+SRC = TESTS.parent / "src" / "tests"
+M64 = 2**64 - 1
 
 HEADER = """// Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
@@ -79,8 +82,81 @@ def atan_table():
     )
 
 
+def mix64(z):
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M64
+    return z ^ (z >> 31)
+
+
+def xoshiro(seed, count):
+    """xoshiro256** seeded with 4 SplitMix64 outputs, written independently of rng_vectors.c."""
+    rotl = lambda x, k: ((x << k) | (x >> (64 - k))) & M64
+    s = [mix64((seed + 0x9E3779B97F4A7C15 * k) & M64) for k in range(1, 5)]
+    out = []
+    for _ in range(count):
+        out.append((rotl((s[1] * 5) & M64, 7) * 9) & M64)
+        t = (s[1] << 17) & M64
+        s[2] ^= s[0]
+        s[3] ^= s[1]
+        s[1] ^= s[2]
+        s[0] ^= s[3]
+        s[2] ^= t
+        s[3] = rotl(s[3], 45)
+    return out
+
+
+def rng_table():
+    """The reference C's outputs for seeds 0 and 42, once this script's model agrees with them."""
+    rows = [line.split() for line in (TESTS / "rng_vectors.txt").read_text().splitlines() if not line.startswith("#")]
+    out = ""
+    for seed in (0, 42):
+        values = [int(v, 16) for s, _, v in rows if int(s) == seed]
+        assert values == xoshiro(seed, 16), f"rng_vectors.txt disagrees with the model at seed {seed}"
+        out += f"\n/// The first 16 outputs for seed {seed}, from rng_vectors.txt.\n" + flat(f"SEED_{seed}", "u64", values)
+    return out
+
+
+# Words that start at 0, the top and the bottom, and walk through the bits.
+WORDS = [0, 1, M64, 2**63, 0x0123456789ABCDEF, 42, 2**32, 2**32 - 1, 0xDEADBEEF, 7, 0xFFFFFFFF00000000, 65536,
+         0x8000000080000000, 3, 0x5555555555555555, 0xAAAAAAAAAAAAAAAA]
+FNV_TEXTS = [b"", b"a", b"foobar"]
+
+
+def fnv1a(data):
+    state = 0xCBF29CE484222325
+    for b in data:
+        state = ((state ^ b) * 0x100000001B3) & M64
+    return state
+
+
+def word_hashes():
+    """`WordHasher` from FNV-1a's offset basis: the hash after each prefix of WORDS, the empty one first."""
+    state, out = 0xCBF29CE484222325, []
+    for w in [None] + WORDS:
+        if w is not None:
+            state = ((state ^ w) * 0x100000001B3) & M64
+            state ^= state >> 29
+        out.append(mix64(state))
+    return out
+
+
+def hash_tables():
+    lines = ["# fnv1a64 <text> <hash>, then words <count> <hash of the first count WORDS>"]
+    lines += [f'fnv1a64 "{t.decode()}" 0x{fnv1a(t):016x}' for t in FNV_TEXTS]
+    lines += [f"words {n} 0x{h:016x}" for n, h in enumerate(word_hashes())]
+    lines += ["# WORDS: " + " ".join(f"0x{w:016x}" for w in WORDS)]
+    (TESTS / "hash_vectors.txt").write_text("\n".join(lines) + "\n")
+    return (
+        "\n/// The words that hash_vectors.txt hashes.\n" + flat("WORDS", "u64", WORDS)
+        + "\n/// `WordHasher::finish` after the first `n` WORDS, at index `n`, from hash_vectors.txt.\n"
+        + flat("WORD_HASHES", "u64", word_hashes())
+    )
+
+
 SRC.mkdir(exist_ok=True)
 (SRC / "sqrt_ref.rt").write_text(HEADER + sqrt_tables())
 (SRC / "length_ref.rt").write_text(HEADER + length_table())
 (SRC / "sin_ref.rt").write_text(HEADER + sin_table())
 (SRC / "atan_ref.rt").write_text(HEADER + atan_table())
+(SRC / "rng_ref.rt").write_text(HEADER + rng_table())
+(SRC / "hash_ref.rt").write_text(HEADER + hash_tables())

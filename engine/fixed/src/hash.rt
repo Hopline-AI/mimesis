@@ -1,0 +1,115 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::fx::Fx;
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+/// SplitMix64's output function, from Vigna's public-domain reference (prng.di.unimi.it): a bijection on `u64` that
+/// spreads every input bit over the whole output.
+#[total]
+pub(crate) fn mix64(z: u64) -> u64 {
+    let z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+/// FNV-1a 64 over bytes, for asset path references, schema hashes and replay headers. Numbers are hashed as their
+/// little-endian bytes. Not cryptographic.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Hasher {
+    pub state: u64,
+}
+
+impl Hasher {
+    #[total]
+    pub fn new() -> Hasher {
+        Hasher { state: FNV_OFFSET }
+    }
+
+    #[total]
+    pub fn write_u8(&mut self, b: u8) {
+        self.state = (self.state ^ b as u64).wrapping_mul(FNV_PRIME);
+    }
+
+    #[total]
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+
+    #[total]
+    pub fn write_u16(&mut self, v: u16) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[total]
+    pub fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[total]
+    pub fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[total]
+    pub fn write_i32(&mut self, v: i32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[total]
+    pub fn write_fx(&mut self, x: Fx) {
+        self.write_i32(x.raw);
+    }
+
+    #[total]
+    pub fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+/// The hash behind `state_hash` (specs/0005-ecs-scene.md): one multiply per 64-bit word rather than one per byte.
+/// Each step is a bijection of the state, so changing any one word changes the result. Not cryptographic.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WordHasher {
+    pub state: u64,
+}
+
+impl WordHasher {
+    /// Starts from FNV-1a's offset basis.
+    #[total]
+    pub fn new() -> WordHasher {
+        WordHasher { state: FNV_OFFSET }
+    }
+
+    #[total]
+    pub fn write_u64(&mut self, w: u64) {
+        let s = (self.state ^ w).wrapping_mul(FNV_PRIME);
+        self.state = s ^ (s >> 29);
+    }
+
+    #[total]
+    pub fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+
+    /// `v`'s 32 bits, as one word.
+    #[total]
+    pub fn write_i32(&mut self, v: i32) {
+        self.write_u64(if v < 0 { (v as i64 + 4294967296) as u64 } else { v as u64 });
+    }
+
+    #[total]
+    pub fn write_fx(&mut self, x: Fx) {
+        self.write_i32(x.raw);
+    }
+
+    /// The state through SplitMix64's output function.
+    #[total]
+    pub fn finish(&self) -> u64 {
+        mix64(self.state)
+    }
+}

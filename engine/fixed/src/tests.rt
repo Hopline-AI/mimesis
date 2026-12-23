@@ -7,7 +7,9 @@
 use super::*;
 
 mod atan_ref;
+mod hash_ref;
 mod length_ref;
+mod rng_ref;
 mod sin_ref;
 mod sqrt_ref;
 
@@ -416,4 +418,140 @@ fn tangent_is_held_to_64() {
     let t = Angle::from_deg(Fx::from_int(-30)).tan_clamped().raw;
     // tan(-30°) = -0.57735, raw -37837.
     assert!(t >= -37837 - 64 && t <= -37837 + 64);
+}
+
+#[test]
+fn rng_matches_the_reference_c() {
+    let mut zero = Rng::from_seed(0);
+    let mut answer = Rng::from_seed(42);
+    let mut i: usize = 0;
+    while i < 16 {
+        assert!(zero.next_u64() == rng_ref::SEED_0[i] && answer.next_u64() == rng_ref::SEED_42[i]);
+        i += 1;
+    }
+}
+
+#[test]
+fn rng_draws_stay_in_their_ranges() {
+    let mut rng = Rng::from_seed(7);
+    let mut n: u32 = 0;
+    let mut low = false;
+    let mut high = false;
+    while n < CASES {
+        let r = rng.range(Fx { raw: -3 }, Fx { raw: 2 });
+        low = low || r.raw == -3;
+        high = high || r.raw == 1;
+        assert!(rng.below(1) == 0 && !rng.chance(Fx::ZERO) && rng.chance(Fx::ONE));
+        n += 1;
+    }
+    // Every value of a small range turns up, the ends included.
+    assert!(low && high);
+    // The widest span `range` takes is 2^31 - 1 raw units.
+    let mut wide = Rng::from_seed(8);
+    let r = wide.range(Fx { raw: -1073741824 }, Fx { raw: 1073741823 });
+    assert!(r.raw >= -1073741824 && r.raw < 1073741823);
+}
+
+#[test]
+fn forked_streams_differ() {
+    let parent = Rng::from_seed(1);
+    let mut a = parent.fork(1);
+    let mut b = parent.fork(2);
+    let mut p = parent;
+    let mut n: u32 = 0;
+    while n < 1000 {
+        let (x, y, z) = (a.next_u64(), b.next_u64(), p.next_u64());
+        assert!(x != y && x != z && y != z);
+        n += 1;
+    }
+    // Forking does not advance the parent.
+    assert!(parent.fork(1) == parent.fork(1) && parent.fork(1) != parent.fork(2));
+}
+
+fn fnv(text: &[u8]) -> u64 {
+    let mut h = Hasher::new();
+    h.write_bytes(text);
+    h.finish()
+}
+
+#[test]
+fn fnv_1a_matches_the_published_vectors() {
+    assert!(fnv(b"") == 0xcbf29ce484222325 && fnv(b"a") == 0xaf63dc4c8601ec8c && fnv(b"foobar") == 0x85944171f73967e8);
+    // Numbers hash as their little-endian bytes.
+    let mut h = Hasher::new();
+    h.write_u16(0x0201);
+    h.write_u32(0x06050403);
+    h.write_u64(0x0e0d0c0b0a090807);
+    h.write_i32(-1);
+    h.write_fx(Fx::ONE);
+    let bytes: [u8; 22] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255, 255, 255, 255, 0, 0, 1, 0];
+    assert!(h.finish() == fnv(&bytes));
+}
+
+/// `WordHasher` over `words`, with the word at `at` replaced by `other` if `at < 16`.
+fn word_hash(count: usize, at: usize, other: u64) -> u64 {
+    let mut h = WordHasher::new();
+    let mut i: usize = 0;
+    while i < count && i < 16 {
+        h.write_u64(if i == at { other } else { hash_ref::WORDS[i] });
+        i += 1;
+    }
+    h.finish()
+}
+
+#[test]
+fn word_hasher_matches_its_vectors_and_sees_every_word() {
+    let mut n: usize = 0;
+    while n <= 16 {
+        assert!(word_hash(n, 16, 0) == hash_ref::WORD_HASHES[n]);
+        n += 1;
+    }
+    let full = hash_ref::WORD_HASHES[16];
+    let mut at: usize = 0;
+    while at < 16 {
+        let w = hash_ref::WORDS[at];
+        let others: [u64; 5] = [w ^ 1, w ^ 0x8000000000000000, w.wrapping_add(0x100000001b3), !w, w ^ 0x20000000];
+        for &o in &others {
+            assert!(word_hash(16, at, o) != full);
+        }
+        at += 1;
+    }
+    // Narrow numbers are widened to one word.
+    let mut a = WordHasher::new();
+    a.write_u32(0xffffffff);
+    let mut b = WordHasher::new();
+    b.write_i32(-1);
+    let mut c = WordHasher::new();
+    c.write_fx(Fx { raw: -1 });
+    assert!(a.finish() == b.finish() && b.finish() == c.finish());
+    let mut d = WordHasher::new();
+    d.write_u64(0xffffffff);
+    assert!(a.finish() == d.finish());
+}
+
+/// CRC-32 bit by bit: RFC 1952's definition, against which the table is checked.
+fn crc32_bitwise(bytes: &[u8]) -> u32 {
+    let mut state: u32 = 0xffffffff;
+    for &b in bytes {
+        state ^= b as u32;
+        let mut k: u32 = 0;
+        while k < 8 {
+            state = if state & 1 == 1 { (state >> 1) ^ 0xedb88320 } else { state >> 1 };
+            k += 1;
+        }
+    }
+    state ^ 0xffffffff
+}
+
+#[test]
+fn crc32_matches_its_definition() {
+    assert!(crc32(b"123456789") == 0xcbf43926 && crc32(b"") == 0);
+    assert!(crc32(b"The quick brown fox jumps over the lazy dog") == 0x414fa339);
+    // One byte reaches the table at `0xff ^ b`, so this checks all 256 entries.
+    let mut b: u32 = 0;
+    while b < 256 {
+        let one: [u8; 1] = [b as u8];
+        assert!(crc32(&one) == crc32_bitwise(&one));
+        b += 1;
+    }
 }
