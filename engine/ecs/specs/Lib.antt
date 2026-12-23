@@ -1,0 +1,35 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- What `Entities`' invariant and contracts are stated in (specs/0005-ecs-scene.md, "engine/ecs"). Slot `i` has
+-- generation `get_or gens i 0` and is alive when `get_or alive i false` is true.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- How many slots are alive.
+unfoldable pub living : List Bool → ℕ
+living [] = 0
+living (b ∷ bs) = cond b (suc (living bs)) (living bs)
+
+-- Every free index is a slot, and that slot is dead.
+abbrev pub AllDead : ℕ → List Bool → List ℕ → Type 0
+AllDead cap alive free =
+    (k : ℕ) → k < length free → (get_or free k 0 < cap) × (get_or alive (get_or free k 0) true ≡ false)
+
+-- Strictly descending, so every index is free at most once and the lowest is last.
+abbrev pub Descending : List ℕ → Type 0
+Descending free = (j k : ℕ) → j < k → k < length free → get_or free k 0 < get_or free j 0
+
+-- `index` is free, and no free index is lower.
+abbrev pub Lowest : ℕ → List ℕ → Type 0
+Lowest index free = (0 < length free) × (index ≡ get_or free (length free - 1) 0)
+    × ((k : ℕ) → k < length free → index ≤ get_or free k 0)
+
+-- The handle names a live slot, at the slot's current generation.
+abbrev pub IsAlive : List ℕ → List Bool → ℕ → ℕ → Type 0
+IsAlive gens alive index generation =
+    (index < length alive) × (get_or alive index false ≡ true) × (get_or gens index 0 ≡ generation)

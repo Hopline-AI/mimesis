@@ -24,3 +24,8 @@ This repository includes third-party material:
   (crc32/src/lib.rt at 93962b78623c50eece71e7803cc2682968bd0d36),
   Copyright 2026 maraca contributors, licensed under the Apache License,
   Version 2.0 (third_party/rattle_seeds/LICENSE).
+
+- engine/ecs/src/entity.rt: adapted from https://github.com/apenugon/rattle-seeds
+  (slab_pool/src/lib.rt at 93962b78623c50eece71e7803cc2682968bd0d36),
+  Copyright 2026 maraca contributors, licensed under the Apache License,
+  Version 2.0 (third_party/rattle_seeds/LICENSE).

@@ -1,0 +1,167 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.ecs.crate.needs use
+    entity-impl-Entities-despawn-invariant_of-self-goal, entity-impl-Entities-spawn-invariant_of-self-2-goal,
+    entity-impl-Entities-with_capacity-loop-i-preserved-goal
+from Rattle.ecs.crate.proofs.Free use
+    inserted, inserted-after, inserted-at, inserted-before, inserted-length, rotated, still-dead
+from Rattle.ecs.crate.proofs.Living use living-nil, living-set-false, living-set-true, living-snoc-false
+from native.List use
+    elements, get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, get_or-take, length, lengths,
+    set, take
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+pub mod Free
+pub mod Living
+
+pub ruleset default_tactic = (with_elements, living-nil, living-snoc-false, living-set-true, living-set-false)
+
+-- Spawning takes the last free index, which is below every other: the rest stay free, dead and descending.
+pub entity-impl-Entities-spawn-invariant_of-self-2 {𝓁} : entity-impl-Entities-spawn-invariant_of-self-2-goal {𝓁}
+entity-impl-Entities-spawn-invariant_of-self-2 known =
+  let old = known.args.self.old in
+  let inv = known.ranges.self-invariant in
+  let idx = known.in-Some.field-0 in
+  let n = length old.free in
+  let nonempty : 0 < n = grind (with_elements) in
+  let last : get_or old.free (n - 1) 0 ≡ idx = grind (with_elements) in
+  let freed : known.borrow-pop.new ≡ take (n - 1) old.free = known.pop-index.ensures.rest in
+  let woke : known.borrow-deref_mut.new ≡ set old.alive idx true = grind (with_elements) in
+  let shorter : length known.borrow-pop.new ≡ n - 1 = grind (freed, lengths) in
+  let kept : (k : ℕ) → k < n - 1 → get_or known.borrow-pop.new k 0 ≡ get_or old.free k 0 =
+    λ k lt. grind (freed, get_or-take (n - 1) old.free k 0 lt) in
+  record {
+    sized = (inv.sized.0, grind (woke, inv.sized.1, lengths));
+    dead = λ k lt.
+      let below : k < n - 1 = omega in
+      let above : idx < get_or old.free k 0 = grind (last, inv.descending k (n - 1) below omega) in
+      let was = inv.dead k omega in
+      ( grind (kept k below, was.0)
+      , grind (kept k below, woke, was.1, get_or-set-ne old.alive idx (get_or old.free k 0) true true omega) );
+    descending = λ j k jk kn. grind (kept j omega, kept k omega, inv.descending j k jk omega);
+    counted =
+      let first = inv.dead (n - 1) omega in
+      grind (woke, shorter, inv.counted, inv.sized.1, last, first.0, first.1,
+             living-set-true old.alive (get_or old.free (n - 1) 0) (omega (first.0, inv.sized.1)) first.1);
+  }
+
+-- Each turn makes one more dead slot and puts its index, the next one down, at the end of `free`.
+pub entity-impl-Entities-with_capacity-loop-i-preserved {𝓁} : entity-impl-Entities-with_capacity-loop-i-preserved-goal {𝓁}
+entity-impl-Entities-with_capacity-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let a = known.push-2.ensures.value in
+  let f = known.push-3.ensures.value in
+  ( omega
+  , grind (known.push.ensures.value, inv.1, lengths, known.i.is)
+  , grind (a, inv.2, lengths, known.i.is)
+  , grind (f, inv.3, lengths, known.i.is)
+  , λ k lt.
+      let cases : (k < i) ⊎ (i ≤ k) = omega in
+      elim cases [
+        | inl below ↦ grind (a, inv.4 k below, get_or-append known.loop-i.alive [ false ] true k (omega (inv.2)))
+        | inr here ↦ grind (a, inv.2, known.i.is, get_or-append_right known.loop-i.alive [ false ] true k (omega (inv.2)))
+      ]
+  , λ k lt.
+      let cases : (k < i) ⊎ (i ≤ k) = omega in
+      elim cases [
+        | inl below ↦ grind (f, inv.5 k below, get_or-append known.loop-i.free [ known.args.cap - 1 - i ] 0 k (omega (inv.3)))
+        | inr here ↦ grind (f, inv.3, known.i.is, get_or-append_right known.loop-i.free [ known.args.cap - 1 - i ] 0 k (omega (inv.3)))
+      ]
+  , grind (a, inv.6, living-snoc-false known.loop-i.alive) )
+
+-- Despawning puts `e.index` into `free` just below the entries above it, so `free` stays descending, and marks the
+-- slot dead.
+pub entity-impl-Entities-despawn-invariant_of-self {𝓁} : entity-impl-Entities-despawn-invariant_of-self-goal {𝓁}
+entity-impl-Entities-despawn-invariant_of-self known =
+  let old = known.args.self.old in
+  let inv = known.ranges.self-invariant in
+  let idx = known.args.e.index in
+  let at = known.loop-at.at in
+  let loop = known.loop-at.invariant in
+  let n = length old.free in
+  let le : at ≤ n = loop.1 in
+  let inside : idx < length old.alive = grind (with_elements) in
+  let was : get_or old.alive idx false ≡ true = grind (with_elements) in
+  let was_t : get_or old.alive idx true ≡ true = grind (with_elements) in
+  let free' : known.borrow-deref_mut.new ≡ inserted old.free at idx =
+    grind (with_elements, known.push.ensures.value, known.deref_mut.ensures.before, known.deref_mut.ensures.after,
+           known.index.ensures.value, known.rotate_right.ensures.value, rotated old.free idx at le) in
+  let alive' : known.borrow-deref_mut-2.new ≡ set old.alive idx false = grind (with_elements) in
+  let gens' : length known.borrow-deref_mut-3.new ≡ length old.gens = grind (with_elements) in
+  let longer : length known.borrow-deref_mut.new ≡ suc n = grind (free', inserted-length old.free idx at le) in
+  -- Every free index from `at` on is below `idx`.
+  let below : (k : ℕ) → at ≤ k → k < n → get_or old.free k 0 < idx = λ k ge lt.
+    elim known.not-then-at-len.branch [
+      | inl way ↦ absurd (grind (with_elements, way.if-at-len.is))
+      | inr way ↦
+          let first : get_or old.free at 0 ≤ idx = grind (with_elements, way.element-value-3.is, way.if-deref-index.is) in
+          let d = inv.dead at (omega (way.if-at-len.is, known.len-2.ensures.value)) in
+          let ne : get_or old.free at 0 ≢ idx = λ same. absurd (grind (same, d.1, was_t)) in
+          let cases : (k ≡ at) ⊎ (at < k) = omega in
+          elim cases [
+            | inl here ↦ grind (here, first, ne)
+            | inr after ↦ grind (first, ne, inv.descending at k after lt)
+          ]
+    ] in
+  record {
+    sized = (grind (gens', inv.sized.0), grind (alive', inv.sized.1));
+    dead = λ k lt.
+      let cases : (k < at) ⊎ (k ≡ at) ⊎ (at < k) = omega in
+      elim cases [
+        | inl before ↦
+            let d = inv.dead k omega in
+            ( grind (free', inserted-before old.free idx at k le before, d.0)
+            , grind (free', alive', inserted-before old.free idx at k le before,
+                     still-dead old.alive idx (get_or old.free k 0) d.1) )
+        | inr rest ↦ elim rest [
+            | inl here ↦
+                ( grind (free', here, inserted-at old.free idx at le, inside, inv.sized.1)
+                , grind (free', alive', here, inserted-at old.free idx at le, get_or-set_same old.alive idx false true inside) )
+            | inr after ↦
+                let d = inv.dead (k - 1) (omega (longer, lt, free')) in
+                ( grind (free', inserted-after old.free idx at k le after, d.0)
+                , grind (free', alive', inserted-after old.free idx at k le after,
+                         still-dead old.alive idx (get_or old.free (k - 1) 0) d.1) )
+          ]
+      ];
+    descending = λ j k jk kn.
+      let kn' : k < suc n = grind (kn, longer) in
+      let cases : (k < at) ⊎ (k ≡ at) ⊎ (at < k) = omega in
+      elim cases [
+        | inl before ↦
+            grind (free', inserted-before old.free idx at k le before, inserted-before old.free idx at j le (omega),
+                   inv.descending j k jk (omega))
+        | inr rest ↦ elim rest [
+            | inl here ↦
+                grind (free', here, inserted-at old.free idx at le, inserted-before old.free idx at j le (omega),
+                       loop.2 j (omega))
+            | inr after ↦
+                let jcases : (j < at) ⊎ (j ≡ at) ⊎ (at < j) = omega in
+                elim jcases [
+                  | inl jbefore ↦
+                      grind (free', inserted-after old.free idx at k le after,
+                             inserted-before old.free idx at j le jbefore, inv.descending j (k - 1) (omega) (omega))
+                  | inr jrest ↦ elim jrest [
+                      | inl jhere ↦
+                          grind (free', jhere, inserted-after old.free idx at k le after, inserted-at old.free idx at le,
+                                 below (k - 1) (omega) (omega))
+                      | inr jafter ↦
+                          grind (free', inserted-after old.free idx at k le after,
+                                 inserted-after old.free idx at j le jafter,
+                                 inv.descending (j - 1) (k - 1) (omega) (omega))
+                    ]
+                ]
+          ]
+      ];
+    counted = grind (alive', longer, inv.counted, living-set-false old.alive idx inside was);
+  }

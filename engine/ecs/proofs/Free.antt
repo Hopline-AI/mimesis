@@ -1,0 +1,63 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- Despawning puts an index into `free` at `at` by `push` and then `free[at..].rotate_right(1)`. These say that the
+-- result is the insertion, and what is at each position after it.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use
+    drop, drop-append_of_le, drop_left, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-eq_default,
+    get_or-set-ne, get_or-set_same, get_or-take, length, length-append, length-drop, length-set, length-take_of_le, set,
+    take, take-append_of_le, take_left
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+-- `x` put in at `at`.
+abbrev pub inserted : List ℕ → ℕ → ℕ → List ℕ
+inserted xs at x = take at xs ++ x ∷ drop at xs
+
+pub rotated : (xs : List ℕ) (x at : ℕ) → at ≤ length xs
+    → take at (xs ++ [ x ]) ++ (drop (length (drop at (xs ++ [ x ])) - 1) (drop at (xs ++ [ x ]))
+        ++ take (length (drop at (xs ++ [ x ])) - 1) (drop at (xs ++ [ x ])))
+      ≡ inserted xs at x
+rotated xs x at le =
+    grind (drop-append_of_le at xs [ x ] le, take-append_of_le at xs [ x ] le, drop_left (drop at xs) [ x ],
+           take_left (drop at xs) [ x ], length-append (drop at xs) [ x ])
+
+pub inserted-length : (xs : List ℕ) (x at : ℕ) → at ≤ length xs → length (inserted xs at x) ≡ suc (length xs)
+inserted-length xs x at le =
+    grind (length-append (take at xs) (x ∷ drop at xs), length-take_of_le at xs le, length-drop at xs)
+
+pub inserted-before : (xs : List ℕ) (x at k : ℕ) → at ≤ length xs → k < at
+    → get_or (inserted xs at x) k 0 ≡ get_or xs k 0
+inserted-before xs x at k le lt =
+    grind (get_or-append (take at xs) (x ∷ drop at xs) 0 k (grind (length-take_of_le at xs le)),
+           get_or-take at xs k 0 lt)
+
+pub inserted-at : (xs : List ℕ) (x at : ℕ) → at ≤ length xs → get_or (inserted xs at x) at 0 ≡ x
+inserted-at xs x at le =
+    grind (get_or-append_right (take at xs) (x ∷ drop at xs) 0 at (grind (length-take_of_le at xs le)),
+           length-take_of_le at xs le)
+
+pub inserted-after : (xs : List ℕ) (x at k : ℕ) → at ≤ length xs → at < k
+    → get_or (inserted xs at x) k 0 ≡ get_or xs (k - 1) 0
+inserted-after xs x at k le lt =
+    let step : k - at ≡ suc (k - 1 - at) = omega in
+    grind (get_or-append_right (take at xs) (x ∷ drop at xs) 0 k (grind (length-take_of_le at xs le)),
+           length-take_of_le at xs le, step, get_or-drop at xs (k - 1 - at) 0)
+
+-- A dead slot stays dead when another, or the same, is despawned.
+pub still-dead : (xs : List Bool) (i j : ℕ) → get_or xs j true ≡ false → get_or (set xs i false) j true ≡ false
+still-dead xs i j was =
+    let cases : (i ≡ j) ⊎ (i ≢ j) = grind in
+    elim cases [
+      | inl same ↦
+          let inside : (j < length xs) ⊎ (length xs ≤ j) = omega in
+          elim inside [
+            | inl lt ↦ grind (same, get_or-set_same xs j false true lt)
+            | inr ge ↦ grind (get_or-eq_default xs true ge, was)
+          ]
+      | inr other ↦ grind (get_or-set-ne xs i j false true other, was)
+    ]

@@ -1,0 +1,126 @@
+// Copyright 2026 maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hopline Private Limited
+
+//! Entities, adapted from apenugon/rattle-seeds `slab_pool/src/lib.rt` @93962b7 (third_party/rattle_seeds/): its
+//! generational `Handle` and the generation check of `is_live` and `free`. slab_pool reuses the most recently freed
+//! slot; `Entities` reuses the lowest, so which index a spawn gets depends only on which slots are free, not on the
+//! order they were freed in, and snapshots stay canonical.
+
+use std::vec::Vec;
+
+/// A handle to an entity: its slot, and how many times the slot had been freed when the entity was spawned.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entity {
+    pub index: u32,
+    pub generation: u32,
+}
+
+/// No entity: the index that sparse arrays store for an empty slot. No `Entities` has a slot with this index.
+pub const NONE: u32 = 0xFFFF_FFFF;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EcsError {
+    /// Every slot is taken.
+    Full,
+    /// The entity was despawned.
+    Stale,
+    /// The capacity asked for would give a slot the index `NONE`.
+    CapacityTooLarge,
+    /// The allocator refused the memory.
+    Alloc,
+}
+
+/// A fixed number of entity slots. `free` holds the dead slots in descending order, so the lowest is last.
+#[derive(Drop)]
+pub struct Entities {
+    gens: Vec<u32>,
+    alive: Vec<bool>,
+    free: Vec<u32>,
+    cap: u32,
+    ghost sized: { (length gens ≡ cap) × (length alive ≡ cap) },
+    ghost dead: { specs.AllDead cap alive free },
+    ghost descending: { specs.Descending free },
+    ghost counted: { specs.living alive + length free ≡ cap },
+}
+
+impl Entities {
+    /// Room for `cap` entities, none of them alive. This is the only allocation.
+    #[total]
+    pub fn with_capacity(cap: u32) -> Result<Entities, EcsError>
+        ensures { result ≡ Err types.CapacityTooLarge ↔ cap ≡ 4294967295 }
+        ensures { (e : _) → result ≡ Ok e → (e.cap ≡ cap) × (specs.living e.alive ≡ 0) }
+    {
+        if cap == NONE {
+            return Err(EcsError::CapacityTooLarge);
+        }
+        let n = cap as usize;
+        let mut gens: Vec<u32> = Vec::new();
+        let mut alive: Vec<bool> = Vec::new();
+        let mut free: Vec<u32> = Vec::new();
+        if gens.try_reserve_exact(n).is_err() || alive.try_reserve_exact(n).is_err() || free.try_reserve_exact(n).is_err() {
+            return Err(EcsError::Alloc);
+        }
+        let mut i: u32 = 0;
+        while i < cap {
+            gens.push(0);
+            alive.push(false);
+            free.push(cap - 1 - i);
+            i += 1;
+        }
+        Ok(Entities { gens, alive, free, cap })
+    }
+
+    /// A new entity in the lowest free slot, or `Full`.
+    #[total]
+    pub fn spawn(&mut self) -> Result<Entity, EcsError>
+        ensures { result ≡ Err types.Full → (length self.old.free ≡ 0) × (self.new ≡ self.old) }
+        ensures { (e : _) → result ≡ Ok e → specs.Lowest e.index self.old.free }
+        ensures { (e : _) → result ≡ Ok e → specs.living self.new.alive ≡ specs.living self.old.alive + 1 }
+    {
+        let Some(index) = self.free.pop() else {
+            return Err(EcsError::Full);
+        };
+        self.alive[index as usize] = true;
+        Ok(Entity { index, generation: self.gens[index as usize] })
+    }
+
+    /// Frees the entity's slot and bumps its generation, wrapping, so that `e` is stale from now on. False, and no
+    /// change, if `e` is already stale.
+    #[total]
+    pub fn despawn(&mut self, e: Entity) -> bool
+        ensures { result ≡ true ↔ specs.IsAlive self.old.gens self.old.alive e.index e.generation }
+        ensures { result ≡ false → self.new ≡ self.old }
+        ensures { result ≡ true → specs.living self.old.alive ≡ specs.living self.new.alive + 1 }
+    {
+        let i = e.index as usize;
+        if i >= self.alive.len() || !self.alive[i] || self.gens[i] != e.generation {
+            return false;
+        }
+        // The entries above `e.index` come first. Putting it just after them keeps `free` descending.
+        let mut at: usize = 0;
+        while at < self.free.len() && self.free[at] > e.index {
+            at += 1;
+        }
+        self.free.push(e.index);
+        self.free[at..].rotate_right(1);
+        self.alive[i] = false;
+        self.gens[i] = self.gens[i].wrapping_add(1);
+        true
+    }
+
+    #[total]
+    pub fn is_alive(&self, e: Entity) -> bool
+        ensures { result ≡ true ↔ specs.IsAlive self.now.gens self.now.alive e.index e.generation }
+    {
+        let i = e.index as usize;
+        i < self.alive.len() && self.alive[i] && self.gens[i] == e.generation
+    }
+
+    #[total]
+    pub fn alive_count(&self) -> u32
+        ensures { result ≡ specs.living self.now.alive }
+    {
+        self.cap - self.free.len() as u32
+    }
+}

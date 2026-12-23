@@ -1,0 +1,94 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The build proves the invariant of `Entities`. These tests check that its contracts mean what the docs say: stale
+//! handles are caught, and spawning reuses the lowest free slot.
+
+use super::*;
+
+fn spawned(entities: &mut Entities) -> Entity {
+    entities.spawn().unwrap()
+}
+
+fn is_full(r: Result<Entity, EcsError>) -> bool {
+    match r {
+        Err(EcsError::Full) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn a_despawned_handle_stays_dead_when_its_slot_is_reused() {
+    let mut entities = Entities::with_capacity(4).unwrap();
+    let old = spawned(&mut entities);
+    let other = spawned(&mut entities);
+    assert!(entities.is_alive(old) && entities.despawn(old) && !entities.is_alive(old));
+    // A second despawn of the same handle changes nothing.
+    assert!(!entities.despawn(old) && entities.alive_count() == 1);
+    let new = spawned(&mut entities);
+    assert!(new.index == old.index && new.generation == old.generation.wrapping_add(1));
+    assert!(!entities.is_alive(old) && !entities.despawn(old) && entities.is_alive(new) && entities.is_alive(other));
+}
+
+#[test]
+fn spawning_reuses_the_lowest_free_slot() {
+    let mut entities = Entities::with_capacity(8).unwrap();
+    let mut handles: [Entity; 5] = [Entity { index: 0, generation: 0 }; 5];
+    let mut i: usize = 0;
+    while i < 5 {
+        handles[i] = spawned(&mut entities);
+        assert!(handles[i].index as usize == i);
+        i += 1;
+    }
+    assert!(entities.despawn(handles[3]) && entities.despawn(handles[1]) && entities.despawn(handles[4]));
+    assert!(spawned(&mut entities).index == 1 && spawned(&mut entities).index == 3);
+    assert!(spawned(&mut entities).index == 4 && spawned(&mut entities).index == 5);
+    assert!(entities.alive_count() == 6);
+}
+
+#[test]
+fn the_order_of_despawns_does_not_change_later_spawns() {
+    let mut a = Entities::with_capacity(6).unwrap();
+    let mut b = Entities::with_capacity(6).unwrap();
+    let mut ha: [Entity; 6] = [Entity { index: 0, generation: 0 }; 6];
+    let mut hb: [Entity; 6] = [Entity { index: 0, generation: 0 }; 6];
+    let mut i: usize = 0;
+    while i < 6 {
+        ha[i] = spawned(&mut a);
+        hb[i] = spawned(&mut b);
+        i += 1;
+    }
+    assert!(a.despawn(ha[0]) && a.despawn(ha[5]) && a.despawn(ha[2]));
+    assert!(b.despawn(hb[2]) && b.despawn(hb[0]) && b.despawn(hb[5]));
+    let mut k: usize = 0;
+    while k < 3 {
+        let (x, y) = (spawned(&mut a), spawned(&mut b));
+        assert!(x == y);
+        k += 1;
+    }
+}
+
+#[test]
+fn capacity_limits() {
+    let mut entities = Entities::with_capacity(2).unwrap();
+    let first = spawned(&mut entities);
+    let _second = spawned(&mut entities);
+    assert!(is_full(entities.spawn()) && entities.alive_count() == 2);
+    assert!(entities.despawn(first) && spawned(&mut entities).index == first.index);
+    let mut empty = Entities::with_capacity(0).unwrap();
+    assert!(is_full(empty.spawn()) && empty.alive_count() == 0);
+    match Entities::with_capacity(NONE) {
+        Err(EcsError::CapacityTooLarge) => {}
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn handles_outside_the_slots_are_not_alive() {
+    let mut entities = Entities::with_capacity(3).unwrap();
+    let e = spawned(&mut entities);
+    assert!(!entities.is_alive(Entity { index: NONE, generation: 0 }));
+    assert!(!entities.is_alive(Entity { index: 3, generation: 0 }) && !entities.despawn(Entity { index: 3, generation: 0 }));
+    assert!(!entities.is_alive(Entity { index: e.index, generation: e.generation.wrapping_add(1) }));
+    assert!(entities.alive_count() == 1);
+}
