@@ -32,14 +32,18 @@ impl Draw {
         f32::from_bits((drawn & 0x807F_FFFF) | (exponent << 23))
     }
 
-    /// An integer from -1000 to 1000.
+    /// An integer from -100 to 100. As an `i8`, sums and products of two of them fit an `i16` by type, and every
+    /// `i16` is an exact `f32`.
     #[partial]
-    fn small(&mut self) -> i32 {
-        (self.next() % 2001) as i32 - 1000
+    fn small(&mut self) -> i8 {
+        ((self.next() % 201) as i32 - 100) as i8
     }
 
     #[partial]
-    fn below(&mut self, n: u32) -> usize {
+    fn below(&mut self, n: u32) -> usize
+        requires { 0 < n }
+        ensures { result < n }
+    {
         (self.next() % n) as usize
     }
 }
@@ -50,7 +54,7 @@ fn bits(value: f32) -> u32 {
 }
 
 #[partial]
-fn float_of(n: i32) -> f32 {
+fn float_of(n: i16) -> f32 {
     n as f32
 }
 
@@ -164,10 +168,10 @@ fn floats_select_min_max_least_most() {
 fn floats_arithmetic_on_exact_integers() {
     let mut draw = Draw { state: 3 };
     for _ in 0..ROUNDS {
-        let mut a = [0; 8];
-        let mut b = [0; 8];
-        let mut c = [0; 8];
-        let mut roots = [0; 8];
+        let mut a = [0i8; 8];
+        let mut b = [0i8; 8];
+        let mut c = [0i8; 8];
+        let mut roots = [0i8; 8];
         let mut fa = [f32::from_bits(0); 8];
         let mut fb = [f32::from_bits(0); 8];
         let mut fc = [f32::from_bits(0); 8];
@@ -183,24 +187,25 @@ fn floats_arithmetic_on_exact_integers() {
                 b[i] = 7;
             }
             c[i] = draw.small();
-            roots[i] = draw.below(4096) as i32;
-            fa[i] = float_of(a[i]);
-            fb[i] = float_of(b[i]);
-            fc[i] = float_of(c[i]);
-            squares[i] = float_of(roots[i] * roots[i]);
+            roots[i] = draw.below(128) as i8;
+            fa[i] = float_of(a[i] as i16);
+            fb[i] = float_of(b[i] as i16);
+            fc[i] = float_of(c[i] as i16);
+            squares[i] = float_of(roots[i] as i16 * roots[i] as i16);
         }
         let (x, y, z) = (Floats::from_array(fa), Floats::from_array(fb), Floats::from_array(fc));
         let fused = x.mul_add(y, z);
         let root = Floats::from_array(squares).sqrt();
         let quotient = (x * y) / y;
         for i in 0..8 {
-            assert!(bits(fused.get(i)) == bits(float_of(a[i] * b[i] + c[i])));
-            assert!(bits(root.get(i)) == bits(float_of(roots[i])));
-            assert!(bits((x + y).get(i)) == bits(float_of(a[i] + b[i])));
-            assert!(bits((x - y).get(i)) == bits(float_of(a[i] - b[i])));
-            assert!(bits((x * y).get(i)) == bits(float_of(a[i] * b[i])));
-            assert!(bits(quotient.get(i)) == bits(float_of(a[i])));
-            assert!(bits((-y).get(i)) == bits(float_of(b[i])) ^ 0x8000_0000);
+            let (ai, bi, ci) = (a[i] as i16, b[i] as i16, c[i] as i16);
+            assert!(bits(fused.get(i)) == bits(float_of(ai * bi + ci)));
+            assert!(bits(root.get(i)) == bits(float_of(roots[i] as i16)));
+            assert!(bits((x + y).get(i)) == bits(float_of(ai + bi)));
+            assert!(bits((x - y).get(i)) == bits(float_of(ai - bi)));
+            assert!(bits((x * y).get(i)) == bits(float_of(ai * bi)));
+            assert!(bits(quotient.get(i)) == bits(float_of(ai)));
+            assert!(bits((-y).get(i)) == bits(float_of(bi)) ^ 0x8000_0000);
         }
     }
 }
@@ -269,10 +274,10 @@ fn quad_select_min_max_least_most() {
 fn quad_arithmetic_on_exact_integers() {
     let mut draw = Draw { state: 6 };
     for _ in 0..ROUNDS {
-        let mut a = [0; 4];
-        let mut b = [0; 4];
-        let mut c = [0; 4];
-        let mut roots = [0; 4];
+        let mut a = [0i8; 4];
+        let mut b = [0i8; 4];
+        let mut c = [0i8; 4];
+        let mut roots = [0i8; 4];
         let mut fa = [f32::from_bits(0); 4];
         let mut fb = [f32::from_bits(0); 4];
         let mut fc = [f32::from_bits(0); 4];
@@ -288,24 +293,25 @@ fn quad_arithmetic_on_exact_integers() {
                 b[i] = 7;
             }
             c[i] = draw.small();
-            roots[i] = draw.below(4096) as i32;
-            fa[i] = float_of(a[i]);
-            fb[i] = float_of(b[i]);
-            fc[i] = float_of(c[i]);
-            squares[i] = float_of(roots[i] * roots[i]);
+            roots[i] = draw.below(128) as i8;
+            fa[i] = float_of(a[i] as i16);
+            fb[i] = float_of(b[i] as i16);
+            fc[i] = float_of(c[i] as i16);
+            squares[i] = float_of(roots[i] as i16 * roots[i] as i16);
         }
         let (x, y, z) = (Quad::from_array(fa), Quad::from_array(fb), Quad::from_array(fc));
         let fused = x.mul_add(y, z);
         let root = Quad::from_array(squares).sqrt();
         let quotient = (x * y) / y;
         for i in 0..4 {
-            assert!(bits(fused.get(i)) == bits(float_of(a[i] * b[i] + c[i])));
-            assert!(bits(root.get(i)) == bits(float_of(roots[i])));
-            assert!(bits((x + y).get(i)) == bits(float_of(a[i] + b[i])));
-            assert!(bits((x - y).get(i)) == bits(float_of(a[i] - b[i])));
-            assert!(bits((x * y).get(i)) == bits(float_of(a[i] * b[i])));
-            assert!(bits(quotient.get(i)) == bits(float_of(a[i])));
-            assert!(bits((-y).get(i)) == bits(float_of(b[i])) ^ 0x8000_0000);
+            let (ai, bi, ci) = (a[i] as i16, b[i] as i16, c[i] as i16);
+            assert!(bits(fused.get(i)) == bits(float_of(ai * bi + ci)));
+            assert!(bits(root.get(i)) == bits(float_of(roots[i] as i16)));
+            assert!(bits((x + y).get(i)) == bits(float_of(ai + bi)));
+            assert!(bits((x - y).get(i)) == bits(float_of(ai - bi)));
+            assert!(bits((x * y).get(i)) == bits(float_of(ai * bi)));
+            assert!(bits(quotient.get(i)) == bits(float_of(ai)));
+            assert!(bits((-y).get(i)) == bits(float_of(bi)) ^ 0x8000_0000);
         }
     }
 }
