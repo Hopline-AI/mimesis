@@ -8,7 +8,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "ecs",
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//engine/fixed",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

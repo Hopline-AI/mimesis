@@ -1,0 +1,77 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Events: what systems send each other between ticks (specs/0005-ecs-scene.md, "Events").
+
+use crate::entity::EcsError;
+use std::vec::Vec;
+
+/// The events sent this tick, in `cur`, and those sent last tick, in `prev`. Systems read last tick's, so an event
+/// is seen in the tick after it is sent and in no other, whatever order the systems run in.
+#[derive(Drop)]
+pub struct Events<T: Copy> {
+    cur: Vec<T>,
+    prev: Vec<T>,
+    cap: u32,
+    /// How many events were refused because the tick already had `cap`. It counts up to `u32::MAX` and stays there.
+    pub dropped: u32,
+}
+
+impl<T: Copy> Events<T> {
+    /// Room for `cap` events a tick. This is the only allocation.
+    #[total]
+    pub fn with_capacity(cap: u32) -> Result<Events<T>, EcsError>
+        ensures { (s : _) → result ≡ Ok s → (s.cur ≡ []) × (s.prev ≡ []) × (s.cap ≡ cap) × (s.dropped ≡ 0) }
+    {
+        let mut cur: Vec<T> = Vec::new();
+        let mut prev: Vec<T> = Vec::new();
+        if cur.try_reserve_exact(cap as usize).is_err() || prev.try_reserve_exact(cap as usize).is_err() {
+            return Err(EcsError::Alloc);
+        }
+        Ok(Events { cur, prev, cap, dropped: 0 })
+    }
+
+    /// Sends `e`, to be read next tick, or counts it in `dropped` and gives `Full` if this tick has `cap` already.
+    #[total]
+    pub fn send(&mut self, e: T) -> Result<(), EcsError>
+        ensures { result ≡ Ok tt → (length self.old.cur < self.old.cap) × (self.new.cur ≡ self.old.cur ++ [ e ]) }
+        ensures { result ≡ Ok tt → self.new.dropped ≡ self.old.dropped }
+        ensures { result ≡ Err types.Full → (self.old.cap ≤ length self.old.cur) × (self.new.cur ≡ self.old.cur) }
+        ensures { result ≡ Err types.Full → self.new.dropped ≡ min (self.old.dropped + 1) 4294967295 }
+        ensures { (self.new.prev ≡ self.old.prev) × (self.new.cap ≡ self.old.cap) }
+    {
+        if self.cur.len() >= self.cap as usize {
+            self.dropped = self.dropped.saturating_add(1);
+            return Err(EcsError::Full);
+        }
+        self.cur.push(e);
+        Ok(())
+    }
+
+    /// Last tick's events, in the order they were sent.
+    #[total]
+    pub fn iter_prev(&self) -> &[T]
+        ensures { result.now ≡ self.now.prev }
+    {
+        &self.prev
+    }
+
+    /// This tick's events so far, in the order they were sent.
+    #[total]
+    pub fn iter_cur(&self) -> &[T]
+        ensures { result.now ≡ self.now.cur }
+    {
+        &self.cur
+    }
+
+    /// Ends the tick: this tick's events become last tick's, and last tick's are gone. The two buffers trade
+    /// places, so nothing is allocated.
+    #[total]
+    pub fn swap(&mut self)
+        ensures { (self.new.prev ≡ self.old.cur) × (self.new.cur ≡ []) }
+        ensures { (self.new.cap ≡ self.old.cap) × (self.new.dropped ≡ self.old.dropped) }
+    {
+        core::mem::swap(&mut self.cur, &mut self.prev);
+        self.cur.clear();
+    }
+}

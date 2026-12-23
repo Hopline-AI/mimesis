@@ -2,14 +2,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The ECS (specs/0005-ecs-scene.md). Entities are generational handles into a fixed number of slots, so a handle to
-//! a despawned entity is detected instead of silently naming its slot's next occupant. A component's values live in a `SparseSet`.
+//! a despawned entity is detected instead of silently naming its slot's next occupant. A component's values live in a
+//! `SparseSet`, and systems talk to each other through `Events`, read the tick after they are sent.
+//!
+//! **Systems** are plain functions over the sets they touch, such as
+//! `fn integrate(pos: &mut SparseSet<Transform>, vel: &SparseSet<Velocity>, f: &Frame)`. The signature is the
+//! system's read and write set, so an agent can read the data flow from it and the prover can see that borrows of
+//! different sets of the `World` are disjoint. A join is a loop over the smallest set with `index_of` lookups into
+//! the others.
+//!
+//! **The schedule** is one function per game, `pub fn step(w: &mut World, input: &Actions, f: &Frame)`, which calls
+//! the systems in the fixed phase order of specs/0002-architecture.md: actions, gameplay, physics, transforms, and
+//! last `swap` on every `Events`. There is no `dyn`, no registration and no parallelism, so a tick is the same on
+//! every machine.
 
 #![targets("x86_64-linux")]
 
 mod entity;
+mod events;
+mod frame;
 mod sparse;
 #[cfg(test)]
 mod tests;
 
 pub use entity::{EcsError, Entities, Entity, NONE};
+pub use events::Events;
+pub use frame::{DT, Frame, TICK_HZ};
 pub use sparse::SparseSet;
