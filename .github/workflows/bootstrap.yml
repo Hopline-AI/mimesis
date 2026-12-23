@@ -1,0 +1,96 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Builds the Rattle compiler from its sources on a free runner and compares it with the pin, so that we don't have to
+# trust anyone's prebuilt (specs/0003-toolchain-ci.md, "Free-runner bootstrap spike"). It takes hours. Start it with
+#   gh workflow run bootstrap.yml
+# The artifact rattle-bootstrap holds rattle, notices/ and bootstrap.log. A run whose compiler doesn't match the pin
+# fails and leaves rattle out. When each stage started:
+#   gh run view RUN_ID --log | grep -E 'Stage [0-5]$|are equal'
+name: bootstrap
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: Rattle commit to build, RATTLE_REV if empty
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # unlike the default, this sets pipefail
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pin exists
+        run: head toolchain/pins.tsv # the last check reads it: fail now, not after hours
+      - name: Swap
+        run: |
+          sudo fallocate -l 16G /mnt/rattle-swap
+          sudo chmod 600 /mnt/rattle-swap
+          sudo mkswap /mnt/rattle-swap
+          sudo swapon /mnt/rattle-swap
+      - name: Machine
+        run: uname -a; lscpu; free -h; df -h / /mnt
+      # Outside the home directory, because Cargo also reads .cargo/config.toml from every parent of its folder.
+      - name: Rattle sources
+        env:
+          REV: ${{ inputs.rev }}
+        run: |
+          sudo install -d -o "$(id -u)" /mnt/rattle
+          git clone -q --filter=blob:none --no-checkout https://github.com/anthropics/rattle /mnt/rattle
+          git -C /mnt/rattle checkout --detach "${REV:-$(cat RATTLE_REV)}"
+      - name: Fresh CARGO_HOME and RUSTUP_HOME
+        run: |
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
+      # Installs what rust-toolchain.toml names: nightly-2026-08-15 for 3237c14.
+      - name: Rust toolchain
+        working-directory: /mnt/rattle/antt
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add x86_64-unknown-linux-musl
+      # Needs no build, so it goes first: a failure here costs minutes, not hours. Its downloads stay out of the
+      # bootstrap's CARGO_HOME. The script looks crates up without a lock file, and Cargo then refuses the yanked
+      # serde_core 1.0.229, so sed has it start from AnTT's lock file.
+      - name: Notices
+        working-directory: /mnt/rattle/rattle
+        run: |
+          mkdir "$RUNNER_TEMP/rattle-bootstrap"
+          script="$(sed 's|rm -f \(.*/Cargo.lock"\)|install -m 644 Cargo.lock \1|' bootstrap/notices.sh)"
+          CARGO_HOME="$RUNNER_TEMP/notices-cargo" bash -c "$script" bootstrap/notices.sh
+          cp ../LICENSE ../NOTICE build/notices/ # the script leaves out these two
+          mv build/notices "$RUNNER_TEMP/rattle-bootstrap/"
+      # Never give bootstrap.sh an argument: it would trust that compiler. The limit leaves time to upload the log.
+      - name: Bootstrap
+        timeout-minutes: 345
+        working-directory: /mnt/rattle/rattle
+        run: |
+          env -i HOME="$HOME" PATH="$HOME/.cargo/bin:/usr/bin:/bin" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" \
+            ./bootstrap.sh 2>&1 | tee "$RUNNER_TEMP/rattle-bootstrap/bootstrap.log"
+      - name: Compare with the pin
+        run: |
+          rev="$(git -C /mnt/rattle rev-parse HEAD)"
+          pin="$(awk -F '\t' -v rev="$rev" '$1 == rev { print $2; exit }' toolchain/pins.tsv)"
+          got="$(sha256sum < /mnt/rattle/rattle/build/rattle | cut -d' ' -f1)"
+          echo "Rattle $rev: built $got, pinned ${pin:-nothing}"
+          if [[ "$got" != "$pin" ]]; then
+            echo "::error::This is not the pinned compiler. Don't use or publish it."
+            exit 1
+          fi
+          cp /mnt/rattle/rattle/build/rattle "$RUNNER_TEMP/rattle-bootstrap/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rattle-bootstrap
+          path: ${{ runner.temp }}/rattle-bootstrap
+          if-no-files-found: error
+          retention-days: 90
