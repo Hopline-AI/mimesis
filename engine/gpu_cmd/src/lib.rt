@@ -1,0 +1,18 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! gpu_cmd v1, the render command buffer that the C executor submits through SDL_GPU (specs/0007-render-audio.md):
+//! its constants and record types, the registry of live resources and the one writer of the format.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod format;
+mod validate;
+mod writer;
+
+pub use validate::{Fault, Registry};
+pub use writer::Writer;
+
+#[cfg(test)]
+mod tests;

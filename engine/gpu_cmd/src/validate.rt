@@ -1,0 +1,185 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The faults a buffer can have and the `Registry` of live resources (specs/0007-render-audio.md, "Proved
+//! properties"). The writer checks every record against the registry before writing it. `validate`, which reads a
+//! buffer back, joins them here later.
+
+use crate::format::{GENERATION_LIMIT, Kind, MATERIAL_CAP, MESH_CAP, SLOT_BITS, SLOT_MASK, TEXTURE_CAP};
+
+/// What is wrong, with the number of the record (from 0) where it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    BadMagic,
+    BadVersion,
+    Truncated,
+    BadSize(u32),
+    UnknownOp(u32),
+    OutOfOrder(u32),
+    DeadHandle(u32),
+    IndexOutOfRange(u32),
+    RangeOutOfMesh(u32),
+    OverCapacity(u32),
+    BadTextureSize(u32),
+    BadPalette(u32),
+}
+
+/// The highest slot a handle can name.
+const SLOTS: usize = 4095;
+
+/// One kind's slots 1..=cap. A slot's generation goes up by one when its resource is destroyed; one whose
+/// generation would reach `GENERATION_LIMIT` is retired instead, so no handle value is ever given out twice.
+#[derive(Drop)]
+struct Slots {
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    retired: Vec<bool>,
+}
+
+impl Slots {
+    fn new(cap: u32) -> Slots {
+        let mut slots = Slots { generations: Vec::new(), live: Vec::new(), retired: Vec::new() };
+        // Slot 0 stands for no resource and is never given out.
+        for _ in 0..=cap {
+            slots.generations.push(0);
+            slots.live.push(false);
+            slots.retired.push(false);
+        }
+        slots
+    }
+
+    /// The handle of the lowest free slot that isn't retired, now live, or None if there is none.
+    fn allocate(&mut self) -> Option<u32> {
+        for slot in 1..self.live.len() {
+            if slot > SLOTS {
+                return None;
+            }
+            let free = match (self.live.get(slot), self.retired.get(slot)) {
+                (Some(live), Some(retired)) => !*live && !*retired,
+                _ => false,
+            };
+            if free {
+                let generation = *self.generations.get(slot)?;
+                if generation >= GENERATION_LIMIT {
+                    return None;
+                }
+                let handle = (generation << SLOT_BITS) | slot as u32;
+                if let Some(live) = self.live.get_mut(slot) {
+                    *live = true;
+                }
+                return Some(handle);
+            }
+        }
+        None
+    }
+
+    /// The slot of a live handle.
+    fn slot_of(&self, handle: u32) -> Option<usize> {
+        let slot = (handle & SLOT_MASK) as usize;
+        if slot == 0 {
+            return None;
+        }
+        match (self.live.get(slot), self.generations.get(slot)) {
+            (Some(true), Some(generation)) if *generation == handle >> SLOT_BITS => Some(slot),
+            _ => None,
+        }
+    }
+
+    fn is_live(&self, handle: u32) -> bool {
+        self.slot_of(handle).is_some()
+    }
+
+    /// Frees a live handle's slot and moves its generation on, or retires the slot. False if the handle isn't live.
+    fn release(&mut self, handle: u32) -> bool {
+        let Some(slot) = self.slot_of(handle) else {
+            return false;
+        };
+        if let Some(live) = self.live.get_mut(slot) {
+            *live = false;
+        }
+        if let Some(generation) = self.generations.get_mut(slot) {
+            if *generation < GENERATION_LIMIT - 1 {
+                *generation += 1;
+            } else if let Some(retired) = self.retired.get_mut(slot) {
+                *retired = true;
+            }
+        }
+        true
+    }
+}
+
+/// The live meshes, textures and materials, with each live mesh's vertex and index counts. Made once at load and
+/// carried from frame to frame through the writer, so a frame allocates nothing.
+#[derive(Drop)]
+pub struct Registry {
+    meshes: Slots,
+    textures: Slots,
+    materials: Slots,
+    vertex_counts: Vec<u32>,
+    index_counts: Vec<u32>,
+}
+
+impl Registry {
+    pub fn new() -> Registry {
+        let mut registry = Registry {
+            meshes: Slots::new(MESH_CAP),
+            textures: Slots::new(TEXTURE_CAP),
+            materials: Slots::new(MATERIAL_CAP),
+            vertex_counts: Vec::new(),
+            index_counts: Vec::new(),
+        };
+        for _ in 0..=MESH_CAP {
+            registry.vertex_counts.push(0);
+            registry.index_counts.push(0);
+        }
+        registry
+    }
+
+    fn slots(&self, kind: Kind) -> &Slots {
+        match kind {
+            Kind::Mesh => &self.meshes,
+            Kind::Texture => &self.textures,
+            Kind::Material => &self.materials,
+        }
+    }
+
+    fn slots_mut(&mut self, kind: Kind) -> &mut Slots {
+        match kind {
+            Kind::Mesh => &mut self.meshes,
+            Kind::Texture => &mut self.textures,
+            Kind::Material => &mut self.materials,
+        }
+    }
+
+    pub fn is_live(&self, kind: Kind, handle: u32) -> bool {
+        self.slots(kind).is_live(handle)
+    }
+
+    /// A live mesh's vertex and index counts.
+    pub fn mesh_counts(&self, handle: u32) -> Option<(u32, u32)> {
+        let slot = self.meshes.slot_of(handle)?;
+        match (self.vertex_counts.get(slot), self.index_counts.get(slot)) {
+            (Some(vertices), Some(indices)) => Some((*vertices, *indices)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn allocate(&mut self, kind: Kind) -> Option<u32> {
+        self.slots_mut(kind).allocate()
+    }
+
+    pub(crate) fn set_mesh_counts(&mut self, handle: u32, vertices: u32, indices: u32) {
+        if let Some(slot) = self.meshes.slot_of(handle) {
+            if let Some(count) = self.vertex_counts.get_mut(slot) {
+                *count = vertices;
+            }
+            if let Some(count) = self.index_counts.get_mut(slot) {
+                *count = indices;
+            }
+        }
+    }
+
+    pub(crate) fn release(&mut self, kind: Kind, handle: u32) -> bool {
+        self.slots_mut(kind).release(handle)
+    }
+}

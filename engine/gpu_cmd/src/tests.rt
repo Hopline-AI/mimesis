@@ -1,0 +1,486 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::format::{
+    DrawMesh, FrameUniforms, GENERATION_LIMIT, Kind, LineItem, MAGIC, MaterialDesc, QuadItem, SLOT_BITS, Spot,
+    Vertex,
+};
+use crate::{Fault, Registry, Writer};
+
+// ---- Reading bytes back
+
+/// The byte at `at`; a read past the end fails the test.
+#[partial]
+fn byte(bytes: &[u8], at: usize) -> u32 {
+    match bytes.get(at) {
+        Some(value) => *value as u32,
+        None => panic!(),
+    }
+}
+
+#[partial]
+fn u16_at(bytes: &[u8], at: usize) -> u32 {
+    byte(bytes, at) | byte(bytes, at.wrapping_add(1)) << 8
+}
+
+#[partial]
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u16_at(bytes, at) | u16_at(bytes, at.wrapping_add(2)) << 16
+}
+
+/// A float whose bits are `n`, so each field of a record can be told apart by value.
+#[partial]
+fn f(n: u32) -> f32 {
+    f32::from_bits(n)
+}
+
+#[partial]
+fn floats(first: u32) -> [f32; 16] {
+    let mut out = [f(0); 16];
+    for i in 0..16 {
+        out[i] = f(first.wrapping_add(i as u32));
+    }
+    out
+}
+
+#[partial]
+fn vertex(n: u32) -> Vertex {
+    Vertex { pos: [f(n), f(n.wrapping_add(1)), f(n.wrapping_add(2))], uv: [f(n.wrapping_add(3)), f(n.wrapping_add(4))], normal: [-1, 2, -3, 4], color: [5, 6, 7, 8] }
+}
+
+#[partial]
+fn spot(n: u32) -> Spot {
+    Spot {
+        pos: [f(n), f(n.wrapping_add(1)), f(n.wrapping_add(2))],
+        range: f(n.wrapping_add(3)),
+        dir: [f(n.wrapping_add(4)), f(n.wrapping_add(5)), f(n.wrapping_add(6))],
+        cos_outer: f(n.wrapping_add(7)),
+        color: [f(n.wrapping_add(8)), f(n.wrapping_add(9)), f(n.wrapping_add(10))],
+        cos_inner: f(n.wrapping_add(11)),
+    }
+}
+
+#[partial]
+fn uniforms() -> FrameUniforms {
+    FrameUniforms {
+        view_proj: floats(1000),
+        inv_view_proj: floats(1016),
+        camera_pos: [f(1032), f(1033), f(1034)],
+        time_s: f(1035),
+        ambient: [f(1036), f(1037), f(1038)],
+        sun_dir: [f(1040), f(1041), f(1042)],
+        sun_color: [f(1044), f(1045), f(1046)],
+        fog_color: [f(1048), f(1049), f(1050)],
+        fog_on: true,
+        fog_start: f(1052),
+        fog_end: f(1053),
+        spot_count: 2,
+        spots: [spot(1060), spot(1072), spot(1084), spot(1096)],
+    }
+}
+
+#[partial]
+fn material(texture: u32) -> MaterialDesc {
+    MaterialDesc { texture, base_color: 0xFF11_2233, emissive: 0x8044_5566, flags: 0b1011 }
+}
+
+#[partial]
+fn draw(mesh: u32, material: u32, first_index: u32, index_count: u32) -> DrawMesh {
+    DrawMesh { mesh, material, first_index, index_count, tint: 0xFFAA_BBCC, flags: 1, model: floats(2000) }
+}
+
+#[partial]
+fn quad(n: u32) -> QuadItem {
+    QuadItem { pos: [f(n), f(n.wrapping_add(1)), f(n.wrapping_add(2))], w: f(n.wrapping_add(3)), h: f(n.wrapping_add(4)), uv0: 3 | 4 << 16, uv1: 5 | 6 << 16, color: 0xFF00_FF00 }
+}
+
+#[partial]
+fn line(n: u32) -> LineItem {
+    LineItem { a: [f(n), f(n.wrapping_add(1)), f(n.wrapping_add(2))], b: [f(n.wrapping_add(3)), f(n.wrapping_add(4)), f(n.wrapping_add(5))], color: 0xFF0F_0F0F }
+}
+
+/// A writer past the resources and FRAME_UNIFORMS, in the scene pass, with one mesh of 4 vertices and 6 indices
+/// and one material. Returns the writer, the mesh and the material.
+#[partial]
+fn in_scene() -> (Writer, u32, u32) {
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    let mesh = match w.mesh_create(&[vertex(0), vertex(10), vertex(20), vertex(30)], &[0, 1, 2, 2, 3, 0]) {
+        Ok(mesh) => mesh,
+        Err(_) => panic!(),
+    };
+    let mat = match w.material_set(0, &material(0)) {
+        Ok(mat) => mat,
+        Err(_) => panic!(),
+    };
+    assert!(w.frame_uniforms(&uniforms()).is_ok());
+    assert!(w.pass_begin(0, 0, 3).is_ok());
+    (w, mesh, mat)
+}
+
+#[partial]
+fn is_fault(result: Result<(), Fault>, fault: Fault) -> bool {
+    match result {
+        Ok(()) => false,
+        Err(found) => found == fault,
+    }
+}
+
+#[partial]
+fn is_handle_fault(result: Result<u32, Fault>, fault: Fault) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(found) => found == fault,
+    }
+}
+
+// ---- One record of every opcode, every offset checked against the spec's tables
+
+#[test]
+#[partial]
+fn writes_every_opcode_at_the_offsets_of_the_spec() {
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    let mesh = match w.mesh_create(&[vertex(100), vertex(110), vertex(120)], &[0, 1, 2]) {
+        Ok(handle) => handle,
+        Err(_) => panic!(),
+    };
+    let texels = [1, 2, 3, 4, 5, 6, 7, 8];
+    let texture = match w.texture_create(2, 1, &texels) {
+        Ok(handle) => handle,
+        Err(_) => panic!(),
+    };
+    let mat = match w.material_set(0, &material(texture)) {
+        Ok(handle) => handle,
+        Err(_) => panic!(),
+    };
+    assert!(w.palette_set(&[0xFF00_0000, 0xFFFF_FFFF, 0xFF80_8080]).is_ok());
+    let doomed = match w.mesh_create(&[vertex(0)], &[]) {
+        Ok(handle) => handle,
+        Err(_) => panic!(),
+    };
+    assert!(w.destroy(Kind::Mesh, doomed).is_ok());
+    assert!(w.frame_uniforms(&uniforms()).is_ok());
+    assert!(w.pass_begin(0, 0xFF20_1008, 3).is_ok());
+    assert!(w.draw_sky(0xFF00_0001, 0xFF00_0002, 0xFF00_0003).is_ok());
+    assert!(w.draw_mesh(&draw(mesh, mat, 0, 3)).is_ok());
+    assert!(w.draw_quads(texture, 0, &[quad(3000)]).is_ok());
+    assert!(w.draw_lines(0, &[line(4000)]).is_ok());
+    assert!(w.pass_begin(1, 0, 1).is_ok());
+    assert!(w.draw_quads(0, 1, &[quad(5000), quad(5100)]).is_ok());
+    assert!(w.draw_lines(1, &[line(6000)]).is_ok());
+    assert!(w.post(96, 3).is_ok());
+    assert!(w.end().is_ok());
+    assert!(w.is_complete());
+    let (bytes, _) = w.finish();
+    let b = bytes.as_slice();
+
+    // Header: magic, version, flags, total_len, cmd_count.
+    assert!(u32_at(b, 0) == MAGIC && u32_at(b, 0) == 0x3143_474D);
+    assert!(byte(b, 0) == 0x4D && byte(b, 1) == 0x47 && byte(b, 2) == 0x43 && byte(b, 3) == 0x31);
+    assert!(u16_at(b, 4) == 1 && u16_at(b, 6) == 0);
+    assert!(u32_at(b, 8) as usize == b.len());
+    assert!(u32_at(b, 12) == 17);
+
+    // Records in order: op, flags, size, then the payload's words.
+    let mut at = 16;
+    // MESH_CREATE: handle, vertex_count, index_count, 3 vertices of 28 B, 3 indices zero-padded to 8 B.
+    assert!(u16_at(b, at) == 0x01 && u16_at(b, at + 2) == 0 && u32_at(b, at + 4) == 8 + 12 + 3 * 28 + 8);
+    assert!(u32_at(b, at + 8) == mesh && u32_at(b, at + 12) == 3 && u32_at(b, at + 16) == 3);
+    let v = at + 20;
+    assert!(u32_at(b, v) == 100 && u32_at(b, v + 4) == 101 && u32_at(b, v + 8) == 102);
+    assert!(u32_at(b, v + 12) == 103 && u32_at(b, v + 16) == 104);
+    assert!(byte(b, v + 20) == 0xFF && byte(b, v + 21) == 2 && byte(b, v + 22) == 0xFD && byte(b, v + 23) == 4);
+    assert!(byte(b, v + 24) == 5 && byte(b, v + 25) == 6 && byte(b, v + 26) == 7 && byte(b, v + 27) == 8);
+    assert!(u32_at(b, v + 28) == 110 && u32_at(b, v + 56) == 120);
+    let i = v + 3 * 28;
+    assert!(u16_at(b, i) == 0 && u16_at(b, i + 2) == 1 && u16_at(b, i + 4) == 2 && u16_at(b, i + 6) == 0);
+    at += 8 + 12 + 3 * 28 + 8;
+    // TEXTURE_CREATE: handle, w | h << 16, texels.
+    assert!(u16_at(b, at) == 0x02 && u32_at(b, at + 4) == 8 + 8 + 8);
+    assert!(u32_at(b, at + 8) == texture && u32_at(b, at + 12) == (2 | 1 << 16));
+    for k in 0..8 {
+        assert!(byte(b, at + 16 + k) == texels[k] as u32);
+    }
+    at += 24;
+    // MATERIAL_SET (28): handle, texture, base_color, emissive, flags.
+    assert!(u16_at(b, at) == 0x04 && u32_at(b, at + 4) == 28);
+    assert!(u32_at(b, at + 8) == mat && u32_at(b, at + 12) == texture);
+    assert!(u32_at(b, at + 16) == 0xFF11_2233 && u32_at(b, at + 20) == 0x8044_5566 && u32_at(b, at + 24) == 0b1011);
+    at += 28;
+    // PALETTE_SET: count, colours.
+    assert!(u16_at(b, at) == 0x05 && u32_at(b, at + 4) == 8 + 4 + 12);
+    assert!(u32_at(b, at + 8) == 3 && u32_at(b, at + 12) == 0xFF00_0000 && u32_at(b, at + 20) == 0xFF80_8080);
+    at += 24;
+    // The doomed mesh: one vertex, no indices.
+    assert!(u16_at(b, at) == 0x01 && u32_at(b, at + 4) == 8 + 12 + 28);
+    at += 48;
+    // DESTROY (12): kind in the record's flags, then the handle.
+    assert!(u16_at(b, at) == 0x03 && u16_at(b, at + 2) == 0 && u32_at(b, at + 4) == 12 && u32_at(b, at + 8) == doomed);
+    at += 12;
+    // FRAME_UNIFORMS (456): the 112 words in the spec's order.
+    assert!(u16_at(b, at) == 0x10 && u32_at(b, at + 4) == 456);
+    let word = |k: usize| u32_at(b, at + 8 + 4 * k);
+    for k in 0..32 {
+        assert!(word(k) == 1000 + k as u32);
+    }
+    assert!(word(32) == 1032 && word(34) == 1034 && word(35) == 1035);
+    assert!(word(36) == 1036 && word(38) == 1038 && word(39) == 0);
+    assert!(word(40) == 1040 && word(42) == 1042 && word(43) == 0);
+    assert!(word(44) == 1044 && word(46) == 1046 && word(47) == 0);
+    assert!(word(48) == 1048 && word(50) == 1050 && word(51) == 1);
+    assert!(word(52) == 1052 && word(53) == 1053 && word(54) == 0 && word(55) == 0);
+    assert!(word(56) == 2 && word(57) == 0 && word(58) == 0 && word(59) == 0);
+    for k in 0..48 {
+        assert!(word(60 + k) == 1060 + k as u32);
+    }
+    for k in 108..112 {
+        assert!(word(k) == 0);
+    }
+    at += 456;
+    // PASS_BEGIN (20): pass, clear_color, clear_flags.
+    assert!(u16_at(b, at) == 0x11 && u32_at(b, at + 4) == 20);
+    assert!(u32_at(b, at + 8) == 0 && u32_at(b, at + 12) == 0xFF20_1008 && u32_at(b, at + 16) == 3);
+    at += 20;
+    // DRAW_SKY (20): zenith, mid, horizon.
+    assert!(u16_at(b, at) == 0x20 && u32_at(b, at + 4) == 20);
+    assert!(u32_at(b, at + 8) == 0xFF00_0001 && u32_at(b, at + 12) == 0xFF00_0002 && u32_at(b, at + 16) == 0xFF00_0003);
+    at += 20;
+    // DRAW_MESH (96): mesh, material, first_index, index_count, tint, flags, model[16].
+    assert!(u16_at(b, at) == 0x21 && u32_at(b, at + 4) == 96);
+    assert!(u32_at(b, at + 8) == mesh && u32_at(b, at + 12) == mat && u32_at(b, at + 16) == 0 && u32_at(b, at + 20) == 3);
+    assert!(u32_at(b, at + 24) == 0xFFAA_BBCC && u32_at(b, at + 28) == 1);
+    for k in 0..16 {
+        assert!(u32_at(b, at + 32 + 4 * k) == 2000 + k as u32);
+    }
+    at += 96;
+    // DRAW_QUADS: texture, space, count, then 8 words a quad.
+    assert!(u16_at(b, at) == 0x22 && u32_at(b, at + 4) == 8 + 12 + 32);
+    assert!(u32_at(b, at + 8) == texture && u32_at(b, at + 12) == 0 && u32_at(b, at + 16) == 1);
+    assert!(u32_at(b, at + 20) == 3000 && u32_at(b, at + 32) == 3003 && u32_at(b, at + 36) == 3004);
+    assert!(u32_at(b, at + 40) == (3 | 4 << 16) && u32_at(b, at + 44) == (5 | 6 << 16) && u32_at(b, at + 48) == 0xFF00_FF00);
+    at += 52;
+    // DRAW_LINES: space, count, then 7 words a line.
+    assert!(u16_at(b, at) == 0x23 && u32_at(b, at + 4) == 8 + 8 + 28);
+    assert!(u32_at(b, at + 8) == 0 && u32_at(b, at + 12) == 1);
+    assert!(u32_at(b, at + 16) == 4000 && u32_at(b, at + 36) == 4005 && u32_at(b, at + 40) == 0xFF0F_0F0F);
+    at += 44;
+    // PASS_BEGIN 1.
+    assert!(u16_at(b, at) == 0x11 && u32_at(b, at + 8) == 1 && u32_at(b, at + 16) == 1);
+    at += 20;
+    // DRAW_QUADS in screen space, two quads.
+    assert!(u16_at(b, at) == 0x22 && u32_at(b, at + 4) == 8 + 12 + 64);
+    assert!(u32_at(b, at + 8) == 0 && u32_at(b, at + 12) == 1 && u32_at(b, at + 16) == 2);
+    assert!(u32_at(b, at + 20) == 5000 && u32_at(b, at + 52) == 5100);
+    at += 84;
+    // DRAW_LINES in screen space.
+    assert!(u16_at(b, at) == 0x23 && u32_at(b, at + 8) == 1 && u32_at(b, at + 16) == 6000);
+    at += 44;
+    // POST (16): dither, flags.
+    assert!(u16_at(b, at) == 0x30 && u32_at(b, at + 4) == 16 && u32_at(b, at + 8) == 96 && u32_at(b, at + 12) == 3);
+    at += 16;
+    // END (8).
+    assert!(u16_at(b, at) == 0x3F && u16_at(b, at + 2) == 0 && u32_at(b, at + 4) == 8);
+    at += 8;
+    assert!(at == b.len() && at % 4 == 0);
+}
+
+// ---- MESH_CREATE and DRAW_MESH refuse what the executor can't draw
+
+#[test]
+#[partial]
+fn mesh_create_refuses_bad_indices_and_counts() {
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    let tri = [vertex(0), vertex(10), vertex(20)];
+    assert!(is_handle_fault(w.mesh_create(&tri, &[0, 1, 3]), Fault::IndexOutOfRange(0)));
+    assert!(is_handle_fault(w.mesh_create(&tri, &[0, 1, 2, 0]), Fault::BadSize(0)));
+    assert!(is_handle_fault(w.mesh_create(&tri, &[0, 1]), Fault::BadSize(0)));
+    assert!(is_handle_fault(w.mesh_create(&[], &[]), Fault::BadSize(0)));
+    // Refusals write nothing: the next record is still number 0, after the header.
+    let (bytes, registry) = w.finish();
+    assert!(bytes.len() == 16 && u32_at(bytes.as_slice(), 12) == 0);
+    let mut w = Writer::begin(bytes, registry);
+    assert!(w.mesh_create(&tri, &[0, 1, 2]).is_ok());
+}
+
+#[test]
+#[partial]
+fn draw_mesh_refuses_dead_handles_and_ranges_outside_the_mesh() {
+    // A mesh destroyed in one frame is dead in the next.
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    let mesh = match w.mesh_create(&[vertex(0), vertex(10), vertex(20)], &[0, 1, 2]) {
+        Ok(mesh) => mesh,
+        Err(_) => panic!(),
+    };
+    let mat = match w.material_set(0, &material(0)) {
+        Ok(mat) => mat,
+        Err(_) => panic!(),
+    };
+    let (bytes, registry) = w.finish();
+    let mut w = Writer::begin(bytes, registry);
+    assert!(w.destroy(Kind::Mesh, mesh).is_ok());
+    assert!(w.frame_uniforms(&uniforms()).is_ok());
+    assert!(w.pass_begin(0, 0, 3).is_ok());
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, 0, 3)), Fault::DeadHandle(3)));
+
+    // A range past the mesh's 6 indices, however it gets there.
+    let (mut w, mesh, mat) = in_scene();
+    assert!(w.draw_mesh(&draw(mesh, mat, 0, 6)).is_ok());
+    assert!(w.draw_mesh(&draw(mesh, mat, 3, 3)).is_ok());
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, 3, 6)), Fault::RangeOutOfMesh(6)));
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, 7, 0)), Fault::RangeOutOfMesh(6)));
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, u32::MAX, 3)), Fault::RangeOutOfMesh(6)));
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, 3, u32::MAX)), Fault::RangeOutOfMesh(6)));
+    // A material that was never made, and a handle of the wrong generation.
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat.wrapping_add(1), 0, 3)), Fault::DeadHandle(6)));
+    assert!(is_fault(w.draw_mesh(&draw(mesh.wrapping_add(1 << SLOT_BITS), mat, 0, 3)), Fault::DeadHandle(6)));
+}
+
+// ---- The order
+
+#[test]
+#[partial]
+fn refuses_records_out_of_order() {
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    assert!(is_fault(w.pass_begin(0, 0, 0), Fault::OutOfOrder(0)));
+    assert!(is_fault(w.draw_sky(0, 0, 0), Fault::OutOfOrder(0)));
+    assert!(is_fault(w.post(0, 0), Fault::OutOfOrder(0)));
+    assert!(is_fault(w.end(), Fault::OutOfOrder(0)));
+    assert!(w.frame_uniforms(&uniforms()).is_ok());
+    // Resources and a second FRAME_UNIFORMS come too late now, and the overlay can't come before the scene.
+    assert!(is_fault(w.frame_uniforms(&uniforms()), Fault::OutOfOrder(1)));
+    assert!(is_handle_fault(w.mesh_create(&[vertex(0)], &[]), Fault::OutOfOrder(1)));
+    assert!(is_fault(w.pass_begin(1, 0, 0), Fault::OutOfOrder(1)));
+    assert!(is_fault(w.draw_quads(0, 0, &[quad(0)]), Fault::OutOfOrder(1)));
+
+    let (mut w, mesh, mat) = in_scene();
+    // The sky only first, screen-space draws only in the overlay.
+    assert!(w.draw_mesh(&draw(mesh, mat, 0, 3)).is_ok());
+    assert!(is_fault(w.draw_sky(0, 0, 0), Fault::OutOfOrder(5)));
+    assert!(is_fault(w.draw_quads(0, 1, &[quad(0)]), Fault::OutOfOrder(5)));
+    assert!(is_fault(w.draw_lines(1, &[line(0)]), Fault::OutOfOrder(5)));
+    assert!(is_fault(w.draw_lines(2, &[line(0)]), Fault::OutOfOrder(5)));
+    assert!(is_fault(w.pass_begin(2, 0, 0), Fault::OutOfOrder(5)));
+    assert!(is_fault(w.post(0, 0), Fault::OutOfOrder(5)));
+    assert!(w.pass_begin(1, 0, 0).is_ok());
+    // World-space draws are over once the overlay starts.
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, 0, 3)), Fault::OutOfOrder(6)));
+    assert!(is_fault(w.draw_lines(0, &[line(0)]), Fault::OutOfOrder(6)));
+    assert!(is_fault(w.pass_begin(1, 0, 0), Fault::OutOfOrder(6)));
+    assert!(w.post(0, 0).is_ok());
+    assert!(is_fault(w.post(0, 0), Fault::OutOfOrder(7)));
+    assert!(!w.is_complete());
+    assert!(w.end().is_ok());
+    assert!(is_fault(w.end(), Fault::OutOfOrder(8)));
+    assert!(w.is_complete());
+
+    // Within a pass the kinds keep the spec's order: meshes, world quads, world lines; screen quads, screen lines.
+    let (mut w, mesh, mat) = in_scene();
+    assert!(w.draw_quads(0, 0, &[quad(0)]).is_ok());
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, 0, 3)), Fault::OutOfOrder(5)));
+    assert!(w.draw_quads(0, 0, &[quad(0)]).is_ok());
+    assert!(w.draw_lines(0, &[line(0)]).is_ok());
+    assert!(is_fault(w.draw_quads(0, 0, &[quad(0)]), Fault::OutOfOrder(7)));
+    assert!(w.draw_lines(0, &[line(0)]).is_ok());
+    assert!(w.pass_begin(1, 0, 0).is_ok());
+    assert!(w.draw_lines(1, &[line(0)]).is_ok());
+    assert!(is_fault(w.draw_quads(0, 1, &[quad(0)]), Fault::OutOfOrder(10)));
+    assert!(w.draw_lines(1, &[line(0)]).is_ok());
+    assert!(w.post(0, 0).is_ok());
+}
+
+// ---- Fields and capacities
+
+#[test]
+#[partial]
+fn refuses_bad_fields() {
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    assert!(is_handle_fault(w.texture_create(3, 4, &[0; 48]), Fault::BadTextureSize(0)));
+    assert!(is_handle_fault(w.texture_create(512, 1, &[0; 2048]), Fault::BadTextureSize(0)));
+    assert!(is_handle_fault(w.texture_create(0, 1, &[]), Fault::BadTextureSize(0)));
+    assert!(is_handle_fault(w.texture_create(2, 2, &[0; 15]), Fault::BadTextureSize(0)));
+    assert!(is_fault(w.palette_set(&[]), Fault::BadPalette(0)));
+    assert!(is_fault(w.palette_set(&[0; 257]), Fault::BadPalette(0)));
+    assert!(w.palette_set(&[0; 256]).is_ok());
+    assert!(is_handle_fault(w.material_set(0, &material(7)), Fault::DeadHandle(1)));
+    assert!(is_handle_fault(w.material_set(99, &material(0)), Fault::DeadHandle(1)));
+    assert!(is_fault(w.destroy(Kind::Texture, 1), Fault::DeadHandle(1)));
+    let mut too_many = uniforms();
+    too_many.spot_count = 5;
+    assert!(is_fault(w.frame_uniforms(&too_many), Fault::OverCapacity(1)));
+    assert!(w.frame_uniforms(&uniforms()).is_ok());
+    assert!(w.pass_begin(0, 0, 0).is_ok());
+    assert!(w.pass_begin(1, 0, 0).is_ok());
+    assert!(is_fault(w.post(256, 0), Fault::BadSize(4)));
+    assert!(w.post(255, 3).is_ok());
+}
+
+#[test]
+#[partial]
+fn refuses_past_each_capacity() {
+    // 1,024 live meshes, then no slot.
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    for _ in 0..1024 {
+        assert!(w.mesh_create(&[vertex(0)], &[]).is_ok());
+    }
+    assert!(is_handle_fault(w.mesh_create(&[vertex(0)], &[]), Fault::OverCapacity(1024)));
+    // 8 MiB of uploads a frame: 32 textures of 256 × 256 fill it.
+    let texels = vec![0u8; 256 * 256 * 4];
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    for _ in 0..32 {
+        assert!(w.texture_create(256, 256, texels.as_slice()).is_ok());
+    }
+    assert!(is_handle_fault(w.texture_create(1, 1, &[0; 4]), Fault::OverCapacity(32)));
+    // 4,096 draws, 8,192 quads and 8,192 lines a frame.
+    let (mut w, mesh, mat) = in_scene();
+    for _ in 0..4096 {
+        assert!(w.draw_mesh(&draw(mesh, mat, 0, 3)).is_ok());
+    }
+    assert!(is_fault(w.draw_mesh(&draw(mesh, mat, 0, 3)), Fault::OverCapacity(4100)));
+    let quads = vec![quad(0); 8192];
+    assert!(w.draw_quads(0, 0, &quads[..8000]).is_ok());
+    assert!(is_fault(w.draw_quads(0, 0, &quads[..193]), Fault::OverCapacity(4101)));
+    assert!(w.draw_quads(0, 0, &quads[..192]).is_ok());
+    assert!(is_fault(w.draw_quads(0, 0, &quads[..1]), Fault::OverCapacity(4102)));
+    let lines = vec![line(0); 8193];
+    assert!(is_fault(w.draw_lines(0, lines.as_slice()), Fault::OverCapacity(4102)));
+    assert!(w.draw_lines(0, &lines[..8192]).is_ok());
+}
+
+// ---- Handles
+
+#[test]
+#[partial]
+fn destroying_moves_the_generation_on_and_retires_a_worn_out_slot() {
+    let mut registry = Registry::new();
+    let first = match registry.allocate(Kind::Texture) {
+        Some(handle) => handle,
+        None => panic!(),
+    };
+    assert!(first == 1 && registry.is_live(Kind::Texture, first));
+    // Kinds have their own slots.
+    assert!(!registry.is_live(Kind::Mesh, first) && !registry.is_live(Kind::Material, first));
+    assert!(registry.release(Kind::Texture, first));
+    assert!(!registry.release(Kind::Texture, first));
+    let second = match registry.allocate(Kind::Texture) {
+        Some(handle) => handle,
+        None => panic!(),
+    };
+    // The same slot, a newer generation: the old handle stays dead.
+    assert!(second == (1 << SLOT_BITS | 1) && !registry.is_live(Kind::Texture, first));
+    // Wear slot 1 out: every handle it gives is new, and once its generation would reach 2^20 it is retired.
+    let mut last = second;
+    assert!(registry.release(Kind::Texture, last));
+    loop {
+        let handle = match registry.allocate(Kind::Texture) {
+            Some(handle) => handle,
+            None => panic!(),
+        };
+        if handle & 0xFFF != 1 {
+            assert!(handle == 2);
+            break;
+        }
+        assert!(handle > last && handle >> SLOT_BITS < GENERATION_LIMIT);
+        last = handle;
+        assert!(registry.release(Kind::Texture, handle));
+    }
+    assert!(last >> SLOT_BITS == GENERATION_LIMIT - 1);
+}
