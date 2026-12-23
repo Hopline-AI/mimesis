@@ -108,7 +108,7 @@ if out="$("$tmp/repo/scripts/install-mesa.sh" 2>&1)"; then fail "install-mesa.sh
 says "doesn't use libllvm20"
 
 # gate.sh, with everything around the bazel call stubbed
-grep -oE 'scripts/[a-z-]+\.sh' "$root/scripts/gate.sh" | sort -u | while read -r script; do stub "$tmp/repo/$script" :; done
+grep -oE 'scripts/[a-z0-9-]+\.sh' "$root/scripts/gate.sh" | sort -u | while read -r script; do stub "$tmp/repo/$script" :; done
 stub "$tmp/repo/scripts/tests/stub-test.sh" :
 stub "$tmp/bin/shellcheck" :
 stub "$tmp/bin/bazel" 'echo "bazel got: $*"'

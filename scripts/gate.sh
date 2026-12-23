@@ -26,6 +26,7 @@ for t in scripts/tests/*-test.sh; do bash "$t"; done
 
 echo "== rattle"
 if scripts/rattle-env.sh >/dev/null 2>&1; then
+  scripts/fetch-sdl3.sh # //platform links SDL3
   (set -x; bazel test ${MIMESIS_BAZEL_CONFIG:+"--config=$MIMESIS_BAZEL_CONFIG"} //...)
 else
   if [[ "${MIMESIS_REQUIRE_RATTLE:-0}" == 1 ]]; then

@@ -38,6 +38,7 @@ jobs:
       # done. Packing the cache meanwhile can fail, and a failed save is only a warning.
       - name: Build and prove
         run: |
+          scripts/fetch-sdl3.sh
           bazel test //... --config=ci
           sleep 30
       - name: Save the Bazel cache

@@ -1,0 +1,5 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The SDL3 prefix that scripts/fetch-sdl3.sh links can be /usr: keep //... from walking it.
+third_party/sdl3

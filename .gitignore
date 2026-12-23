@@ -3,6 +3,8 @@
 .bazelrc.user
 # Local Rattle toolchain pointers
 .rattle-env
+# SDL3, linked by scripts/fetch-sdl3.sh
+/third_party/sdl3/prefix
 # Build outputs and captured frames
 /out/
 /bench/out/
