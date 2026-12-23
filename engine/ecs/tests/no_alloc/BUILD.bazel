@@ -1,0 +1,28 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# A sample schedule, run for 1,000 ticks under a counting allocator (specs/0005-ecs-scene.md, "Verification").
+# It is a program because the compiler ignores `#[global_allocator]` in a crate built for `rattle_test`.
+# Built at O3 as one program, so what it prints of SparseSet iteration is a release build's cost.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "no_alloc",
+    const_eval = True,
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//engine/app/alloc_count",
+        "//engine/ecs",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "tests",
+    size = "small",
+    srcs = ["no_alloc_test.sh"],
+    data = [":no_alloc"],
+)

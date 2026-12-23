@@ -29,3 +29,9 @@ This repository includes third-party material:
   (slab_pool/src/lib.rt at 93962b78623c50eece71e7803cc2682968bd0d36),
   Copyright 2026 maraca contributors, licensed under the Apache License,
   Version 2.0 (third_party/rattle_seeds/LICENSE).
+
+- engine/app/alloc_count/proofs/Methods.antt: adapted from
+  https://github.com/anthropics/rattle (tests/programs/noting/proofs/Methods.antt
+  and library/heap/proofs/Alloc/Methods.antt at
+  3237c1496bb7566637d2bacf51c67d8c984d4e56), Copyright 2026 Anthropic PBC,
+  licensed under the Apache License, Version 2.0.

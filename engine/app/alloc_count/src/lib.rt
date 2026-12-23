@@ -1,0 +1,45 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Rattle's `Heap`, counting every request for memory, for tests that check a step allocates nothing.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::alloc::{AllocError, Allocator};
+use std::alloc::Heap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Rattle's `Heap`, and how many times it has been called. A program marks
+/// `static HEAP: Counting = Counting(Heap, AtomicU64::new(0));` as its `#[global_allocator]`. A crate built for
+/// `rattle_test` can't: the compiler ignores that attribute there.
+pub struct Counting(pub Heap, pub AtomicU64);
+
+impl Counting {
+    /// How many blocks have been asked for or freed since the program started. Growing one is both.
+    pub fn calls(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
+    }
+
+    fn inner(&self) -> &Heap {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        &self.0
+    }
+}
+
+unsafe impl Allocator for Counting {
+    ghost heap = { λ _. specs.the_heap };
+    ghost Extra = { specs.Rest };
+
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        self.inner().allocate(size, align)
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe { self.inner().deallocate(block, size, align) }
+    }
+
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        self.inner().allocate_zeroed(size, align)
+    }
+}

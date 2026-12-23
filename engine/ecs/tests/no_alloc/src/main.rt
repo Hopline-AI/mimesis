@@ -1,0 +1,246 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! A hand-written schedule over the ECS, run for 1,000 ticks under a counting allocator
+//! (specs/0005-ecs-scene.md, "Verification"). It exits with 0 only if those ticks call the allocator
+//! not once. It is a program, not a `#[test]`, since the compiler ignores `#[global_allocator]` in a
+//! crate built with its tests, and those run under the default heap.
+
+#![targets("x86_64-linux")]
+
+use alloc_count::Counting;
+use ecs::{DT, EcsError, Entities, Entity, Events, Frame, SparseSet};
+use std::alloc::Heap;
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
+use std::vec::Vec;
+
+#[global_allocator]
+static HEAP: Counting = Counting(Heap, AtomicU64::new(0));
+
+/// How many bodies there is room for.
+const CAP: u32 = 64;
+
+/// Where a body crosses the edge.
+const EDGE: u32 = 1000;
+
+#[derive(Clone, Copy)]
+pub struct Position {
+    pub x: u32,
+    pub y: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Velocity {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// A body went past the edge, so it is despawned in the next tick.
+#[derive(Clone, Copy)]
+pub struct Crossed {
+    pub body: Entity,
+}
+
+#[derive(Drop)]
+pub struct World {
+    pub entities: Entities,
+    pub position: SparseSet<Position>,
+    pub velocity: SparseSet<Velocity>,
+    pub crossed: Events<Crossed>,
+    /// How many bodies were spawned and despawned, and how many events were sent.
+    pub spawned: u32,
+    pub despawned: u32,
+    pub sent: u32,
+}
+
+impl World {
+    /// Every allocation the schedule needs.
+    pub fn new() -> Result<World, EcsError> {
+        let entities = Entities::with_capacity(CAP)?;
+        let position = SparseSet::with_capacity(CAP, CAP)?;
+        let velocity = SparseSet::with_capacity(CAP, CAP)?;
+        let crossed = Events::with_capacity(CAP)?;
+        Ok(World { entities, position, velocity, crossed, spawned: 0, despawned: 0, sent: 0 })
+    }
+}
+
+/// One tick, in the phase order of specs/0002-architecture.md: gameplay, physics, then events.
+pub fn step(w: &mut World, f: &Frame) {
+    spawn(w, f);
+    kick(w, f);
+    despawn_crossed(w);
+    integrate(&mut w.position, &w.velocity);
+    edges(&w.position, &mut w.crossed, &mut w.sent);
+    w.crossed.swap();
+}
+
+/// A body each tick while there is room. Only every third one starts moving.
+fn spawn(w: &mut World, f: &Frame) {
+    let Ok(e) = w.entities.spawn() else {
+        return;
+    };
+    w.spawned = w.spawned.wrapping_add(1);
+    let speed = (f.tick % 7) as u32 + 1;
+    let _ = w.position.insert(e, Position { x: 0, y: speed });
+    if f.tick % 3 == 0 {
+        let _ = w.velocity.insert(e, Velocity { x: speed, y: 1 });
+    }
+}
+
+/// Starts one resting body moving each tick, so the join below meets bodies with no velocity.
+fn kick(w: &mut World, f: &Frame) {
+    let n = w.position.len();
+    if n == 0 {
+        return;
+    }
+    let e = w.position.owner_at((f.tick % n as u64) as usize);
+    if w.velocity.get(e).is_none() {
+        let _ = w.velocity.insert(e, Velocity { x: 3, y: 0 });
+    }
+}
+
+/// Despawns the bodies that crossed the edge last tick.
+fn despawn_crossed(w: &mut World) {
+    let mut i: usize = 0;
+    while i < w.crossed.iter_prev().len() {
+        let body = w.crossed.iter_prev()[i].body;
+        if w.entities.despawn(body) {
+            let _ = w.position.remove(body);
+            let _ = w.velocity.remove(body);
+            w.despawned = w.despawned.wrapping_add(1);
+        }
+        i += 1;
+    }
+}
+
+/// Moves each body that has a velocity: a loop over the positions with lookups into the velocities.
+fn integrate(position: &mut SparseSet<Position>, velocity: &SparseSet<Velocity>) {
+    let mut i: usize = 0;
+    while i < position.len() {
+        let e = position.owner_at(i);
+        if let Some(v) = velocity.get(e) {
+            let (vx, vy) = (v.x, v.y);
+            let p = position.value_at_mut(i);
+            p.x = p.x.wrapping_add(vx);
+            p.y = p.y.wrapping_add(vy);
+        }
+        i += 1;
+    }
+}
+
+/// Sends `Crossed` for each body past the edge.
+fn edges(position: &SparseSet<Position>, crossed: &mut Events<Crossed>, sent: &mut u32) {
+    let mut i: usize = 0;
+    while i < position.len() {
+        if position.value_at(i).x > EDGE {
+            if crossed.send(Crossed { body: position.owner_at(i) }).is_ok() {
+                *sent = sent.wrapping_add(1);
+            }
+        }
+        i += 1;
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    // The allocator in use is this one: a box is one call.
+    let first = HEAP.calls();
+    let boxed = Box::new(1u32);
+    let counting = HEAP.calls() != first && *boxed == 1;
+    drop(boxed);
+
+    let Ok(mut w) = World::new() else {
+        return 2;
+    };
+    let before = HEAP.calls();
+    let mut tick: u64 = 0;
+    while tick < 1000 {
+        step(&mut w, &Frame { tick, dt: DT });
+        tick += 1;
+    }
+    let calls = HEAP.calls().wrapping_sub(before);
+    // It did the work it is meant to: slots were reused, and events were sent and acted on.
+    let worked = w.spawned > CAP
+        && w.despawned > CAP
+        && w.sent >= w.despawned
+        && w.despawned <= w.spawned
+        && w.entities.alive_count() == w.spawned - w.despawned;
+    println!(
+        "1,000 ticks: {} allocator calls; {} spawned, {} despawned, {} events sent",
+        calls, w.spawned, w.despawned, w.sent
+    );
+    iteration_cost();
+    if !counting {
+        println!("the counting allocator saw no call: it is not the program's");
+        return 1;
+    }
+    if calls != 0 || !worked {
+        return 1;
+    }
+    0
+}
+
+/// Sums the x of every position, as a system's loop does. `salt` keeps the sum from being hoisted out of a
+/// loop of rounds.
+fn sum_set(set: &SparseSet<Position>, salt: u32) -> u32 {
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+    while i < set.len() {
+        sum = sum.wrapping_add(set.value_at(i).x ^ salt);
+        i += 1;
+    }
+    sum
+}
+
+/// The same loop over a plain slice.
+fn sum_plain(plain: &[Position], salt: u32) -> u32 {
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+    while i < plain.len() {
+        sum = sum.wrapping_add(plain[i].x ^ salt);
+        i += 1;
+    }
+    sum
+}
+
+/// Prints what reading a generic `SparseSet<T>` costs against a plain slice of the same values.
+#[unconfined]
+fn iteration_cost() {
+    let Ok(mut entities) = Entities::with_capacity(4096) else {
+        return;
+    };
+    let Ok(mut set) = SparseSet::with_capacity(4096, 4096) else {
+        return;
+    };
+    let mut plain: Vec<Position> = Vec::new();
+    let mut k: u32 = 0;
+    while k < 4096 {
+        let Ok(e) = entities.spawn() else {
+            return;
+        };
+        let p = Position { x: k, y: 1 };
+        let _ = set.insert(e, p);
+        plain.push(p);
+        k += 1;
+    }
+    let (mut a, mut b): (u32, u32) = (0, 0);
+    let start = Instant::now();
+    let mut round: u32 = 0;
+    while round < 1000 {
+        a = a.wrapping_add(sum_set(&set, round));
+        round += 1;
+    }
+    let generic = start.elapsed().as_nanos();
+    let start = Instant::now();
+    let mut round: u32 = 0;
+    while round < 1000 {
+        b = b.wrapping_add(sum_plain(&plain, round));
+        round += 1;
+    }
+    let slice = start.elapsed().as_nanos();
+    println!(
+        "4,096,000 reads: SparseSet<Position> {} ns, a slice {} ns (sums {} and {})",
+        generic, slice, a, b
+    );
+}

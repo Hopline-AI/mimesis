@@ -1,0 +1,6 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- `Counting` hands every request to `Heap`, so its members are `Heap`'s.
+pub mod Allows
+pub from Rattle.heap.specs.Alloc use Rest, the_heap

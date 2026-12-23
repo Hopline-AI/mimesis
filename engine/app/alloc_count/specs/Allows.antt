@@ -1,0 +1,10 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- A global allocator makes no system call and gives `Err` instead of aborting (Rattle's library/std/README.md).
+from Prim.Native.String use String
+from RattleDescriptions.Mode use Allowance, fallible_allocations
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances {𝓁} : List (String × Allowance {𝓁})
+allowances = [ ("", fallible_allocations) ]
