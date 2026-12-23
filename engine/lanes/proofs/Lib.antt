@@ -1,0 +1,83 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Hopline Private Limited: from examples/ray_tracer/lanes/proofs/Lib.antt at 3237c14, keeping the
+-- proofs of Floats and Flags (not the indices, sets or interleave) and adding the same for Quad and QuadFlags.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+mod Lists
+from Lists use
+    all_alike, all_alike4, any_nan, flags_any, flags_any4, flags_map, flags_map4, flags_zip, flags_zip4,
+    floats_get, floats_get4, floats_load, floats_load4, floats_map, floats_map4, floats_neg, floats_neg4,
+    floats_rotate, floats_rotate4, floats_select, floats_select4, floats_set, floats_set4, floats_zip,
+    floats_zip4, floats_zip3, floats_zip3_4, lanes_get, lanes_get4, lanes_select, lanes_select4, lanes_set,
+    lanes_set4
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Simd use length-low_bits, map-replicate
+from Rattle.core.specs.Numbers.Simd use bools, f32
+use Rattle.engine_lanes.crate.needs
+
+pub ruleset default_tactic = (auto, all_alike, all_alike4, flags_map, flags_map4, flags_zip, flags_zip4,
+    floats_get, floats_get4, floats_select, floats_select4, floats_set, floats_set4, floats_zip, floats_zip4,
+    lanes_get, lanes_get4, lanes_select, lanes_select4, lanes_set, lanes_set4, length-low_bits, map-replicate)
+
+-- ---- Flags
+
+pub flags-impl-Flags-any-returns {𝓁} : needs.flags-impl-Flags-any-returns-goal {𝓁}
+flags-impl-Flags-any-returns known =
+    rw known.fields_of-self.is
+      (flags_any (bools known.fields_of-self.mask) _ known.any.ensures.value grind_qf)
+
+-- ---- Floats
+
+pub floats-impl-Floats-load-returns {𝓁} : needs.floats-impl-Floats-load-returns-goal {𝓁}
+floats-impl-Floats-load-returns known =
+    λ i inside. grind_qf (floats_load known.args.list.now known.args.start i inside)
+
+pub floats-impl-Floats-sqrt-returns {𝓁} : needs.floats-impl-Floats-sqrt-returns-goal {𝓁}
+floats-impl-Floats-sqrt-returns known = grind (floats_map f32.sqrt)
+
+pub floats-impl-Floats-mul_add-returns {𝓁} : needs.floats-impl-Floats-mul_add-returns-goal {𝓁}
+floats-impl-Floats-mul_add-returns known =
+    rw (known.fields_of-self.is, known.fields_of-factor.is, known.fields_of-term.is,
+        known.mul_add.ensures.value)
+      (floats_zip3 f32.mul_add _ _ _ grind_qf any_nan)
+
+pub floats-impl-Neg-for-Floats-neg-returns {𝓁} :
+    needs.floats-impl-Neg-for-Floats-neg-returns-goal {𝓁}
+floats-impl-Neg-for-Floats-neg-returns known =
+    rw (known.fields_of-self.is, known.neg.ensures.value) (floats_neg _ grind_qf)
+
+pub floats-impl-Floats-rotate-returns {𝓁} : needs.floats-impl-Floats-rotate-returns-goal {𝓁}
+floats-impl-Floats-rotate-returns generics known =
+    rw known.fields_of-self.is
+      (floats_rotate _ _ generics.BY known.rotate_elements_left.ensures.value grind_qf)
+
+-- ---- Quad and QuadFlags: the same proofs over the four-lane lemmas
+
+pub quad-impl-QuadFlags-any-returns {𝓁} : needs.quad-impl-QuadFlags-any-returns-goal {𝓁}
+quad-impl-QuadFlags-any-returns known =
+    rw known.fields_of-self.is
+      (flags_any4 (bools known.fields_of-self.mask) _ known.any.ensures.value grind_qf)
+
+pub quad-impl-Quad-load-returns {𝓁} : needs.quad-impl-Quad-load-returns-goal {𝓁}
+quad-impl-Quad-load-returns known =
+    λ i inside. grind_qf (floats_load4 known.args.list.now known.args.start i inside)
+
+pub quad-impl-Quad-sqrt-returns {𝓁} : needs.quad-impl-Quad-sqrt-returns-goal {𝓁}
+quad-impl-Quad-sqrt-returns known = grind (floats_map4 f32.sqrt)
+
+pub quad-impl-Quad-mul_add-returns {𝓁} : needs.quad-impl-Quad-mul_add-returns-goal {𝓁}
+quad-impl-Quad-mul_add-returns known =
+    rw (known.fields_of-self.is, known.fields_of-factor.is, known.fields_of-term.is,
+        known.mul_add.ensures.value)
+      (floats_zip3_4 f32.mul_add _ _ _ grind_qf any_nan)
+
+pub quad-impl-Neg-for-Quad-neg-returns {𝓁} : needs.quad-impl-Neg-for-Quad-neg-returns-goal {𝓁}
+quad-impl-Neg-for-Quad-neg-returns known =
+    rw (known.fields_of-self.is, known.neg.ensures.value) (floats_neg4 _ grind_qf)
+
+pub quad-impl-Quad-rotate-returns {𝓁} : needs.quad-impl-Quad-rotate-returns-goal {𝓁}
+quad-impl-Quad-rotate-returns generics known =
+    rw known.fields_of-self.is
+      (floats_rotate4 _ _ generics.BY known.rotate_elements_left.ensures.value grind_qf)

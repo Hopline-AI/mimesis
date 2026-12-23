@@ -1,0 +1,259 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hopline Private Limited: Floats and Flags from examples/ray_tracer/lanes/src/{floats,flags}.rt at
+// 3237c14, on four lanes (specs/0004-math.md: "Quad(f32x4), the same API on 4 lanes").
+
+//! Four floats, and four Booleans as a comparison of them gives.
+
+use core::marker::Model;
+use core::ops::{Add, BitAnd, Div, Mul, Neg, Not, Sub};
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+ghost { from Rattle.core.specs.Numbers.Simd use bools };
+ghost {
+  from Rattle.engine_lanes.specs.Lanes use Any4, Lanes, Loads4, flags_of4, floats_of4, fold4, fused, put4, select, zip
+};
+ghost { from Rattle.engine_lanes.specs.Lanes use greater, lesser, lt, minus, nought, over, plus, times };
+ghost { from RattleIeee.Arithmetic use sqrt };
+ghost { from RattleIeee.Float use Float, binary32, canonicalize, neg };
+
+#[derive(Clone, Copy)]
+pub struct QuadFlags {
+    pub(crate) mask: mask32x4,
+    ghost has_four: { length (bools mask) ≡ 4 },
+}
+
+impl Model for QuadFlags {
+    ghost Value = { Lanes Bool };
+    ghost QuadFlags = { λ mask. flags_of4 (bools mask) };
+}
+
+impl QuadFlags {
+    #[inline(always)]
+    pub fn all(flag: bool) -> QuadFlags
+        ensures { result ≡ λ _. flag }
+    {
+        QuadFlags {
+            mask: mask32x4::splat(flag),
+        }
+    }
+
+    #[inline(always)]
+    pub fn any(self) -> bool
+        ensures { cond result (Any4 self) ((i : ℕ) → self i ≡ false) }
+    {
+        self.mask.any()
+    }
+}
+
+impl Not for QuadFlags {
+    type Output = QuadFlags;
+    ghost gives = { λ a result. result ≡ λ i. not (a i) };
+
+    #[inline(always)]
+    fn not(self) -> QuadFlags {
+        QuadFlags { mask: !self.mask }
+    }
+}
+
+impl BitAnd for QuadFlags {
+    type Output = QuadFlags;
+    ghost gives = { λ a b result. result ≡ λ i. a i && b i };
+
+    #[inline(always)]
+    fn bitand(self, other: QuadFlags) -> QuadFlags {
+        QuadFlags {
+            mask: self.mask & other.mask,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Quad(pub(crate) f32x4);
+
+impl Model for Quad {
+    ghost Value = { Lanes Float };
+    ghost Quad = { λ list. floats_of4 list };
+}
+
+impl Quad {
+    #[inline(always)]
+    pub fn all(x: f32) -> Quad
+        ensures { result ≡ λ _. canonicalize x }
+    {
+        Quad(f32x4::splat(x))
+    }
+
+    #[inline(always)]
+    pub fn from_array(list: [f32; 4]) -> Quad
+        ensures { result ≡ floats_of4 list }
+    {
+        Quad(f32x4::from_array(list))
+    }
+
+    #[inline(always)]
+    pub fn load(list: &[f32], start: usize) -> Quad
+        requires { start + 4 ≤ length list.now }
+        ensures { Loads4 list.now start result }
+    {
+        Quad(f32x4::from_slice(list.split_at(start).1))
+    }
+
+    #[inline(always)]
+    pub fn get(&self, lane: usize) -> f32
+        requires { lane < 4 }
+        ensures { canonicalize result ≡ self.now lane }
+    {
+        self.0.as_array()[lane]
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, lane: usize, x: f32)
+        requires { lane < 4 }
+        ensures { self.new ≡ put4 self.old lane (canonicalize x) }
+    {
+        self.0.as_mut_array()[lane] = x;
+    }
+
+    /// Copies one lane to all.
+    #[inline(always)]
+    pub fn spread(&self, lane: usize) -> Quad
+        requires { lane < 4 }
+        ensures { result ≡ λ _. self.now lane }
+    {
+        Quad::all(self.get(lane))
+    }
+
+    #[inline(always)]
+    pub fn select(flags: QuadFlags, on_true: Quad, on_false: Quad) -> Quad
+        ensures { result ≡ select flags on_true on_false }
+    {
+        Quad(flags.mask.select(on_true.0, on_false.0))
+    }
+
+    /// Zero in each lane whose flag is off.
+    #[inline(always)]
+    pub fn only(self, flags: QuadFlags) -> Quad
+        ensures { result ≡ select flags self λ _. nought }
+    {
+        Quad::select(flags, self, Quad::all(0.0))
+    }
+
+    #[inline(always)]
+    pub fn below(self, other: Quad) -> QuadFlags
+        ensures { result ≡ zip lt self other }
+    {
+        QuadFlags {
+            mask: self.0.simd_lt(other.0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_positive(self) -> QuadFlags
+        ensures { result ≡ λ i. lt nought (self i) }
+    {
+        Quad::all(0.0).below(self)
+    }
+
+    #[inline(always)]
+    pub fn min(self, other: Quad) -> Quad
+        ensures { result ≡ zip lesser self other }
+    {
+        Quad::select(self.below(other), self, other)
+    }
+
+    #[inline(always)]
+    pub fn max(self, other: Quad) -> Quad
+        ensures { result ≡ zip greater self other }
+    {
+        Quad::select(other.below(self), self, other)
+    }
+
+    #[inline(always)]
+    pub fn mul_add(self, factor: Quad, term: Quad) -> Quad
+        ensures { result ≡ fused self factor term }
+    {
+        Quad(self.0.mul_add(factor.0, term.0))
+    }
+
+    #[inline(always)]
+    pub fn sqrt(self) -> Quad
+        ensures { result ≡ λ i. sqrt binary32 (self i) }
+    {
+        Quad(self.0.sqrt())
+    }
+
+    #[inline(always)]
+    pub fn least(self) -> Quad
+        ensures { result ≡ fold4 lesser self }
+    {
+        let two = self.min(self.rotate::<2>());
+        two.spread(0).min(two.spread(1))
+    }
+
+    #[inline(always)]
+    pub fn most(self) -> Quad
+        ensures { result ≡ fold4 greater self }
+    {
+        let two = self.max(self.rotate::<2>());
+        two.spread(0).max(two.spread(1))
+    }
+
+    #[inline(always)]
+    fn rotate<const BY: usize>(self) -> Quad
+        ensures { result ≡ λ i. self (BY + i) }
+    {
+        Quad(self.0.rotate_elements_left::<BY>())
+    }
+}
+
+impl Add for Quad {
+    type Output = Quad;
+    ghost gives = { λ a b result. result ≡ zip plus a b };
+
+    #[inline(always)]
+    fn add(self, other: Quad) -> Quad {
+        Quad(self.0 + other.0)
+    }
+}
+
+impl Sub for Quad {
+    type Output = Quad;
+    ghost gives = { λ a b result. result ≡ zip minus a b };
+
+    #[inline(always)]
+    fn sub(self, other: Quad) -> Quad {
+        Quad(self.0 - other.0)
+    }
+}
+
+impl Neg for Quad {
+    type Output = Quad;
+    ghost gives = { λ a result. result ≡ λ i. canonicalize (neg (a i)) };
+
+    #[inline(always)]
+    fn neg(self) -> Quad {
+        Quad(-self.0)
+    }
+}
+
+impl Mul for Quad {
+    type Output = Quad;
+    ghost gives = { λ a b result. result ≡ zip times a b };
+
+    #[inline(always)]
+    fn mul(self, other: Quad) -> Quad {
+        Quad(self.0 * other.0)
+    }
+}
+
+impl Div for Quad {
+    type Output = Quad;
+    ghost gives = { λ a b result. result ≡ zip over a b };
+
+    #[inline(always)]
+    fn div(self, other: Quad) -> Quad {
+        Quad(self.0 / other.0)
+    }
+}

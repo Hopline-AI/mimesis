@@ -1,0 +1,311 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Lane semantics on random data. Expected values are worked out on integers alone, so these tests keep the crate's
+// rule too: floats are compared by their bits, ordered by `key`, and the arithmetic cases use small integers whose
+// float results are exact.
+
+use crate::{Flags, Floats, Quad, QuadFlags};
+
+/// xorshift32.
+#[derive(Drop)]
+struct Draw {
+    state: u32,
+}
+
+impl Draw {
+    #[partial]
+    fn next(&mut self) -> u32 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.state = x;
+        x
+    }
+
+    /// A finite, nonzero float with a random sign, exponent and fraction.
+    #[partial]
+    fn float(&mut self) -> f32 {
+        let drawn = self.next();
+        let exponent = 1 + (drawn >> 23) % 254;
+        f32::from_bits((drawn & 0x807F_FFFF) | (exponent << 23))
+    }
+
+    /// An integer from -1000 to 1000.
+    #[partial]
+    fn small(&mut self) -> i32 {
+        (self.next() % 2001) as i32 - 1000
+    }
+
+    #[partial]
+    fn below(&mut self, n: u32) -> usize {
+        (self.next() % n) as usize
+    }
+}
+
+#[partial]
+fn bits(value: f32) -> u32 {
+    value.to_bits()
+}
+
+#[partial]
+fn float_of(n: i32) -> f32 {
+    n as f32
+}
+
+/// Orders nonzero, non-NaN floats as IEEE `<` does: `key(a) < key(b)` exactly when a < b.
+#[partial]
+fn key(value: f32) -> u32 {
+    let raw = value.to_bits();
+    if raw >> 31 == 1 { !raw } else { raw | 0x8000_0000 }
+}
+
+/// The lesser by IEEE `<`, and the second when neither is less, as `lesser` says.
+#[partial]
+fn lesser(left: f32, right: f32) -> u32 {
+    if key(left) < key(right) { bits(left) } else { bits(right) }
+}
+
+#[partial]
+fn greater(left: f32, right: f32) -> u32 {
+    if key(right) < key(left) { bits(left) } else { bits(right) }
+}
+
+#[partial]
+fn eight(draw: &mut Draw) -> [f32; 8] {
+    let mut list = [f32::from_bits(0); 8];
+    for i in 0..8 {
+        list[i] = draw.float();
+    }
+    list
+}
+
+#[partial]
+fn four(draw: &mut Draw) -> [f32; 4] {
+    let mut list = [f32::from_bits(0); 4];
+    for i in 0..4 {
+        list[i] = draw.float();
+    }
+    list
+}
+
+const ROUNDS: u32 = 200;
+
+#[test]
+#[partial]
+fn floats_load_get_and_set() {
+    let mut draw = Draw { state: 1 };
+    for _ in 0..ROUNDS {
+        let mut list = [f32::from_bits(0); 16];
+        for i in 0..16 {
+            list[i] = draw.float();
+        }
+        let start = draw.below(9);
+        let mut lanes = Floats::load(&list, start);
+        for i in 0..8 {
+            assert!(bits(lanes.get(i)) == bits(list[start + i]));
+        }
+        let lane = draw.below(8);
+        let value = draw.float();
+        lanes.set(lane, value);
+        for i in 0..8 {
+            let expected = if i == lane { bits(value) } else { bits(list[start + i]) };
+            assert!(bits(lanes.get(i)) == expected);
+            assert!(bits(lanes.spread(lane).get(i)) == bits(value));
+        }
+        let array = eight(&mut draw);
+        let from = Floats::from_array(array);
+        for i in 0..8 {
+            assert!(bits(from.get(i)) == bits(array[i]));
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn floats_select_min_max_least_most() {
+    let mut draw = Draw { state: 2 };
+    for _ in 0..ROUNDS {
+        let (a, b) = (eight(&mut draw), eight(&mut draw));
+        let (x, y) = (Floats::from_array(a), Floats::from_array(b));
+        let flags = x.below(y);
+        let picked = Floats::select(flags, x, y);
+        let kept = x.only(flags);
+        let (low, high) = (x.min(y), x.max(y));
+        let positive = x.is_positive();
+        let mut any = false;
+        let mut least = bits(a[0]);
+        let mut most = bits(a[0]);
+        for i in 0..8 {
+            let less = key(a[i]) < key(b[i]);
+            any = any || less;
+            assert!(bits(picked.get(i)) == if less { bits(a[i]) } else { bits(b[i]) });
+            assert!(bits(kept.get(i)) == if less { bits(a[i]) } else { 0 });
+            assert!(bits(low.get(i)) == lesser(a[i], b[i]));
+            assert!(bits(high.get(i)) == greater(a[i], b[i]));
+            assert!(bits(Floats::select(positive, x, y).get(i)) == if bits(a[i]) >> 31 == 0 { bits(a[i]) } else { bits(b[i]) });
+            least = lesser(f32::from_bits(least), a[i]);
+            most = greater(f32::from_bits(most), a[i]);
+        }
+        assert!(flags.any() == any);
+        assert!((!flags & flags).any() == false);
+        assert!(Flags::all(true).any() && !Flags::all(false).any());
+        // Without NaNs and with distinct lanes, any order of folding gives the true extremes.
+        for i in 0..8 {
+            assert!(bits(x.least().get(i)) == least);
+            assert!(bits(x.most().get(i)) == most);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn floats_arithmetic_on_exact_integers() {
+    let mut draw = Draw { state: 3 };
+    for _ in 0..ROUNDS {
+        let mut a = [0; 8];
+        let mut b = [0; 8];
+        let mut c = [0; 8];
+        let mut roots = [0; 8];
+        let mut fa = [f32::from_bits(0); 8];
+        let mut fb = [f32::from_bits(0); 8];
+        let mut fc = [f32::from_bits(0); 8];
+        let mut squares = [f32::from_bits(0); 8];
+        for i in 0..8 {
+            // Neither factor is zero: 0 times a negative is -0.0, which no integer stands for.
+            a[i] = draw.small();
+            if a[i] == 0 {
+                a[i] = 3;
+            }
+            b[i] = draw.small();
+            if b[i] == 0 {
+                b[i] = 7;
+            }
+            c[i] = draw.small();
+            roots[i] = draw.below(4096) as i32;
+            fa[i] = float_of(a[i]);
+            fb[i] = float_of(b[i]);
+            fc[i] = float_of(c[i]);
+            squares[i] = float_of(roots[i] * roots[i]);
+        }
+        let (x, y, z) = (Floats::from_array(fa), Floats::from_array(fb), Floats::from_array(fc));
+        let fused = x.mul_add(y, z);
+        let root = Floats::from_array(squares).sqrt();
+        let quotient = (x * y) / y;
+        for i in 0..8 {
+            assert!(bits(fused.get(i)) == bits(float_of(a[i] * b[i] + c[i])));
+            assert!(bits(root.get(i)) == bits(float_of(roots[i])));
+            assert!(bits((x + y).get(i)) == bits(float_of(a[i] + b[i])));
+            assert!(bits((x - y).get(i)) == bits(float_of(a[i] - b[i])));
+            assert!(bits((x * y).get(i)) == bits(float_of(a[i] * b[i])));
+            assert!(bits(quotient.get(i)) == bits(float_of(a[i])));
+            assert!(bits((-y).get(i)) == bits(float_of(b[i])) ^ 0x8000_0000);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn quad_load_get_and_set() {
+    let mut draw = Draw { state: 4 };
+    for _ in 0..ROUNDS {
+        let mut list = [f32::from_bits(0); 8];
+        for i in 0..8 {
+            list[i] = draw.float();
+        }
+        let start = draw.below(5);
+        let mut lanes = Quad::load(&list, start);
+        for i in 0..4 {
+            assert!(bits(lanes.get(i)) == bits(list[start + i]));
+        }
+        let lane = draw.below(4);
+        let value = draw.float();
+        lanes.set(lane, value);
+        for i in 0..4 {
+            let expected = if i == lane { bits(value) } else { bits(list[start + i]) };
+            assert!(bits(lanes.get(i)) == expected);
+            assert!(bits(lanes.spread(lane).get(i)) == bits(value));
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn quad_select_min_max_least_most() {
+    let mut draw = Draw { state: 5 };
+    for _ in 0..ROUNDS {
+        let (a, b) = (four(&mut draw), four(&mut draw));
+        let (x, y) = (Quad::from_array(a), Quad::from_array(b));
+        let flags = x.below(y);
+        let picked = Quad::select(flags, x, y);
+        let kept = x.only(flags);
+        let (low, high) = (x.min(y), x.max(y));
+        let mut any = false;
+        let mut least = bits(a[0]);
+        let mut most = bits(a[0]);
+        for i in 0..4 {
+            let less = key(a[i]) < key(b[i]);
+            any = any || less;
+            assert!(bits(picked.get(i)) == if less { bits(a[i]) } else { bits(b[i]) });
+            assert!(bits(kept.get(i)) == if less { bits(a[i]) } else { 0 });
+            assert!(bits(low.get(i)) == lesser(a[i], b[i]));
+            assert!(bits(high.get(i)) == greater(a[i], b[i]));
+            least = lesser(f32::from_bits(least), a[i]);
+            most = greater(f32::from_bits(most), a[i]);
+        }
+        assert!(flags.any() == any);
+        assert!((!flags & flags).any() == false);
+        assert!(QuadFlags::all(true).any() && !QuadFlags::all(false).any());
+        for i in 0..4 {
+            assert!(bits(x.least().get(i)) == least);
+            assert!(bits(x.most().get(i)) == most);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn quad_arithmetic_on_exact_integers() {
+    let mut draw = Draw { state: 6 };
+    for _ in 0..ROUNDS {
+        let mut a = [0; 4];
+        let mut b = [0; 4];
+        let mut c = [0; 4];
+        let mut roots = [0; 4];
+        let mut fa = [f32::from_bits(0); 4];
+        let mut fb = [f32::from_bits(0); 4];
+        let mut fc = [f32::from_bits(0); 4];
+        let mut squares = [f32::from_bits(0); 4];
+        for i in 0..4 {
+            // Neither factor is zero: 0 times a negative is -0.0, which no integer stands for.
+            a[i] = draw.small();
+            if a[i] == 0 {
+                a[i] = 3;
+            }
+            b[i] = draw.small();
+            if b[i] == 0 {
+                b[i] = 7;
+            }
+            c[i] = draw.small();
+            roots[i] = draw.below(4096) as i32;
+            fa[i] = float_of(a[i]);
+            fb[i] = float_of(b[i]);
+            fc[i] = float_of(c[i]);
+            squares[i] = float_of(roots[i] * roots[i]);
+        }
+        let (x, y, z) = (Quad::from_array(fa), Quad::from_array(fb), Quad::from_array(fc));
+        let fused = x.mul_add(y, z);
+        let root = Quad::from_array(squares).sqrt();
+        let quotient = (x * y) / y;
+        for i in 0..4 {
+            assert!(bits(fused.get(i)) == bits(float_of(a[i] * b[i] + c[i])));
+            assert!(bits(root.get(i)) == bits(float_of(roots[i])));
+            assert!(bits((x + y).get(i)) == bits(float_of(a[i] + b[i])));
+            assert!(bits((x - y).get(i)) == bits(float_of(a[i] - b[i])));
+            assert!(bits((x * y).get(i)) == bits(float_of(a[i] * b[i])));
+            assert!(bits(quotient.get(i)) == bits(float_of(a[i])));
+            assert!(bits((-y).get(i)) == bits(float_of(b[i])) ^ 0x8000_0000);
+        }
+    }
+}
