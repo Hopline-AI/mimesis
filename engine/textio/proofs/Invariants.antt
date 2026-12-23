@@ -1,0 +1,62 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.textio.crate.given use
+    line-impl-Lexer-a-next_line-given, line-impl-Line-a-string-given, line-span-given, line-value-given,
+    write-fraction-given, write-write_digits-given, write-write_uint-given
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length
+
+abbrev pub line-span {𝓁} : line-span-given {𝓁, _}
+line-span = record {
+  loop-i = λ now. (now.from ≤ now.i) × (now.i ≤ length now.text.now);
+  loop-i-measure = λ now. length now.text - now.i;
+}
+
+abbrev pub line-value {𝓁} : line-value-given {𝓁, _}
+line-value = record {
+  loop-i = λ now.
+    (now.from ≤ now.i) × (now.i ≤ now.end) × (now.end ≤ length now.text.now)
+    × (2 ≤ now.base) × (now.base ≤ 16) × (15 ≤ now.limit) × (now.v ≤ now.limit);
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub line-impl-Lexer-a-next_line {𝓁} : line-impl-Lexer-a-next_line-given {𝓁, _}
+line-impl-Lexer-a-next_line = record {
+  loop-self = λ now. 0 ≤ now.self.old.at;
+  loop-self-measure = λ now. length now.self.text.now - now.self.at;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.self.old.text.now);
+  loop-end-measure = λ now. length now.self.text.now - now.end;
+}
+
+abbrev pub line-impl-Line-a-string {𝓁} : line-impl-Line-a-string-given {𝓁, _}
+line-impl-Line-a-string = record {
+  loop-i = λ now. now.i ≤ length now.self.old.text.now;
+  loop-i-measure = λ now. length now.self.text.now - now.i;
+}
+
+abbrev pub write-write_uint {𝓁} : write-write_uint-given {𝓁, _}
+write-write_uint = record {
+  loop-n = λ now. now.n ≤ 20;
+  loop-n-measure = λ now. now.n;
+  loop-n-2 = λ now. now.n ≤ 20;
+  loop-n-2-measure = λ now. 20 - now.n;
+}
+
+abbrev pub write-write_digits {𝓁} : write-write_digits-given {𝓁, _}
+write-write_digits = record {
+  loop-k = λ now. now.k ≤ 9;
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub write-fraction {𝓁} : write-fraction-given {𝓁, _}
+write-fraction = record {
+  loop-d = λ now.
+    (1 ≤ now.d) × (now.d ≤ 9) × (now.frac < now.one) × (now.one ≤ 4294967296) × (1 ≤ now.max) × (now.max ≤ 9);
+  loop-d-measure = λ now. 10 - now.d;
+  loop-k = λ now. now.k ≤ 9;
+  loop-k-measure = λ now. now.k;
+}

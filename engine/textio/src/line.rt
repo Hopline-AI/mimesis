@@ -1,0 +1,513 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use fixed::{Fx, Fxw};
+use std::vec::Vec;
+
+/// What is wrong at a `TextError`'s line and column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TextErr {
+    /// Not a name: a letter or `_`, then letters, digits and `_`.
+    Ident,
+    /// Not the keyword asked for.
+    Keyword,
+    /// Not a number.
+    Number,
+    /// A number outside its type's range.
+    Range,
+    /// More than 9 digits after the point.
+    Digits,
+    /// Not `0x` and a hex digit.
+    Hex,
+    /// Not a `"`.
+    Str,
+    /// An escape other than `\"`, `\\` and `\n`.
+    Escape,
+    /// No closing `"` before the end of the line.
+    Unclosed,
+    /// More than 255 bytes in a string.
+    TooLong,
+    /// Not the punctuation asked for.
+    Punct(u8),
+    /// More text where the line should end.
+    End,
+}
+
+/// An error at a 1-based line and byte column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TextError {
+    pub line: u32,
+    pub col: u32,
+    pub err: TextErr,
+}
+
+/// The lines of a text.
+#[derive(Clone, Copy)]
+pub struct Lexer<'a> {
+    text: &'a [u8],
+    at: usize,
+    line: u32,
+}
+
+/// One line, without its line break, and how far it has been read.
+#[derive(Clone, Copy)]
+pub struct Line<'a> {
+    text: &'a [u8],
+    at: usize,
+    number: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Space,
+    Digit,
+    Hex,
+    Word,
+}
+
+#[total]
+fn is(c: u8, class: Class) -> bool {
+    match class {
+        Class::Space => c == b' ',
+        Class::Digit => c >= b'0' && c <= b'9',
+        Class::Hex => (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F'),
+        Class::Word => (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_',
+    }
+}
+
+/// Where the run of `class` bytes starting at `from` ends.
+#[total]
+fn span(text: &[u8], from: usize, class: Class) -> usize
+    requires { from ≤ length text.now }
+    ensures { (from ≤ result) × (result ≤ length text.now) }
+{
+    let mut i = from;
+    while i < text.len() && is(text[i], class) {
+        i += 1;
+    }
+    i
+}
+
+/// A digit's value, up to 15 for `f`; 0 for any other byte.
+#[total]
+fn digit(c: u8) -> u64
+    ensures { result ≤ 15 }
+{
+    if c >= b'0' && c <= b'9' {
+        (c - b'0') as u64
+    } else if c >= b'a' && c <= b'f' {
+        (c - b'a') as u64 + 10
+    } else if c >= b'A' && c <= b'F' {
+        (c - b'A') as u64 + 10
+    } else {
+        0
+    }
+}
+
+/// The value of the digits in `text[from..end]` in `base`, or `None` if it is above `limit`.
+#[total]
+fn value(text: &[u8], from: usize, end: usize, base: u64, limit: u64) -> Option<u64>
+    requires { (from ≤ end) × (end ≤ length text.now) × (2 ≤ base) × (base ≤ 16) × (15 ≤ limit) }
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ limit }
+{
+    let mut v: u64 = 0;
+    let mut i = from;
+    while i < end {
+        let d = digit(text[i]);
+        if v > (limit - d) / base {
+            return None;
+        }
+        v = v * base + d;
+        i += 1;
+    }
+    Some(v)
+}
+
+/// `10^k`, for `k` up to 9.
+#[total]
+fn pow10(k: usize) -> u64
+    ensures { (1 ≤ result) × (result ≤ 1000000000) }
+{
+    match k {
+        0 => 1,
+        1 => 10,
+        2 => 100,
+        3 => 1000,
+        4 => 10000,
+        5 => 100000,
+        6 => 1000000,
+        7 => 10000000,
+        8 => 100000000,
+        _ => 1000000000,
+    }
+}
+
+impl<'a> Lexer<'a> {
+    #[total]
+    pub fn new(text: &'a [u8]) -> Lexer<'a> {
+        Lexer { text, at: 0, line: 0 }
+    }
+
+    /// The next line that is neither blank nor a comment (`#` after any spaces). A `\r` before the `\n` is dropped.
+    #[total]
+    pub fn next_line(&mut self) -> Option<Line<'a>> {
+        while self.at < self.text.len() {
+            let start = self.at;
+            let mut end = start;
+            while end < self.text.len() && self.text[end] != b'\n' {
+                end += 1;
+            }
+            self.at = if end < self.text.len() { end + 1 } else { end };
+            self.line = if self.line < 4294967295 { self.line + 1 } else { self.line };
+            let stop = if end > start && self.text[end - 1] == b'\r' { end - 1 } else { end };
+            let first = span(&self.text[..stop], start, Class::Space);
+            if first < stop && self.text[first] != b'#' {
+                return Some(Line { text: &self.text[start..stop], at: 0, number: self.line });
+            }
+        }
+        None
+    }
+}
+
+impl<'a> Line<'a> {
+    /// The line's 1-based number in its text.
+    #[total]
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    #[total]
+    fn error(&self, at: usize, err: TextErr) -> TextError {
+        let col = if at < 4294967295 { (at + 1) as u32 } else { 4294967295 };
+        TextError { line: self.number, col, err }
+    }
+
+    #[total]
+    fn skip_spaces(&mut self) {
+        if self.at <= self.text.len() {
+            self.at = span(self.text, self.at, Class::Space);
+        }
+    }
+
+    /// Whether the byte at `at` is `c`.
+    #[total]
+    fn has(&self, at: usize, c: u8) -> bool
+        ensures { result ≡ true → at < length self.now.text.now }
+    {
+        at < self.text.len() && self.text[at] == c
+    }
+
+    #[total]
+    fn punct(&mut self, c: u8) -> Result<(), TextError> {
+        if self.has(self.at, c) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(self.error(self.at, TextErr::Punct(c)))
+        }
+    }
+
+    /// A name: a letter or `_`, then letters, digits and `_`.
+    #[total]
+    pub fn ident(&mut self) -> Result<&'a [u8], TextError> {
+        self.skip_spaces();
+        let start = self.at;
+        if start >= self.text.len() || !is(self.text[start], Class::Word) || is(self.text[start], Class::Digit) {
+            return Err(self.error(start, TextErr::Ident));
+        }
+        let end = span(self.text, start, Class::Word);
+        self.at = end;
+        Ok(&self.text[start..end])
+    }
+
+    /// Exactly `word`, not followed by a letter, digit or `_`.
+    #[total]
+    pub fn keyword(&mut self, word: &[u8]) -> Result<(), TextError> {
+        self.skip_spaces();
+        let start = self.at;
+        if start > self.text.len() || self.text.len() - start < word.len() {
+            return Err(self.error(start, TextErr::Keyword));
+        }
+        let end = start + word.len();
+        if &self.text[start..end] != word || (end < self.text.len() && is(self.text[end], Class::Word)) {
+            return Err(self.error(start, TextErr::Keyword));
+        }
+        self.at = end;
+        Ok(())
+    }
+
+    /// `-` or nothing, then decimal digits; the magnitude, at most `limit`, and whether it is negative.
+    #[total]
+    fn integer(&mut self, signed: bool, limit: u64) -> Result<(bool, u64), TextError>
+        requires { 15 ≤ limit }
+        ensures { (n : _) → result ≡ Ok n → n.1 ≤ limit }
+    {
+        self.skip_spaces();
+        let start = self.at;
+        let neg = signed && self.has(start, b'-');
+        let from = if neg { start + 1 } else { start };
+        if from > self.text.len() {
+            return Err(self.error(from, TextErr::Number));
+        }
+        let end = span(self.text, from, Class::Digit);
+        if end == from {
+            return Err(self.error(from, TextErr::Number));
+        }
+        match value(self.text, from, end, 10, limit) {
+            Some(v) => {
+                self.at = end;
+                Ok((neg, v))
+            }
+            None => Err(self.error(start, TextErr::Range)),
+        }
+    }
+
+    #[total]
+    pub fn int_i64(&mut self) -> Result<i64, TextError> {
+        let start = self.at;
+        match self.integer(true, 9223372036854775808) {
+            Ok((true, m)) => Ok(if m == 9223372036854775808 { -9223372036854775807 - 1 } else { -(m as i64) }),
+            Ok((false, m)) => {
+                if m > 9223372036854775807 {
+                    self.at = start;
+                    self.skip_spaces();
+                    Err(self.error(self.at, TextErr::Range))
+                } else {
+                    Ok(m as i64)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[total]
+    pub fn uint_u64(&mut self) -> Result<u64, TextError> {
+        match self.integer(false, 18446744073709551615) {
+            Ok((_, m)) => Ok(m),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `0x` and 1 to 16 hex digits.
+    #[total]
+    pub fn hex_u64(&mut self) -> Result<u64, TextError> {
+        self.skip_spaces();
+        let start = self.at;
+        if !self.has(start, b'0') || !self.has(start + 1, b'x') {
+            return Err(self.error(start, TextErr::Hex));
+        }
+        let from = start + 2;
+        let end = span(self.text, from, Class::Hex);
+        if end == from {
+            return Err(self.error(from, TextErr::Hex));
+        }
+        match value(self.text, from, end, 16, 18446744073709551615) {
+            Some(v) => {
+                self.at = end;
+                Ok(v)
+            }
+            None => Err(self.error(start, TextErr::Range)),
+        }
+    }
+
+    /// `-` or nothing, digits, then `.` and 1 to 9 digits or nothing, at the cursor: whether it is negative, and
+    /// its magnitude in units of `2^-bits`, rounded half away from zero. The whole part is at most `whole_limit`.
+    #[total]
+    fn decimal(&mut self, bits: u32, whole_limit: u64) -> Result<(bool, u64), TextError>
+        requires { ((bits ≡ 16) × (whole_limit ≡ 32768)) ⊎ ((bits ≡ 32) × (whole_limit ≡ 2147483648)) }
+        ensures { (n : _) → result ≡ Ok n → n.1 ≤ (whole_limit + 1) * 2 ^ bits }
+    {
+        let start = self.at;
+        let neg = self.has(start, b'-');
+        let from = if neg { start + 1 } else { start };
+        if from > self.text.len() {
+            return Err(self.error(from, TextErr::Number));
+        }
+        let end = span(self.text, from, Class::Digit);
+        if end == from {
+            return Err(self.error(from, TextErr::Number));
+        }
+        let whole = match value(self.text, from, end, 10, whole_limit) {
+            Some(v) => v,
+            None => return Err(self.error(start, TextErr::Range)),
+        };
+        let one: u64 = 1 << bits;
+        if !self.has(end, b'.') {
+            self.at = end;
+            return Ok((neg, whole * one));
+        }
+        let frac_from = end + 1;
+        let frac_end = span(self.text, frac_from, Class::Digit);
+        let count = frac_end - frac_from;
+        if count == 0 {
+            return Err(self.error(frac_from, TextErr::Number));
+        }
+        if count > 9 {
+            return Err(self.error(frac_from + 9, TextErr::Digits));
+        }
+        let f = match value(self.text, frac_from, frac_end, 10, 999999999) {
+            Some(v) => v,
+            None => return Err(self.error(frac_from, TextErr::Digits)),
+        };
+        let p = pow10(count);
+        // The fraction is `f / p`, below 1, so this is at most `one`.
+        let part = (f * one * 2 + p) / (p * 2);
+        let part = if part > one { one } else { part };
+        self.at = frac_end;
+        Ok((neg, whole * one + part))
+    }
+
+    /// A decimal: `-` or nothing, digits, then `.` and 1 to 9 digits or nothing. Rounded to the nearest `Fx`,
+    /// halves away from zero.
+    #[total]
+    pub fn fx(&mut self) -> Result<Fx, TextError> {
+        self.skip_spaces();
+        self.fx_here()
+    }
+
+    #[total]
+    fn fx_here(&mut self) -> Result<Fx, TextError> {
+        let start = self.at;
+        match self.decimal(16, 32768) {
+            Ok((true, m)) => {
+                if m > 2147483648 {
+                    self.at = start;
+                    Err(self.error(start, TextErr::Range))
+                } else {
+                    Ok(Fx { raw: (-(m as i64)) as i32 })
+                }
+            }
+            Ok((false, m)) => {
+                if m > 2147483647 {
+                    self.at = start;
+                    Err(self.error(start, TextErr::Range))
+                } else {
+                    Ok(Fx { raw: m as i32 })
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A decimal, as `fx` reads one, rounded to the nearest `Fxw`.
+    #[total]
+    pub fn fxw(&mut self) -> Result<Fxw, TextError> {
+        self.skip_spaces();
+        let start = self.at;
+        match self.decimal(32, 2147483648) {
+            Ok((true, m)) => {
+                if m > 9223372036854775808 {
+                    self.at = start;
+                    Err(self.error(start, TextErr::Range))
+                } else if m == 9223372036854775808 {
+                    Ok(Fxw { raw: -9223372036854775807 - 1 })
+                } else {
+                    Ok(Fxw { raw: -(m as i64) })
+                }
+            }
+            Ok((false, m)) => {
+                if m > 9223372036854775807 {
+                    self.at = start;
+                    Err(self.error(start, TextErr::Range))
+                } else {
+                    Ok(Fxw { raw: m as i64 })
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A `"`-quoted string of at most 255 bytes, with the escapes `\"`, `\\` and `\n`.
+    #[total]
+    pub fn string(&mut self) -> Result<Vec<u8>, TextError> {
+        self.skip_spaces();
+        let start = self.at;
+        if !self.has(start, b'"') {
+            return Err(self.error(start, TextErr::Str));
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = start + 1;
+        while i < self.text.len() {
+            let c = self.text[i];
+            if c == b'"' {
+                self.at = i + 1;
+                return Ok(out);
+            }
+            if out.len() >= 255 {
+                return Err(self.error(i, TextErr::TooLong));
+            }
+            if c == b'\\' {
+                let e = if i + 1 < self.text.len() { self.text[i + 1] } else { 0 };
+                if e == b'"' || e == b'\\' {
+                    out.push(e);
+                } else if e == b'n' {
+                    out.push(b'\n');
+                } else {
+                    return Err(self.error(i, TextErr::Escape));
+                }
+                i += 2;
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        }
+        Err(self.error(start, TextErr::Unclosed))
+    }
+
+    /// `(x,y,z)`, with no spaces inside.
+    #[total]
+    pub fn vec3(&mut self) -> Result<(Fx, Fx, Fx), TextError> {
+        self.skip_spaces();
+        let x = match self.punct(b'(') { Ok(()) => match self.fx_here() { Ok(v) => v, Err(e) => return Err(e) }, Err(e) => return Err(e) };
+        let y = match self.punct(b',') { Ok(()) => match self.fx_here() { Ok(v) => v, Err(e) => return Err(e) }, Err(e) => return Err(e) };
+        let z = match self.punct(b',') { Ok(()) => match self.fx_here() { Ok(v) => v, Err(e) => return Err(e) }, Err(e) => return Err(e) };
+        match self.punct(b')') {
+            Ok(()) => Ok((x, y, z)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A quaternion, `(x,y,z,w)`, with no spaces inside.
+    #[total]
+    pub fn quat(&mut self) -> Result<(Fx, Fx, Fx, Fx), TextError> {
+        self.skip_spaces();
+        let x = match self.punct(b'(') { Ok(()) => match self.fx_here() { Ok(v) => v, Err(e) => return Err(e) }, Err(e) => return Err(e) };
+        let y = match self.punct(b',') { Ok(()) => match self.fx_here() { Ok(v) => v, Err(e) => return Err(e) }, Err(e) => return Err(e) };
+        let z = match self.punct(b',') { Ok(()) => match self.fx_here() { Ok(v) => v, Err(e) => return Err(e) }, Err(e) => return Err(e) };
+        let w = match self.punct(b',') { Ok(()) => match self.fx_here() { Ok(v) => v, Err(e) => return Err(e) }, Err(e) => return Err(e) };
+        match self.punct(b')') {
+            Ok(()) => Ok((x, y, z, w)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `key = value` or `key=value`: the key and the rest of the line, from the value on. The line is left at the
+    /// value, so one line can hold several, as in `pos=(0,2.5,-6) rot=(0,0,0,1)`.
+    #[total]
+    pub fn key_value(&mut self) -> Result<(&'a [u8], &'a [u8]), TextError> {
+        let key = match self.ident() {
+            Ok(k) => k,
+            Err(e) => return Err(e),
+        };
+        self.skip_spaces();
+        match self.punct(b'=') {
+            Ok(()) => {
+                self.skip_spaces();
+                let rest = if self.at <= self.text.len() { &self.text[self.at..] } else { &self.text[..0] };
+                Ok((key, rest))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Nothing but spaces is left.
+    #[total]
+    pub fn end(&mut self) -> Result<(), TextError> {
+        self.skip_spaces();
+        if self.at < self.text.len() {
+            Err(self.error(self.at, TextErr::End))
+        } else {
+            Ok(())
+        }
+    }
+}
