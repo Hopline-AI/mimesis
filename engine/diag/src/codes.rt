@@ -12,7 +12,10 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 14] = [
+pub static CODES: [Entry; 17] = [
+    Entry { code: *b"BUD001", severity: Some(Severity::Error), meaning: "budget exceeded" },
+    Entry { code: *b"BUD002", severity: Some(Severity::Warning), meaning: "budget unmeasured; an error when the budget is required" },
+    Entry { code: *b"BUD003", severity: Some(Severity::Info), meaning: "within budget" },
     Entry { code: *b"TRK001", severity: Some(Severity::Error), meaning: "syntax error" },
     Entry { code: *b"TRK002", severity: Some(Severity::Error), meaning: "unknown keyword or option" },
     Entry { code: *b"TRK003", severity: Some(Severity::Error), meaning: "missing track, start or segment statement" },

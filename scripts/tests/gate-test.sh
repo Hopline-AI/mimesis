@@ -26,6 +26,7 @@ export PATH="$tmp/bin:$PATH"
 
 out="$("$tmp/repo/scripts/gate.sh" 2>&1)" || fail "gate.sh failed without a toolchain"
 says 'skipped Rattle build'
+says '^no bench/budgets.toml yet: skipped the budget check$'
 if out="$(MIMESIS_REQUIRE_RATTLE=1 "$tmp/repo/scripts/gate.sh" 2>&1)"; then fail "gate.sh passed without the required toolchain"; fi
 says '^no Rattle toolchain found and MIMESIS_REQUIRE_RATTLE=1$'
 

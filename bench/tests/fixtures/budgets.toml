@@ -1,0 +1,23 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+schema = "mimesis-budgets/1"
+[[budget]]
+id = "gate.size"
+max = 100
+enforce = "gate"
+[[budget]]
+id = "gate.lines"
+max = 10
+enforce = "gate"
+[[budget]]
+id = "gate.required"
+max = 0
+enforce = "gate"
+required = true
+[[budget]]
+id = "bench.ms"
+max = 50
+enforce = "bench"
+[[budget]]
+id = "report.rss"
+enforce = "report"
