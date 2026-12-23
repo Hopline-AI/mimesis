@@ -31,6 +31,7 @@ Every correction becomes a deterministic check; prose is for judgement calls onl
 | Specs, decisions, `RATTLE_REV`, budgets and vendored skills change only in owner PRs | `diff-guard.sh` (`diff_guard.protected`) |
 | Specs keep their required headers and sections | `scripts/check-specs.sh` in the gate |
 | Diagnostic codes are sorted, unique and the same in `codes.txt`, `codes.rt` and `docs/diagnostics.md` | `scripts/check-diag.sh` in the gate |
+| Simulation crates use no `HashMap`, `HashSet` or `RandomState` | `scripts/check-sim-collections.sh` in the gate |
 | Issues follow the contract | `select.mjs --lint`; file them with `issue-create` |
 
 Exceptions go on the offending line: `guard: <reason> until <YYYY-MM-DD>`.
