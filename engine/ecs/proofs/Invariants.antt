@@ -1,0 +1,36 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ecs.crate.given use entity-impl-Entities-despawn-given, entity-impl-Entities-with_capacity-given
+from Rattle.ecs.specs use living
+from RattleGenerated.Prelude use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from native.List use get_or, length
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+-- The first `i` slots are made: dead, with `free` counting down from `cap - 1`.
+abbrev pub entity-impl-Entities-with_capacity {𝓁} : entity-impl-Entities-with_capacity-given {𝓁, _}
+entity-impl-Entities-with_capacity = record {
+  loop-i = λ now.
+    (now.i ≤ now.cap)
+    × (length now.gens ≡ now.i)
+    × (length now.alive ≡ now.i)
+    × (length now.free ≡ now.i)
+    × ((k : ℕ) → k < now.i → get_or now.alive k true ≡ false)
+    × ((k : ℕ) → k < now.i → get_or now.free k 0 ≡ now.cap - 1 - k)
+    × (living now.alive ≡ 0);
+  loop-i-measure = λ now. now.cap - now.i;
+}
+
+-- Every free index before `at` is above `e.index`.
+abbrev pub entity-impl-Entities-despawn {𝓁} : entity-impl-Entities-despawn-given {𝓁, _}
+entity-impl-Entities-despawn = record {
+  loop-at = λ now.
+    (now.self.old ≡ now.args.self.old)
+    × (now.at ≤ length now.self.old.free)
+    × ((k : ℕ) → k < now.at → now.e.index < get_or now.self.old.free k 0);
+  loop-at-measure = λ now. length now.self.free - now.at;
+}

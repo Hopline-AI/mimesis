@@ -1,0 +1,42 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- How `living` changes as slots are made, spawned and despawned.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.ecs.specs use living
+from native.List use get_or, length, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+pub living-nil : living [] ≡ 0
+unfolding living
+living-nil = refl
+
+-- A new dead slot at the end.
+pub living-snoc-false : (xs : List Bool) → living (xs ++ [ false ]) ≡ living xs
+unfolding living
+living-snoc-false [] = refl
+living-snoc-false (true ∷ xs) = ap suc (living-snoc-false xs)
+living-snoc-false (false ∷ xs) = living-snoc-false xs
+
+-- Spawning into a dead slot.
+pub living-set-true : (xs : List Bool) (i : ℕ) → i < length xs → get_or xs i true ≡ false
+    → living (set xs i true) ≡ suc (living xs)
+unfolding living
+living-set-true [] _ lt _ = absurd omega
+living-set-true (true ∷ xs) zero _ was = absurd (cc was)
+living-set-true (false ∷ xs) zero _ _ = refl
+living-set-true (true ∷ xs) (suc i) lt was = ap suc (living-set-true xs i omega was)
+living-set-true (false ∷ xs) (suc i) lt was = living-set-true xs i omega was
+
+-- Despawning a live slot.
+pub living-set-false : (xs : List Bool) (i : ℕ) → i < length xs → get_or xs i false ≡ true
+    → living xs ≡ suc (living (set xs i false))
+unfolding living
+living-set-false [] _ lt _ = absurd omega
+living-set-false (true ∷ xs) zero _ _ = refl
+living-set-false (false ∷ xs) zero _ was = absurd (cc was)
+living-set-false (true ∷ xs) (suc i) lt was = ap suc (living-set-false xs i omega was)
+living-set-false (false ∷ xs) (suc i) lt was = living-set-false xs i omega was
