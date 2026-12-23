@@ -8,6 +8,8 @@ from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌≤◌
 from RattleIntegers.Integer use floor_div, negsuc, neg_ℤ, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
+from Rattle.fixed.types use vec-Vec2, vec-Vec3, vec-Vec4
+from RattleGenerated.Prelude use None, Option, Some, ⊤
 
 -- An `i32`: the raw values an `Fx` can hold.
 abbrev pub InFx : ℤ → Type 0
@@ -55,3 +57,42 @@ IsISqrt n r = (r * r ≤ n) × (n < suc r * suc r)
 -- The same for raw values.
 abbrev pub IsZSqrt : ℤ → ℤ → Type 0
 IsZSqrt n r = (pos 0 ≤ℤ r) × (r *ℤ r ≤ℤ n) × (n <ℤ (r +ℤ pos 1) *ℤ (r +ℤ pos 1))
+
+-- A component within WORLD_HALF, 16,384 m, of the origin: `|x| ≤ 2^30`. Two such can be multiplied, and three
+-- products summed, with no overflow.
+abbrev pub InWorldPart : ℤ → Type 0
+InWorldPart x = (pos 0 -ℤ pos 1073741824) ≤ℤ x × x ≤ℤ pos 1073741824
+
+abbrev pub InWorld2 : vec-Vec2 → Type 0
+InWorld2 v = InWorldPart v.x.raw × InWorldPart v.y.raw
+
+abbrev pub InWorld : vec-Vec3 → Type 0
+InWorld v = InWorldPart v.x.raw × InWorldPart v.y.raw × InWorldPart v.z.raw
+
+abbrev pub InWorld4 : vec-Vec4 → Type 0
+InWorld4 v = InWorldPart v.x.raw × InWorldPart v.y.raw × InWorldPart v.z.raw × InWorldPart v.w.raw
+
+-- A raw value in `[-ONE, ONE]`.
+abbrev pub InUnit : ℤ → Type 0
+InUnit x = (pos 0 -ℤ pos 65536) ≤ℤ x × x ≤ℤ pos 65536
+
+-- A normalized vector, if there is one, has every component in `[-ONE, ONE]`.
+abbrev pub Unit2 : Option vec-Vec2 → Type 0
+Unit2 None = ⊤
+Unit2 (Some v) = InUnit v.x.raw × InUnit v.y.raw
+
+abbrev pub Unit3 : Option vec-Vec3 → Type 0
+Unit3 None = ⊤
+Unit3 (Some v) = InUnit v.x.raw × InUnit v.y.raw × InUnit v.z.raw
+
+-- A cross product's component: `a·b - c·d` rounded once, as `mul_q16` rounds.
+abbrev pub cross_part : ℤ → ℤ → ℤ → ℤ → ℤ
+cross_part a b c d = round_q16 (a *ℤ b -ℤ c *ℤ d)
+
+-- The root `len` of a squared length `s > 0`, taken 16 bits finer below `2^32`, and the scale that turns a
+-- component into a raw unit component.
+abbrev pub UnitLength : ℕ → ℕ → ℕ → Type 0
+UnitLength s len scale =
+    (0 < s) × (len < 4294967296)
+    × (((s < 4294967296) × (scale ≡ 4294967296) × IsISqrt (s * 4294967296) len)
+       ⊎ ((4294967296 ≤ s) × (scale ≡ 65536) × IsISqrt s len))

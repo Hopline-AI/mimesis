@@ -4,6 +4,20 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use ℕ, ◌*◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from Rattle.fixed.crate.needs use vec-unit_part-prove-goal
+from Rattle.fixed.crate.proofs.Roots use unit_bound
+from RattleIntegers.Proofs.Integer use integers
+from std.Path use ◌≡◌
+
+pub mod Roots
 
 pub ruleset default_tactic = (signed)
+
+-- A component is at most the length, so it scales to at most ONE.
+pub vec-unit_part-prove {𝓁} : vec-unit_part-prove-goal {𝓁}
+vec-unit_part-prove known =
+    let small : known.magnitude-m.result * known.magnitude-m.result ≤ known.args.s =
+        grind (integers, known.magnitude-m.ensures.value, known.requires.0) in
+    rw known.q.is (unit_bound known.magnitude-m.result known.args.s known.args.len known.args.scale small known.requires.1)

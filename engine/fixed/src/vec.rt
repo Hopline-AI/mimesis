@@ -1,0 +1,490 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Fixed-point vectors. A vector is in the world when every component is within `WORLD_HALF` (16,384 m, raw
+//! `2^30`) of the origin: its components can then be multiplied, and three products summed, with no overflow, which
+//! is what lets callers prove `dot`, `cross` and `length` safe from their own range invariants.
+
+use crate::fx::Fx;
+use crate::sqrt::isqrt_u64;
+use crate::wide::Fxw;
+
+/// Half the side of the world, in metres.
+pub const WORLD_HALF: i32 = 16384;
+
+/// A point or offset in a plane, such as track space.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Vec2 {
+    pub x: Fx,
+    pub y: Fx,
+}
+
+/// A point or direction in world space: right-handed, +Y up, -Z forward.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Vec3 {
+    pub x: Fx,
+    pub y: Fx,
+    pub z: Fx,
+}
+
+/// Four components, such as a matrix column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Vec4 {
+    pub x: Fx,
+    pub y: Fx,
+    pub z: Fx,
+    pub w: Fx,
+}
+
+impl Vec2 {
+    pub const ZERO: Vec2 = Vec2 { x: Fx::ZERO, y: Fx::ZERO };
+    pub const X: Vec2 = Vec2 { x: Fx::ONE, y: Fx::ZERO };
+    pub const Y: Vec2 = Vec2 { x: Fx::ZERO, y: Fx::ONE };
+
+    #[total]
+    pub fn new(x: Fx, y: Fx) -> Vec2
+        ensures { (result.x ≡ x) × (result.y ≡ y) }
+    {
+        Vec2 { x, y }
+    }
+
+    #[total]
+    pub fn add(self, o: Vec2) -> Vec2
+        requires { specs.InFx (self.x.raw +ℤ o.x.raw) × specs.InFx (self.y.raw +ℤ o.y.raw) }
+        ensures { (result.x.raw ≡ self.x.raw +ℤ o.x.raw) × (result.y.raw ≡ self.y.raw +ℤ o.y.raw) }
+    {
+        Vec2 { x: self.x.add(o.x), y: self.y.add(o.y) }
+    }
+
+    #[total]
+    pub fn sub(self, o: Vec2) -> Vec2
+        requires { specs.InFx (self.x.raw -ℤ o.x.raw) × specs.InFx (self.y.raw -ℤ o.y.raw) }
+        ensures { (result.x.raw ≡ self.x.raw -ℤ o.x.raw) × (result.y.raw ≡ self.y.raw -ℤ o.y.raw) }
+    {
+        Vec2 { x: self.x.sub(o.x), y: self.y.sub(o.y) }
+    }
+
+    #[total]
+    pub fn add_sat(self, o: Vec2) -> Vec2
+        ensures { specs.Saturated (self.x.raw +ℤ o.x.raw) result.x.raw × specs.Saturated (self.y.raw +ℤ o.y.raw) result.y.raw }
+    {
+        Vec2 { x: self.x.add_sat(o.x), y: self.y.add_sat(o.y) }
+    }
+
+    #[total]
+    pub fn sub_sat(self, o: Vec2) -> Vec2
+        ensures { specs.Saturated (self.x.raw -ℤ o.x.raw) result.x.raw × specs.Saturated (self.y.raw -ℤ o.y.raw) result.y.raw }
+    {
+        Vec2 { x: self.x.sub_sat(o.x), y: self.y.sub_sat(o.y) }
+    }
+
+    #[total]
+    pub fn scale(self, k: Fx) -> Vec2
+        requires { specs.InFx (specs.mul_q16 self.x.raw k.raw) × specs.InFx (specs.mul_q16 self.y.raw k.raw) }
+        ensures { (result.x.raw ≡ specs.mul_q16 self.x.raw k.raw) × (result.y.raw ≡ specs.mul_q16 self.y.raw k.raw) }
+    {
+        Vec2 { x: self.x.mul(k), y: self.y.mul(k) }
+    }
+
+    /// The exact dot product.
+    #[total]
+    pub fn dot(self, o: Vec2) -> Fxw
+        requires { specs.InWorld2 self × specs.InWorld2 o }
+        ensures { result.raw ≡ self.x.raw *ℤ o.x.raw +ℤ self.y.raw *ℤ o.y.raw }
+    {
+        Fxw { raw: product(self.x, o.x) + product(self.y, o.y) }
+    }
+
+    /// The vector turned a quarter turn counter-clockwise, `(-y, x)`.
+    #[total]
+    pub fn perp(self) -> Vec2
+        requires { self.y.raw ≢ pos 0 -ℤ pos 2147483648 }
+        ensures { (result.x.raw ≡ pos 0 -ℤ self.y.raw) × (result.y.raw ≡ self.x.raw) }
+    {
+        Vec2 { x: self.y.neg(), y: self.x }
+    }
+
+    /// The exact squared length, as the raw value of an `Fxw`.
+    #[total]
+    pub fn length_sq(self) -> u64
+        ensures { pos result ≡ self.x.raw *ℤ self.x.raw +ℤ self.y.raw *ℤ self.y.raw }
+    {
+        square(self.x) + square(self.y)
+    }
+
+    /// The length, rounded down.
+    #[total]
+    pub fn length(self) -> Fx
+        requires { specs.InWorld2 self }
+        ensures { specs.IsZSqrt (self.x.raw *ℤ self.x.raw +ℤ self.y.raw *ℤ self.y.raw) result.raw }
+    {
+        Fx { raw: isqrt_u64(self.length_sq()) as i32 }
+    }
+
+    /// The vector scaled to length `ONE`, or `None` for the zero vector.
+    #[total]
+    pub fn normalize(self) -> Option<Vec2>
+        ensures { specs.Unit2 result }
+        ensures { result ≡ None → (self.x.raw ≡ pos 0) × (self.y.raw ≡ pos 0) }
+    {
+        let s = self.length_sq();
+        if s == 0 {
+            return None;
+        }
+        let (len, scale) = unit_length(s);
+        Some(Vec2 { x: unit_part(self.x, s, len, scale), y: unit_part(self.y, s, len, scale) })
+    }
+
+    #[total]
+    pub fn lerp(a: Vec2, b: Vec2, t: Fx) -> Vec2
+        requires { pos 0 ≤ℤ t.raw × t.raw ≤ℤ pos 65536 }
+        ensures { specs.Between a.x.raw b.x.raw result.x.raw × specs.Between a.y.raw b.y.raw result.y.raw }
+    {
+        Vec2 { x: Fx::lerp(a.x, b.x, t), y: Fx::lerp(a.y, b.y, t) }
+    }
+
+    #[total]
+    pub fn in_world(self) -> bool
+        ensures { result ≡ true ↔ specs.InWorld2 self }
+    {
+        in_world(self.x) && in_world(self.y)
+    }
+}
+
+impl Vec3 {
+    pub const ZERO: Vec3 = Vec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO };
+    pub const X: Vec3 = Vec3 { x: Fx::ONE, y: Fx::ZERO, z: Fx::ZERO };
+    pub const Y: Vec3 = Vec3 { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO };
+    pub const Z: Vec3 = Vec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ONE };
+
+    #[total]
+    pub fn new(x: Fx, y: Fx, z: Fx) -> Vec3
+        ensures { (result.x ≡ x) × (result.y ≡ y) × (result.z ≡ z) }
+    {
+        Vec3 { x, y, z }
+    }
+
+    #[total]
+    pub fn add(self, o: Vec3) -> Vec3
+        requires {
+            specs.InFx (self.x.raw +ℤ o.x.raw) × specs.InFx (self.y.raw +ℤ o.y.raw) × specs.InFx (self.z.raw +ℤ o.z.raw)
+        }
+        ensures {
+            (result.x.raw ≡ self.x.raw +ℤ o.x.raw) × (result.y.raw ≡ self.y.raw +ℤ o.y.raw)
+            × (result.z.raw ≡ self.z.raw +ℤ o.z.raw)
+        }
+    {
+        Vec3 { x: self.x.add(o.x), y: self.y.add(o.y), z: self.z.add(o.z) }
+    }
+
+    #[total]
+    pub fn sub(self, o: Vec3) -> Vec3
+        requires {
+            specs.InFx (self.x.raw -ℤ o.x.raw) × specs.InFx (self.y.raw -ℤ o.y.raw) × specs.InFx (self.z.raw -ℤ o.z.raw)
+        }
+        ensures {
+            (result.x.raw ≡ self.x.raw -ℤ o.x.raw) × (result.y.raw ≡ self.y.raw -ℤ o.y.raw)
+            × (result.z.raw ≡ self.z.raw -ℤ o.z.raw)
+        }
+    {
+        Vec3 { x: self.x.sub(o.x), y: self.y.sub(o.y), z: self.z.sub(o.z) }
+    }
+
+    #[total]
+    pub fn add_sat(self, o: Vec3) -> Vec3
+        ensures {
+            specs.Saturated (self.x.raw +ℤ o.x.raw) result.x.raw × specs.Saturated (self.y.raw +ℤ o.y.raw) result.y.raw
+            × specs.Saturated (self.z.raw +ℤ o.z.raw) result.z.raw
+        }
+    {
+        Vec3 { x: self.x.add_sat(o.x), y: self.y.add_sat(o.y), z: self.z.add_sat(o.z) }
+    }
+
+    #[total]
+    pub fn sub_sat(self, o: Vec3) -> Vec3
+        ensures {
+            specs.Saturated (self.x.raw -ℤ o.x.raw) result.x.raw × specs.Saturated (self.y.raw -ℤ o.y.raw) result.y.raw
+            × specs.Saturated (self.z.raw -ℤ o.z.raw) result.z.raw
+        }
+    {
+        Vec3 { x: self.x.sub_sat(o.x), y: self.y.sub_sat(o.y), z: self.z.sub_sat(o.z) }
+    }
+
+    #[total]
+    pub fn scale(self, k: Fx) -> Vec3
+        requires {
+            specs.InFx (specs.mul_q16 self.x.raw k.raw) × specs.InFx (specs.mul_q16 self.y.raw k.raw)
+            × specs.InFx (specs.mul_q16 self.z.raw k.raw)
+        }
+        ensures {
+            (result.x.raw ≡ specs.mul_q16 self.x.raw k.raw) × (result.y.raw ≡ specs.mul_q16 self.y.raw k.raw)
+            × (result.z.raw ≡ specs.mul_q16 self.z.raw k.raw)
+        }
+    {
+        Vec3 { x: self.x.mul(k), y: self.y.mul(k), z: self.z.mul(k) }
+    }
+
+    /// The exact dot product.
+    #[total]
+    pub fn dot(self, o: Vec3) -> Fxw
+        requires { specs.InWorld self × specs.InWorld o }
+        ensures { result.raw ≡ self.x.raw *ℤ o.x.raw +ℤ self.y.raw *ℤ o.y.raw +ℤ self.z.raw *ℤ o.z.raw }
+    {
+        Fxw { raw: product(self.x, o.x) + product(self.y, o.y) + product(self.z, o.z) }
+    }
+
+    /// The cross product. Each component rounds the exact difference of two products once, as `Fx::mul` does.
+    #[total]
+    pub fn cross(self, o: Vec3) -> Vec3
+        requires { specs.InWorld self × specs.InWorld o }
+        requires {
+            specs.InFx (specs.cross_part self.y.raw o.z.raw self.z.raw o.y.raw)
+            × specs.InFx (specs.cross_part self.z.raw o.x.raw self.x.raw o.z.raw)
+            × specs.InFx (specs.cross_part self.x.raw o.y.raw self.y.raw o.x.raw)
+        }
+        ensures {
+            (result.x.raw ≡ specs.cross_part self.y.raw o.z.raw self.z.raw o.y.raw)
+            × (result.y.raw ≡ specs.cross_part self.z.raw o.x.raw self.x.raw o.z.raw)
+            × (result.z.raw ≡ specs.cross_part self.x.raw o.y.raw self.y.raw o.x.raw)
+        }
+    {
+        Vec3 {
+            x: cross_part(self.y, o.z, self.z, o.y),
+            y: cross_part(self.z, o.x, self.x, o.z),
+            z: cross_part(self.x, o.y, self.y, o.x),
+        }
+    }
+
+    /// The exact squared length, as the raw value of an `Fxw`.
+    #[total]
+    pub fn length_sq(self) -> u64
+        ensures { pos result ≡ self.x.raw *ℤ self.x.raw +ℤ self.y.raw *ℤ self.y.raw +ℤ self.z.raw *ℤ self.z.raw }
+    {
+        square(self.x) + square(self.y) + square(self.z)
+    }
+
+    /// The length, rounded down.
+    #[total]
+    pub fn length(self) -> Fx
+        requires { specs.InWorld self }
+        ensures {
+            specs.IsZSqrt (self.x.raw *ℤ self.x.raw +ℤ self.y.raw *ℤ self.y.raw +ℤ self.z.raw *ℤ self.z.raw) result.raw
+        }
+    {
+        Fx { raw: isqrt_u64(self.length_sq()) as i32 }
+    }
+
+    /// The vector scaled to length `ONE`, or `None` for the zero vector.
+    #[total]
+    pub fn normalize(self) -> Option<Vec3>
+        ensures { specs.Unit3 result }
+        ensures { result ≡ None → (self.x.raw ≡ pos 0) × (self.y.raw ≡ pos 0) × (self.z.raw ≡ pos 0) }
+    {
+        let s = self.length_sq();
+        if s == 0 {
+            return None;
+        }
+        let (len, scale) = unit_length(s);
+        Some(Vec3 {
+            x: unit_part(self.x, s, len, scale),
+            y: unit_part(self.y, s, len, scale),
+            z: unit_part(self.z, s, len, scale),
+        })
+    }
+
+    #[total]
+    pub fn lerp(a: Vec3, b: Vec3, t: Fx) -> Vec3
+        requires { pos 0 ≤ℤ t.raw × t.raw ≤ℤ pos 65536 }
+        ensures {
+            specs.Between a.x.raw b.x.raw result.x.raw × specs.Between a.y.raw b.y.raw result.y.raw
+            × specs.Between a.z.raw b.z.raw result.z.raw
+        }
+    {
+        Vec3 { x: Fx::lerp(a.x, b.x, t), y: Fx::lerp(a.y, b.y, t), z: Fx::lerp(a.z, b.z, t) }
+    }
+
+    #[total]
+    pub fn in_world(self) -> bool
+        ensures { result ≡ true ↔ specs.InWorld self }
+    {
+        in_world(self.x) && in_world(self.y) && in_world(self.z)
+    }
+}
+
+impl Vec4 {
+    pub const ZERO: Vec4 = Vec4 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO, w: Fx::ZERO };
+
+    #[total]
+    pub fn new(x: Fx, y: Fx, z: Fx, w: Fx) -> Vec4
+        ensures { (result.x ≡ x) × (result.y ≡ y) × (result.z ≡ z) × (result.w ≡ w) }
+    {
+        Vec4 { x, y, z, w }
+    }
+
+    #[total]
+    pub fn add(self, o: Vec4) -> Vec4
+        requires {
+            specs.InFx (self.x.raw +ℤ o.x.raw) × specs.InFx (self.y.raw +ℤ o.y.raw) × specs.InFx (self.z.raw +ℤ o.z.raw)
+            × specs.InFx (self.w.raw +ℤ o.w.raw)
+        }
+        ensures {
+            (result.x.raw ≡ self.x.raw +ℤ o.x.raw) × (result.y.raw ≡ self.y.raw +ℤ o.y.raw)
+            × (result.z.raw ≡ self.z.raw +ℤ o.z.raw) × (result.w.raw ≡ self.w.raw +ℤ o.w.raw)
+        }
+    {
+        Vec4 { x: self.x.add(o.x), y: self.y.add(o.y), z: self.z.add(o.z), w: self.w.add(o.w) }
+    }
+
+    #[total]
+    pub fn sub(self, o: Vec4) -> Vec4
+        requires {
+            specs.InFx (self.x.raw -ℤ o.x.raw) × specs.InFx (self.y.raw -ℤ o.y.raw) × specs.InFx (self.z.raw -ℤ o.z.raw)
+            × specs.InFx (self.w.raw -ℤ o.w.raw)
+        }
+        ensures {
+            (result.x.raw ≡ self.x.raw -ℤ o.x.raw) × (result.y.raw ≡ self.y.raw -ℤ o.y.raw)
+            × (result.z.raw ≡ self.z.raw -ℤ o.z.raw) × (result.w.raw ≡ self.w.raw -ℤ o.w.raw)
+        }
+    {
+        Vec4 { x: self.x.sub(o.x), y: self.y.sub(o.y), z: self.z.sub(o.z), w: self.w.sub(o.w) }
+    }
+
+    #[total]
+    pub fn add_sat(self, o: Vec4) -> Vec4
+        ensures {
+            specs.Saturated (self.x.raw +ℤ o.x.raw) result.x.raw × specs.Saturated (self.y.raw +ℤ o.y.raw) result.y.raw
+            × specs.Saturated (self.z.raw +ℤ o.z.raw) result.z.raw × specs.Saturated (self.w.raw +ℤ o.w.raw) result.w.raw
+        }
+    {
+        Vec4 { x: self.x.add_sat(o.x), y: self.y.add_sat(o.y), z: self.z.add_sat(o.z), w: self.w.add_sat(o.w) }
+    }
+
+    #[total]
+    pub fn sub_sat(self, o: Vec4) -> Vec4
+        ensures {
+            specs.Saturated (self.x.raw -ℤ o.x.raw) result.x.raw × specs.Saturated (self.y.raw -ℤ o.y.raw) result.y.raw
+            × specs.Saturated (self.z.raw -ℤ o.z.raw) result.z.raw × specs.Saturated (self.w.raw -ℤ o.w.raw) result.w.raw
+        }
+    {
+        Vec4 { x: self.x.sub_sat(o.x), y: self.y.sub_sat(o.y), z: self.z.sub_sat(o.z), w: self.w.sub_sat(o.w) }
+    }
+
+    #[total]
+    pub fn scale(self, k: Fx) -> Vec4
+        requires {
+            specs.InFx (specs.mul_q16 self.x.raw k.raw) × specs.InFx (specs.mul_q16 self.y.raw k.raw)
+            × specs.InFx (specs.mul_q16 self.z.raw k.raw) × specs.InFx (specs.mul_q16 self.w.raw k.raw)
+        }
+        ensures {
+            (result.x.raw ≡ specs.mul_q16 self.x.raw k.raw) × (result.y.raw ≡ specs.mul_q16 self.y.raw k.raw)
+            × (result.z.raw ≡ specs.mul_q16 self.z.raw k.raw) × (result.w.raw ≡ specs.mul_q16 self.w.raw k.raw)
+        }
+    {
+        Vec4 { x: self.x.mul(k), y: self.y.mul(k), z: self.z.mul(k), w: self.w.mul(k) }
+    }
+
+    /// The exact dot product.
+    #[total]
+    pub fn dot(self, o: Vec4) -> Fxw
+        requires { specs.InWorld4 self × specs.InWorld4 o }
+        ensures {
+            result.raw ≡ self.x.raw *ℤ o.x.raw +ℤ self.y.raw *ℤ o.y.raw +ℤ self.z.raw *ℤ o.z.raw +ℤ self.w.raw *ℤ o.w.raw
+        }
+    {
+        Fxw { raw: product(self.x, o.x) + product(self.y, o.y) + product(self.z, o.z) + product(self.w, o.w) }
+    }
+
+    #[total]
+    pub fn lerp(a: Vec4, b: Vec4, t: Fx) -> Vec4
+        requires { pos 0 ≤ℤ t.raw × t.raw ≤ℤ pos 65536 }
+        ensures {
+            specs.Between a.x.raw b.x.raw result.x.raw × specs.Between a.y.raw b.y.raw result.y.raw
+            × specs.Between a.z.raw b.z.raw result.z.raw × specs.Between a.w.raw b.w.raw result.w.raw
+        }
+    {
+        Vec4 { x: Fx::lerp(a.x, b.x, t), y: Fx::lerp(a.y, b.y, t), z: Fx::lerp(a.z, b.z, t), w: Fx::lerp(a.w, b.w, t) }
+    }
+
+    #[total]
+    pub fn in_world(self) -> bool
+        ensures { result ≡ true ↔ specs.InWorld4 self }
+    {
+        in_world(self.x) && in_world(self.y) && in_world(self.z) && in_world(self.w)
+    }
+}
+
+#[total]
+fn in_world(c: Fx) -> bool
+    ensures { result ≡ true ↔ specs.InWorldPart c.raw }
+{
+    c.raw >= -1073741824 && c.raw <= 1073741824
+}
+
+/// The exact product of two components in the world, at most `2^60` either way.
+#[total]
+fn product(a: Fx, b: Fx) -> i64
+    requires { specs.InWorldPart a.raw × specs.InWorldPart b.raw }
+    ensures { result ≡ a.raw *ℤ b.raw }
+    ensures { (pos 0 -ℤ pos 1152921504606846976) ≤ℤ result × result ≤ℤ pos 1152921504606846976 }
+{
+    a.raw as i64 * b.raw as i64
+}
+
+/// `|c|`.
+#[total]
+fn magnitude(c: Fx) -> u64
+    ensures { pos (result * result) ≡ c.raw *ℤ c.raw }
+    ensures { pos 0 ≤ℤ c.raw → pos result ≡ c.raw }
+    ensures { c.raw <ℤ pos 0 → pos result ≡ pos 0 -ℤ c.raw }
+    ensures { result ≤ 2147483648 }
+{
+    if c.raw < 0 { (-(c.raw as i64)) as u64 } else { c.raw as u64 }
+}
+
+/// `c.raw²`, which is at most `2^62`.
+#[total]
+fn square(c: Fx) -> u64
+    ensures { pos result ≡ c.raw *ℤ c.raw }
+    ensures { result ≤ 4611686018427387904 }
+{
+    let m = magnitude(c);
+    m * m
+}
+
+/// `a·b - c·d`, rounded once as `Fx::mul` rounds.
+#[total]
+fn cross_part(a: Fx, b: Fx, c: Fx, d: Fx) -> Fx
+    requires { specs.InWorldPart a.raw × specs.InWorldPart b.raw × specs.InWorldPart c.raw × specs.InWorldPart d.raw }
+    requires { specs.InFx (specs.cross_part a.raw b.raw c.raw d.raw) }
+    ensures { result.raw ≡ specs.cross_part a.raw b.raw c.raw d.raw }
+{
+    Fx { raw: ((a.raw as i64 * b.raw as i64 - c.raw as i64 * d.raw as i64 + 32768) >> 16) as i32 }
+}
+
+/// The root of a squared length `s > 0`, and the scale that makes `c · scale / root` the raw value of a unit
+/// vector's component. Below `2^32` the root of `s` has fewer than 16 bits, so it is taken of `s · 2^32` instead, 16
+/// bits finer. Either way the root is at least `2^16`, so a component is off by at most 2 raw units.
+#[total]
+fn unit_length(s: u64) -> (u64, u64)
+    requires { 0 < s }
+    ensures { specs.UnitLength s result.0 result.1 }
+{
+    if s < 4294967296 {
+        (isqrt_u64(s * 4294967296), 4294967296)
+    } else {
+        (isqrt_u64(s), 65536)
+    }
+}
+
+/// `c · scale / len`, rounded toward zero, for the `len` and `scale` that `unit_length` gave for `s ≥ c²`.
+#[total]
+fn unit_part(c: Fx, s: u64, len: u64, scale: u64) -> Fx
+    requires { c.raw *ℤ c.raw ≤ℤ pos s × specs.UnitLength s len scale }
+    ensures { specs.InUnit result.raw }
+{
+    let m = magnitude(c);
+    let q = m * scale / len;
+    // |c| is at most the root, so the quotient is at most ONE (proofs/Lib.antt, unit_bound).
+    prove! { q ≤ 65536 };
+    if c.raw < 0 { Fx { raw: -(q as i32) } } else { Fx { raw: q as i32 } }
+}

@@ -6,6 +6,7 @@
 
 use super::*;
 
+mod length_ref;
 mod sqrt_ref;
 
 const CASES: u32 = 10000;
@@ -29,6 +30,12 @@ impl Cases {
     /// Any `i32`.
     fn any(&mut self) -> i32 {
         ((self.next() >> 32) as i64 - 2147483648) as i32
+    }
+
+    /// Any `i32` shifted right by 0 to 31 bits, so that small values are as common as large ones.
+    fn scaled(&mut self) -> i32 {
+        let shift = (self.next() % 32) as u32;
+        self.any() >> shift
     }
 
     /// An `i32` in `[-2^23, 2^23)`, so that a product of two fits `Fx` after the shift.
@@ -205,4 +212,75 @@ fn wide_sums_and_narrowing() {
     // 0.5 and -0.5 raw units round up.
     assert!(Fxw { raw: 32768 }.to_fx().raw == 1 && Fxw { raw: -32768 }.to_fx().raw == 0);
     assert!(Fx::from_int(9).sqrt().raw == 196608 && Fx::from_int(2).mul_wide(Fx::from_int(8)).sqrt().raw == 262144);
+}
+
+/// `(ONE - 4 EPS)²` and `(ONE + 4 EPS)²`: the bounds on a normalized vector's exact squared length.
+const UNIT_SQ_LOW: u64 = 65532 * 65532;
+const UNIT_SQ_HIGH: u64 = 65540 * 65540;
+
+#[test]
+fn normalize_gives_length_one_at_every_scale() {
+    let mut cases = Cases { state: 0x94d049bb133111eb };
+    let mut n = 0;
+    while n < CASES {
+        let v = Vec3 { x: Fx { raw: cases.scaled() }, y: Fx { raw: cases.scaled() }, z: Fx { raw: cases.scaled() } };
+        match v.normalize() {
+            Some(u) => assert!(u.length_sq() >= UNIT_SQ_LOW && u.length_sq() <= UNIT_SQ_HIGH),
+            None => assert!(v.x.raw == 0 && v.y.raw == 0 && v.z.raw == 0),
+        }
+        let w = Vec2 { x: Fx { raw: cases.scaled() }, y: Fx { raw: cases.scaled() } };
+        match w.normalize() {
+            Some(u) => assert!(u.length_sq() >= UNIT_SQ_LOW && u.length_sq() <= UNIT_SQ_HIGH),
+            None => assert!(w.x.raw == 0 && w.y.raw == 0),
+        }
+        n += 1;
+    }
+}
+
+#[test]
+fn normalize_handles_the_smallest_and_largest_vectors() {
+    assert!(Vec3::ZERO.normalize().is_none() && Vec2::ZERO.normalize().is_none());
+    let tiny = Vec3 { x: Fx::EPS, y: Fx::EPS, z: Fx::ZERO }.normalize().unwrap();
+    assert!(tiny.x.raw == tiny.y.raw && tiny.length_sq() >= UNIT_SQ_LOW && tiny.length_sq() <= UNIT_SQ_HIGH);
+    let huge = Vec3 { x: Fx::MIN, y: Fx::MIN, z: Fx::MIN }.normalize().unwrap();
+    assert!(huge.x.raw == huge.z.raw && huge.length_sq() >= UNIT_SQ_LOW && huge.length_sq() <= UNIT_SQ_HIGH);
+    assert!(Vec3 { x: Fx::ZERO, y: Fx::from_int(-5), z: Fx::ZERO }.normalize().unwrap().y.raw == -65536);
+}
+
+#[test]
+fn length_is_within_one_of_f64() {
+    for &(x, y, z, expected) in &length_ref::LENGTHS {
+        let v = Vec3 { x: Fx { raw: x }, y: Fx { raw: y }, z: Fx { raw: z } };
+        assert!(v.in_world());
+        let got = v.length().raw as i64;
+        assert!(got - 1 <= expected && expected <= got + 1);
+    }
+}
+
+#[test]
+fn products_and_turns() {
+    assert!(Vec3::X.cross(Vec3::Y).z.raw == 65536 && Vec3::Y.cross(Vec3::X).z.raw == -65536);
+    assert!(Vec3::Y.cross(Vec3::Z).x.raw == 65536 && Vec3::Z.cross(Vec3::X).y.raw == 65536);
+    let (a, b) = (Vec3::new(Fx::from_int(1), Fx::from_int(2), Fx::from_int(3)), Vec3::new(Fx::from_int(4), Fx::from_int(-5), Fx::from_int(6)));
+    // 4 - 10 + 18 = 12, exact in Q32.32.
+    assert!(a.dot(b).raw == 12 * 4294967296);
+    let c = a.cross(b);
+    assert!(c.x.raw == 27 * 65536 && c.y.raw == 6 * 65536 && c.z.raw == -13 * 65536);
+    assert!(Vec2::X.perp().y.raw == 65536 && Vec2::X.perp().x.raw == 0 && Vec2::X.dot(Vec2::Y).raw == 0);
+    let p = Vec4::new(Fx::ONE, Fx::ONE, Fx::ONE, Fx::ONE);
+    assert!(p.dot(p).raw == 4 * 4294967296 && p.add(p).w.raw == 131072 && p.sub(p).x.raw == 0);
+    assert!(Vec3::new(Fx::from_int(3), Fx::from_int(4), Fx::ZERO).length().raw == 5 * 65536);
+}
+
+#[test]
+fn world_bounds_and_blends() {
+    let edge = Fx { raw: 1073741824 };
+    let past = Fx { raw: 1073741825 };
+    assert!(Vec3::new(edge, edge.neg(), edge).in_world() && !Vec3::new(edge, past, Fx::ZERO).in_world());
+    assert!(Vec2::new(past.neg(), Fx::ZERO).in_world() == false && Vec4::new(edge, edge, edge, edge).in_world());
+    let (a, b) = (Vec3::new(Fx::ZERO, Fx::from_int(-2), Fx::MAX), Vec3::new(Fx::from_int(2), Fx::from_int(2), Fx::MIN));
+    let m = Vec3::lerp(a, b, Fx::HALF);
+    assert!(m.x.raw == 65536 && m.y.raw == 0 && m.z.raw == 0);
+    assert!(Vec3::new(Fx::MAX, Fx::MIN, Fx::ONE).add_sat(Vec3::new(Fx::ONE, Fx::from_int(-1), Fx::ONE)).y.raw == Fx::MIN.raw);
+    assert!(Vec3::X.scale(Fx::from_int(-3)).x.raw == -196608 && Vec2::Y.sub_sat(Vec2::Y).y.raw == 0);
 }
