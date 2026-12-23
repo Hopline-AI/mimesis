@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The build proves the invariants of `Entities` and `SparseSet`. These tests check that their contracts mean what the
-//! docs say: stale handles are caught, spawning reuses the lowest free slot, and a sparse set holds what a map would.
+//! docs say: stale handles are caught, spawning reuses the lowest free slot, a sparse set holds what a map would, and
+//! an event is read in the tick after it is sent.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -283,4 +284,47 @@ fn replacing_capacity_stale_handles_and_clear() {
     assert!(is_ok(set.insert(e(3), 30)) && is_ok(set.insert(e(0), 0)) && order(&set, &[3, 0]));
     let mut none: SparseSet<u32> = SparseSet::with_capacity(0, 0).unwrap();
     assert!(is_error(none.insert(e(0), 0), EcsError::Stale) && none.len() == 0);
+}
+
+fn same(a: &[u32], b: &[u32]) -> bool {
+    a == b
+}
+
+#[test]
+fn an_event_is_read_in_the_tick_after_it_is_sent_and_in_no_other() {
+    let mut events: Events<u32> = Events::with_capacity(4).unwrap();
+    // Tick 0: sent, and not yet readable.
+    assert!(is_ok(events.send(1)) && is_ok(events.send(2)));
+    assert!(same(events.iter_prev(), &[]) && same(events.iter_cur(), &[1, 2]));
+    events.swap();
+    // Tick 1: tick 0's events are readable.
+    assert!(same(events.iter_prev(), &[1, 2]) && same(events.iter_cur(), &[]));
+    assert!(is_ok(events.send(3)));
+    events.swap();
+    // Tick 2: tick 1's only.
+    assert!(same(events.iter_prev(), &[3]) && same(events.iter_cur(), &[]));
+    events.swap();
+    assert!(same(events.iter_prev(), &[]) && events.dropped == 0);
+}
+
+#[test]
+fn a_full_tick_drops_events_and_counts_them() {
+    let mut events: Events<u32> = Events::with_capacity(2).unwrap();
+    assert!(is_ok(events.send(1)) && is_ok(events.send(2)));
+    assert!(is_error(events.send(3), EcsError::Full) && is_error(events.send(4), EcsError::Full));
+    assert!(events.dropped == 2 && same(events.iter_cur(), &[1, 2]));
+    events.swap();
+    // The next tick has room again, and the count is kept: the world's hash includes it.
+    assert!(is_ok(events.send(5)) && events.dropped == 2 && same(events.iter_prev(), &[1, 2]));
+    let mut none: Events<u32> = Events::with_capacity(0).unwrap();
+    assert!(is_error(none.send(1), EcsError::Full) && none.dropped == 1);
+    none.dropped = 4294967295;
+    assert!(is_error(none.send(2), EcsError::Full) && none.dropped == 4294967295);
+}
+
+#[test]
+fn sixty_ticks_are_a_second_less_16_raw_units() {
+    assert!(TICK_HZ as i32 * DT.raw == 65520);
+    let f = Frame { tick: 7, dt: DT };
+    assert!(f.tick == 7 && f.dt == DT);
 }

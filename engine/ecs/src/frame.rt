@@ -1,0 +1,19 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The tick that systems are stepping (specs/0005-ecs-scene.md, "Frame and schedule").
+
+use fixed::Fx;
+
+/// Ticks per simulated second.
+pub const TICK_HZ: u32 = 60;
+
+/// One tick's length, 1/60 s, rounded down to Q16.16: sixty of them are 65520 raw, 16 short of a second.
+pub const DT: Fx = Fx { raw: 1092 };
+
+/// What every system is given: which tick it is, from 0, and how long a tick is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    pub tick: u64,
+    pub dt: Fx,
+}
