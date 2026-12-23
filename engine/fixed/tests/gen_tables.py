@@ -60,6 +60,27 @@ def length_table():
     )
 
 
+def flat(name, kind, values):
+    body = "".join("    " + ", ".join(str(v) for v in values[i : i + 8]) + ",\n" for i in range(0, len(values), 8))
+    return f"pub const {name}: [{kind}; {len(values)}] = [\n{body}];\n"
+
+
+def sin_table():
+    """`sin(2π·i/65536)` in Q30 for the first quarter turn; the tests extend it to the full turn by symmetry."""
+    values = [round(2**30 * math.sin(math.pi * i / 32768)) for i in range(16385)]
+    return "\n/// `round(2^30 · sin(2π·i/65536))` for `i` in `0..=16384`.\n" + flat("SIN_Q30", "i32", values)
+
+
+def atan_table():
+    """`atan2(y, x)` in 1/256 BAM for `0 ≤ x, y ≤ 128`, at index `129·y + x`; 0 at the origin."""
+    values = [round(math.atan2(y, x) * 32768 / math.pi * 256) for y in range(129) for x in range(129)]
+    return "\n/// `round(atan2(y, x) · 32768/π · 256)` at index `129·y + x`, for `0 ≤ x, y ≤ 128`.\n" + flat(
+        "ATAN2_Q8", "i32", values
+    )
+
+
 SRC.mkdir(exist_ok=True)
 (SRC / "sqrt_ref.rt").write_text(HEADER + sqrt_tables())
 (SRC / "length_ref.rt").write_text(HEADER + length_table())
+(SRC / "sin_ref.rt").write_text(HEADER + sin_table())
+(SRC / "atan_ref.rt").write_text(HEADER + atan_table())

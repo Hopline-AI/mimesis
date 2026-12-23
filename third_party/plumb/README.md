@@ -11,6 +11,7 @@ Adapted into `engine/fixed/src/`:
 | `clamp_i64` | `Fx::clamp` in `fx.rt` |
 | the round-to-nearest multiply of `fp_mul` | `Fx::mul`, `Fx::mul_sat` and `Fx::lerp` in `fx.rt` |
 | `isqrt_u64`, for `n ≤ 2^62 - 1` | `isqrt_u64` in `sqrt.rt`, extended to every `u64` |
+| `SIN_LUT`, `sin_quarter_q16`, `sin_q16`, `cos_q16` | `SIN_LUT`, `sin_quarter`, `Angle::sin` and `Angle::cos` in `angle.rt` |
+| `wrap_angle` | `Angle`'s `u16`, which wraps by itself |
 
-The adapted files keep plumb's copyright and SPDX lines and add `Modified by Hopline Private Limited`. A later issue
-ports the sine table from the same file (specs/0004-math.md).
+The adapted files keep plumb's copyright and SPDX lines and add `Modified by Hopline Private Limited`.

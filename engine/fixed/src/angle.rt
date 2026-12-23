@@ -1,0 +1,181 @@
+// Copyright 2026 plumb contributors
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hopline Private Limited
+
+//! Binary angles and table trigonometry. The sine table and its quarter-wave interpolation are adapted from
+//! smol-hu/plumb `core/src/lib.rt` @9139547 (third_party/plumb/): `SIN_LUT`, `sin_quarter_q16`, `sin_q16` and
+//! `cos_q16`. plumb's `wrap_angle` is the `u16` itself, which wraps on its own. `atan2` is new.
+
+use crate::fx::Fx;
+
+/// A binary angle: 65,536 steps make one turn, counter-clockwise, so adding and subtracting wrap for free. A right
+/// angle is 16,384.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Angle {
+    pub bam: u16,
+}
+
+/// `round(65536 · sin(k·π/128))` for `k` in `0..64`: a quarter wave in 64 steps. The 65th point, `sin(π/2) = ONE`, is
+/// `sin_quarter`'s own case, so every entry fits `u16` and is known to lie in `[0, ONE]`.
+const SIN_LUT: [u16; 64] = [
+    0, 1608, 3216, 4821, 6424, 8022, 9616, 11204,
+    12785, 14359, 15924, 17479, 19024, 20557, 22078, 23586,
+    25080, 26558, 28020, 29466, 30893, 32303, 33692, 35062,
+    36410, 37736, 39040, 40320, 41576, 42806, 44011, 45190,
+    46341, 47464, 48559, 49624, 50660, 51665, 52639, 53581,
+    54491, 55368, 56212, 57022, 57798, 58538, 59244, 59914,
+    60547, 61145, 61705, 62228, 62714, 63162, 63572, 63944,
+    64277, 64571, 64827, 65043, 65220, 65358, 65457, 65516,
+];
+
+/// `round(atan(i/64) · 32768/π)` for `i` in `0..=64`: the first octant, in BAM.
+const ATAN_LUT: [u16; 65] = [
+    0, 163, 326, 489, 651, 813, 975, 1136,
+    1297, 1457, 1617, 1775, 1933, 2090, 2246, 2401,
+    2555, 2708, 2860, 3010, 3159, 3307, 3453, 3599,
+    3742, 3884, 4025, 4164, 4302, 4438, 4572, 4705,
+    4836, 4966, 5094, 5220, 5344, 5467, 5589, 5708,
+    5826, 5943, 6058, 6171, 6282, 6392, 6500, 6607,
+    6712, 6815, 6917, 7018, 7117, 7214, 7310, 7405,
+    7498, 7589, 7679, 7768, 7856, 7942, 8026, 8110,
+    8192,
+];
+
+impl Angle {
+    #[total]
+    pub fn add(self, o: Angle) -> Angle
+        ensures { result.bam ≡ (self.bam + o.bam) % 65536 }
+    {
+        Angle { bam: self.bam.wrapping_add(o.bam) }
+    }
+
+    #[total]
+    pub fn sub(self, o: Angle) -> Angle
+        ensures { result.bam ≡ (self.bam + 65536 - o.bam) % 65536 }
+    {
+        Angle { bam: self.bam.wrapping_sub(o.bam) }
+    }
+
+    /// The angle nearest `d` degrees, halves rounded up, wrapped into one turn.
+    #[total]
+    pub fn from_deg(d: Fx) -> Angle
+        ensures { result.bam ≡ specs.bam_of_deg d.raw }
+    {
+        // `d.raw / 65536` degrees is `d.raw / 360` BAM.
+        let bam = (d.raw as i64 + 180).div_euclid(360).rem_euclid(65536);
+        Angle { bam: bam as u16 }
+    }
+
+    /// The angle in degrees, in `[0, 360)`. Exact: one BAM is `360/65536` degrees, 360 raw units.
+    #[total]
+    pub fn to_deg(self) -> Fx
+        ensures { result.raw ≡ pos (self.bam * 360) }
+    {
+        Fx { raw: self.bam as i32 * 360 }
+    }
+
+    #[total]
+    pub fn sin(self) -> Fx
+        ensures { specs.InUnit result.raw }
+    {
+        let a = self.bam as i32;
+        let quad = a / 16384;
+        let rem = a - quad * 16384;
+        if quad == 0 {
+            Fx { raw: sin_quarter(rem) }
+        } else if quad == 1 {
+            Fx { raw: sin_quarter(16384 - rem) }
+        } else if quad == 2 {
+            Fx { raw: -sin_quarter(rem) }
+        } else {
+            Fx { raw: -sin_quarter(16384 - rem) }
+        }
+    }
+
+    #[total]
+    pub fn cos(self) -> Fx
+        ensures { specs.InUnit result.raw }
+    {
+        self.add(Angle { bam: 16384 }).sin()
+    }
+
+    #[total]
+    pub fn sin_cos(self) -> (Fx, Fx)
+        ensures { specs.InUnit result.0.raw × specs.InUnit result.1.raw }
+    {
+        (self.sin(), self.cos())
+    }
+
+    /// `sin / cos`, truncated as `Fx::div` truncates, and held to `±64` near a quarter turn.
+    #[total]
+    pub fn tan_clamped(self) -> Fx
+        ensures { (pos 0 -ℤ pos 4194304) ≤ℤ result.raw × result.raw ≤ℤ pos 4194304 }
+    {
+        let (s, c) = self.sin_cos();
+        if c.raw == 0 {
+            return if s.raw < 0 { Fx { raw: -4194304 } } else { Fx { raw: 4194304 } };
+        }
+        let t = s.raw as i64 * 65536 / c.raw as i64;
+        if t > 4194304 {
+            Fx { raw: 4194304 }
+        } else if t < -4194304 {
+            Fx { raw: -4194304 }
+        } else {
+            Fx { raw: t as i32 }
+        }
+    }
+
+    /// The angle of the point `(x, y)` from the +x axis, counter-clockwise; 0 for the origin.
+    #[total]
+    pub fn atan2(y: Fx, x: Fx) -> Angle
+        ensures { (y.raw ≡ pos 0) → (x.raw ≡ pos 0) → result.bam ≡ 0 }
+    {
+        if x.raw == 0 && y.raw == 0 {
+            return Angle { bam: 0 };
+        }
+        let ax = if x.raw < 0 { -(x.raw as i64) } else { x.raw as i64 };
+        let ay = if y.raw < 0 { -(y.raw as i64) } else { y.raw as i64 };
+        // The angle in the first quadrant, from the octant below the diagonal or the one above it.
+        let mut b = if ay <= ax { atan_unit(ay * 65536 / ax) } else { 16384 - atan_unit(ax * 65536 / ay) };
+        if x.raw < 0 {
+            b = 32768 - b;
+        }
+        if y.raw < 0 {
+            b = -b;
+        }
+        Angle { bam: b.rem_euclid(65536) as u16 }
+    }
+}
+
+/// `sin(q · π/32768)` for `q` in `[0, 16384]`, a quarter turn: the table, interpolated and rounded down as plumb's
+/// `sin_quarter_q16` does.
+#[total]
+fn sin_quarter(q: i32) -> i32
+    requires { pos 0 ≤ℤ q × q ≤ℤ pos 16384 }
+    ensures { pos 0 ≤ℤ result × result ≤ℤ pos 65536 }
+{
+    if q == 16384 {
+        return 65536;
+    }
+    let i = q / 256;
+    let f = q - i * 256;
+    let y0 = SIN_LUT[i as usize] as i32;
+    let y1 = if i == 63 { 65536 } else { SIN_LUT[i as usize + 1] as i32 };
+    y0 + (((y1 - y0) * f) >> 8)
+}
+
+/// `atan(t / ONE)` in BAM for `t` in `[0, ONE]`: the table, interpolated to the nearest BAM.
+#[total]
+fn atan_unit(t: i64) -> i64
+    requires { pos 0 ≤ℤ t × t ≤ℤ pos 65536 }
+    ensures { pos 0 ≤ℤ result × result ≤ℤ pos 65535 }
+{
+    let i = t / 1024;
+    let f = t - i * 1024;
+    let y0 = ATAN_LUT[i as usize] as i64;
+    if i == 64 {
+        return y0;
+    }
+    let y1 = ATAN_LUT[i as usize + 1] as i64;
+    y0 + (((y1 - y0) * f + 512) >> 10)
+}
