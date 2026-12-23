@@ -1,0 +1,33 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Writes a PNG of the test pattern to stdout for scripts/tests/check-png.py, which decodes it with zlib and compares
+//! it with the same pattern. The pattern is 300 × 200, so the image data takes several stored blocks, and pixel
+//! (x, y) is `r = x & 255`, `g = y`, `b = (x + 2y) & 255`, `a = 255 - (x & 127)`.
+
+use std::io::{self, Write};
+
+const W: u32 = 300;
+const H: u32 = 200;
+
+// Writing stdout may do any IO, so `main` has to be unconfined. What it calls, `encode_rgba8`, is proved.
+#[unconfined]
+fn main() -> u8 {
+    let mut pixels = Vec::new();
+    for y in 0..H {
+        for x in 0..W {
+            pixels.push((x & 255) as u8);
+            pixels.push((y & 255) as u8);
+            pixels.push(((x + 2 * y) & 255) as u8);
+            pixels.push((255 - (x & 127)) as u8);
+        }
+    }
+    let mut png = Vec::new();
+    if pngenc::encode_rgba8(W, H, pixels.as_slice(), &mut png).is_err() {
+        return 1;
+    }
+    if io::stdout().write_all(png.as_slice()).is_err() {
+        return 2;
+    }
+    0
+}

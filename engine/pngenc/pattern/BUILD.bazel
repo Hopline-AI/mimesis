@@ -1,0 +1,29 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# zlib, through Python, decodes the PNG that :pattern writes and compares it with the pattern.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "pattern",
+    deps = [
+        "//engine/pngenc",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "decodes",
+    size = "small",
+    srcs = ["decodes_test.sh"],
+    args = [
+        "$(rootpath :pattern)",
+        "$(rootpath //scripts/tests:check-png.py)",
+    ],
+    data = [
+        ":pattern",
+        "//scripts/tests:check-png.py",
+    ],
+)

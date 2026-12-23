@@ -1,0 +1,21 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The PNG encoder for screenshots and the hash of golden images (specs/0008-platform.md, "Headless mode").
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod png;
+
+pub use png::{MAX_WIDTH, PngError, adler32, encode_rgba8};
+
+/// FNV-1a 64 of `bytes`: a golden image's `fnv1a64` line is this over its RGBA bytes.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hasher = fixed::Hasher::new();
+    hasher.write_bytes(bytes);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests;
