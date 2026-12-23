@@ -4,7 +4,7 @@
 -- The arithmetic that `Fx`'s contracts are stated in (specs/0004-math.md, "Crate engine/fixed"). A raw value is
 -- an integer: an `Fx` with raw value `x` stands for `x / 65536`.
 
-from Prim.Native.Nat use suc, ℕ, ◌*◌
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌≤◌
 from RattleIntegers.Integer use floor_div, negsuc, neg_ℤ, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
@@ -47,3 +47,11 @@ Saturated v r =
 -- `r` lies between `a` and `b`, in whichever order they come.
 abbrev pub Between : ℤ → ℤ → ℤ → Type 0
 Between a b r = (a ≤ℤ b → a ≤ℤ r × r ≤ℤ b) × (b ≤ℤ a → b ≤ℤ r × r ≤ℤ a)
+
+-- `r` is the square root of `n`, rounded down.
+abbrev pub IsISqrt : ℕ → ℕ → Type 0
+IsISqrt n r = (r * r ≤ n) × (n < suc r * suc r)
+
+-- The same for raw values.
+abbrev pub IsZSqrt : ℤ → ℤ → Type 0
+IsZSqrt n r = (pos 0 ≤ℤ r) × (r *ℤ r ≤ℤ n) × (n <ℤ (r +ℤ pos 1) *ℤ (r +ℤ pos 1))

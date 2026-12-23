@@ -1,0 +1,19 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fixed.crate.given use sqrt-isqrt_u64-given
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+
+-- The root is in `[lo, hi)`, and the bracket is small enough that `mid * mid` can't overflow.
+abbrev pub sqrt-isqrt_u64 {𝓁} : sqrt-isqrt_u64-given {𝓁, _}
+sqrt-isqrt_u64 = record {
+  loop-lo = λ now.
+    (now.lo * now.lo ≤ now.n)
+    × (now.n < now.hi * now.hi)
+    × (now.lo < now.hi)
+    × (now.hi ≤ 4294967296);
+  loop-lo-measure = λ now. now.hi - now.lo;
+}
