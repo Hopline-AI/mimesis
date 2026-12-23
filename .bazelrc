@@ -1,7 +1,7 @@
 # --config=ci, for GitHub's 4-core, 16 GiB runners: scripts/gate.sh passes it when MIMESIS_BAZEL_CONFIG=ci.
 common:ci --disk_cache=~/.cache/mimesis/bazel-disk --repository_cache=~/.cache/mimesis/bazel-repo
 # The size limit is only enforced while Bazel is idle, by default after 5 minutes, and a CI job ends before that.
-common:ci --experimental_disk_cache_gc_max_size=3G --experimental_disk_cache_gc_idle_delay=0s
+common:ci --experimental_disk_cache_gc_max_size=8G --experimental_disk_cache_gc_idle_delay=0s
 common:ci --color=no --curses=no --show_progress_rate_limit=60
 # Only 3 jobs, so that proofs don't all swap at once.
 build:ci --local_resources=memory=12000 --local_resources=cpu=4 --jobs=3
