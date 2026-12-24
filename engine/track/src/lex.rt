@@ -1,0 +1,190 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Lines and space-separated tokens. A `#` that starts a token comments out the rest of the line, and a `"` opens a
+//! string that runs to its closing quote, spaces and all. Numbers and strings are read by textio, token by token, so
+//! every text format turns decimals into `Fx` the same way.
+
+use fixed::Fx;
+use textio::{Lexer, TextErr};
+
+/// Where each line of `text` starts and ends, without its `\n`.
+#[total]
+pub fn line_spans(text: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for i in 0..text.len() {
+        if text[i] == b'\n' {
+            spans.push((start, i));
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        spans.push((start, text.len()));
+    }
+    spans
+}
+
+/// Where each token of `line` starts and ends. Tokens are separated by spaces and tabs; `#` at the start of a token
+/// begins a comment, and a `"` opens a string, which may hold spaces and `#`.
+#[total]
+pub fn tokens(line: &[u8]) -> Vec<(usize, usize)> {
+    let mut toks = Vec::new();
+    let mut start = 0;
+    let mut in_token = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    for i in 0..line.len() {
+        let c = line[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                in_string = false;
+            }
+        } else if c == b' ' || c == b'\t' {
+            if in_token {
+                toks.push((start, i));
+                in_token = false;
+            }
+        } else if !in_token {
+            if c == b'#' {
+                return toks;
+            }
+            start = i;
+            in_token = true;
+            in_string = c == b'"';
+        } else if c == b'"' {
+            in_string = true;
+        }
+    }
+    if in_token {
+        toks.push((start, line.len()));
+    }
+    toks
+}
+
+/// The token as a decimal, as textio reads one.
+#[total]
+pub fn read_fx(token: &[u8]) -> Result<Fx, TextErr> {
+    let mut lexer = Lexer::new(token);
+    let Some(mut line) = lexer.next_line() else {
+        return Err(TextErr::Number);
+    };
+    match line.fx() {
+        Ok(value) => match line.end() {
+            Ok(()) => Ok(value),
+            Err(e) => Err(e.err),
+        },
+        Err(e) => Err(e.err),
+    }
+}
+
+/// The token as an unsigned decimal integer.
+#[total]
+pub fn read_uint(token: &[u8]) -> Result<u64, TextErr> {
+    let mut lexer = Lexer::new(token);
+    let Some(mut line) = lexer.next_line() else {
+        return Err(TextErr::Number);
+    };
+    match line.uint_u64() {
+        Ok(value) => match line.end() {
+            Ok(()) => Ok(value),
+            Err(e) => Err(e.err),
+        },
+        Err(e) => Err(e.err),
+    }
+}
+
+/// The token as a quoted string.
+#[total]
+pub fn read_string(token: &[u8]) -> Result<Vec<u8>, TextErr> {
+    let mut lexer = Lexer::new(token);
+    let Some(mut line) = lexer.next_line() else {
+        return Err(TextErr::Str);
+    };
+    match line.string() {
+        Ok(value) => match line.end() {
+            Ok(()) => Ok(value),
+            Err(e) => Err(e.err),
+        },
+        Err(e) => Err(e.err),
+    }
+}
+
+/// Whether the token is a name: a letter or `_`, then letters, digits and `_`.
+#[total]
+pub fn is_ident(token: &[u8]) -> bool {
+    if token.len() == 0 {
+        return false;
+    }
+    for i in 0..token.len() {
+        let c = token[i];
+        let letter = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_';
+        if !letter && !(i > 0 && c >= b'0' && c <= b'9') {
+            return false;
+        }
+    }
+    true
+}
+
+/// The edit distance between `a` and `b`: insertions, deletions and substitutions.
+#[total]
+pub fn distance(a: &[u8], b: &[u8]) -> usize {
+    let mut row: Vec<usize> = Vec::new();
+    for j in 0..b.len() + 1 {
+        row.push(j);
+    }
+    for i in 0..a.len() {
+        let mut diagonal = match row.get(0) {
+            Some(v) => *v,
+            None => 0,
+        };
+        if let Some(first) = row.get_mut(0) {
+            *first = i + 1;
+        }
+        for j in 0..b.len() {
+            let up = match row.get(j + 1) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let left = match row.get(j) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let cost = if a[i] == b[j] { 0 } else { 1 };
+            let mut best = diagonal.saturating_add(cost);
+            if up.saturating_add(1) < best {
+                best = up.saturating_add(1);
+            }
+            if left.saturating_add(1) < best {
+                best = left.saturating_add(1);
+            }
+            diagonal = up;
+            if let Some(cell) = row.get_mut(j + 1) {
+                *cell = best;
+            }
+        }
+    }
+    match row.get(b.len()) {
+        Some(v) => *v,
+        None => 0,
+    }
+}
+
+/// The index of the word in `words` nearest `word`, the first of equals.
+#[total]
+pub fn nearest(word: &[u8], words: &[&[u8]]) -> usize {
+    let mut best = 0;
+    let mut best_distance = usize::MAX;
+    for k in 0..words.len() {
+        let d = distance(word, words[k]);
+        if d < best_distance {
+            best = k;
+            best_distance = d;
+        }
+    }
+    best
+}

@@ -1,0 +1,328 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Diagnostics with their positions and fixes, and `parse(write(d)) == Ok(d)` for random valid defs. The files in
+//! testdata/ are checked by //engine/track:fixtures.
+
+use diag::{Change, Diagnostic};
+use fixed::Fx;
+
+use crate::lex::distance;
+use crate::{
+    Barrier, BarrierSpan, Feature, FeatureKind, Segment, Side, Span, Start, Surface, SurfaceSpan, TrackDef, Traffic,
+    Trigger, TriggerKind, parse, write,
+};
+
+const HEAD: &str = "mimesis-track 1\ntrack \"T\"\nstart 0 0 0 heading 0\n";
+
+#[partial]
+fn errors(body: &str) -> Vec<Diagnostic> {
+    let mut text = Vec::new();
+    text.extend_from_slice(HEAD.as_bytes());
+    text.extend_from_slice(body.as_bytes());
+    match parse(text.as_slice()) {
+        Ok(_) => Vec::new(),
+        Err(diags) => diags,
+    }
+}
+
+#[partial]
+fn is(d: &Diagnostic, code: &[u8], line: u32, col: u32) -> bool {
+    d.code.as_slice() == code && d.line == line && d.col == col
+}
+
+#[test]
+#[partial]
+fn reads_comments_crlf_and_every_statement() {
+    let text = "mimesis-track 1\r\n# a comment\r\n\r\ntrack \"Loop # one\"   # trailing\r\nseed 18446744073709551615\r\nlaps 9\r\nwidth 16 shoulder 3\r\nlanes 3 2\r\npreset noir_1\r\nstart 1.5\t-2 3 heading -90\r\nsegment curve left radius 25 angle 270 bank -12\r\nsegment hill rise -3.25 length 80\r\nclose auto\r\nfeature town at 5 from 0 to end every 2 side both offset -1 jitter 0.5\r\nsurface wet from 10 to 20\r\nbarrier none side left\r\nbarrier sea side right from 0 to end\r\ntraffic density 0.6 oncoming 0.25 from 1 to 2\r\ntraffic density 1 from 3 to end\r\ncheckpoint at 600\r\ntrigger slick from 1 to 2 d -2.5..2\r\n";
+    let d = match parse(text.as_bytes()) {
+        Ok(d) => d,
+        Err(_) => panic!(),
+    };
+    assert!(d.name.as_slice() == b"Loop # one" && d.seed == 18446744073709551615 && d.laps == 9);
+    assert!(d.width.raw == 16 << 16 && d.shoulder.raw == 3 << 16 && d.lanes_fwd == 3 && d.lanes_onc == 2);
+    assert!(d.preset.as_slice() == b"noir_1" && d.close);
+    assert!(d.start == Start { x: Fx { raw: 98304 }, y: Fx { raw: -131072 }, z: Fx { raw: 196608 }, heading: Fx { raw: -90 << 16 } });
+    assert!(d.segments.len() == 2);
+    assert!(d.segments[0] == Segment::Curve { right: false, radius: Fx { raw: 25 << 16 }, angle: Fx { raw: 270 << 16 }, bank: Fx { raw: -12 << 16 } });
+    assert!(d.segments[1] == Segment::Hill { rise: Fx { raw: -212992 }, length: Fx { raw: 80 << 16 } });
+    assert!(d.features.len() == 1);
+    let f = d.features[0];
+    assert!(f.kind == FeatureKind::Town && f.at == Some(Fx { raw: 5 << 16 }) && f.every == Some(Fx { raw: 2 << 16 }));
+    assert!(f.span == Some(Span { from: Fx { raw: 0 }, to: None }) && f.side == Some(Side::Both));
+    assert!(f.offset == Some(Fx { raw: -65536 }) && f.jitter == Some(Fx { raw: 32768 }));
+    assert!(d.surfaces.len() == 1 && d.surfaces[0].surface == Surface::Wet);
+    assert!(d.barriers.len() == 2 && d.barriers[0].barrier == Barrier::None && d.barriers[0].span == None);
+    assert!(d.barriers[1].side == Side::Right && d.barriers[1].span == Some(Span { from: Fx { raw: 0 }, to: None }));
+    assert!(d.traffic.len() == 2 && d.traffic[0].oncoming == Some(Fx { raw: 16384 }) && d.traffic[1].oncoming == None);
+    assert!(d.traffic[1].span == Some(Span { from: Fx { raw: 3 << 16 }, to: None }));
+    assert!(d.checkpoints.len() == 1 && d.triggers.len() == 1 && d.triggers[0].kind == TriggerKind::Slick);
+    assert!(d.triggers[0].d == Some((Fx { raw: -163840 }, Fx { raw: 2 << 16 })));
+}
+
+#[test]
+#[partial]
+fn unknown_words_get_the_nearest_known_word_as_a_fix_and_an_edit() {
+    let d = errors("segmnt straight 300\nsegment straight 300\nfeature lamps evry 40\nsegment curve rihgt radius 30 angle 9\n");
+    assert!(d.len() == 3);
+    assert!(is(&d[0], b"TRK002", 4, 1) && d[0].fix.as_bytes() == b"did you mean `segment`?");
+    assert!(d[0].edits.len() == 1 && d[0].edits[0].line == 4);
+    match &d[0].edits[0].change {
+        Change::Replace(line) => assert!(line.as_bytes() == b"segment straight 300"),
+        Change::Insert(_) => panic!(),
+    }
+    assert!(is(&d[1], b"TRK002", 6, 15) && d[1].fix.as_bytes() == b"did you mean `every`?");
+    assert!(is(&d[2], b"TRK002", 7, 15) && d[2].fix.as_bytes() == b"did you mean `right`?");
+}
+
+#[test]
+#[partial]
+fn reports_syntax_errors_at_their_column() {
+    let d = errors("segment straight\nsegment straight 3x\nsegment curve left radius 30 angle 9 9\nsegment straight 300\ntrigger boost from 1 to 2 d 1.2\n");
+    assert!(d.len() == 4);
+    assert!(is(&d[0], b"TRK001", 4, 17) && d[0].message.as_bytes() == b"expected a length");
+    assert!(is(&d[1], b"TRK001", 5, 18) && d[1].message.as_bytes() == b"expected a length, found `3x`");
+    assert!(is(&d[2], b"TRK001", 6, 38));
+    assert!(is(&d[3], b"TRK001", 8, 29));
+    // A missing header comes first, with an insert that fixes it.
+    let d = match parse(b"track \"T\"\nstart 0 0 0 heading 0\nsegment straight 300\n") {
+        Ok(_) => panic!(),
+        Err(d) => d,
+    };
+    assert!(d.len() == 1 && is(&d[0], b"TRK001", 1, 1) && d[0].edits.len() == 1);
+    match &d[0].edits[0].change {
+        Change::Insert(line) => assert!(line.as_bytes() == b"mimesis-track 1"),
+        Change::Replace(_) => panic!(),
+    }
+    // A different version is no header either.
+    let d = match parse(b"mimesis-track 2\ntrack \"T\"\nstart 0 0 0 heading 0\nsegment straight 300\n") {
+        Ok(_) => panic!(),
+        Err(d) => d,
+    };
+    assert!(d.len() == 1 && is(&d[0], b"TRK001", 1, 1));
+}
+
+#[test]
+#[partial]
+fn checks_ranges_singletons_and_the_whole_file() {
+    let d = errors("segment straight 4.99\nsegment straight 2000.00002\nsegment curve left radius 24.99 angle 9\nsegment curve left radius 25 angle 270.0001\nsegment curve left radius 25 angle 9 bank 12.5\nwidth 5.9\nlanes 0 1\nlanes 1 3\nseed 2\nseed 3\nlaps 4\nsegment straight 5\n");
+    // One diagnostic per line: the repeated `lanes` is reported, not its out-of-range value.
+    assert!(d.len() == 10);
+    assert!(is(&d[0], b"TRK006", 4, 18) && is(&d[1], b"TRK006", 5, 18) && is(&d[2], b"TRK006", 6, 27));
+    assert!(is(&d[3], b"TRK006", 7, 36) && is(&d[4], b"TRK006", 8, 43) && is(&d[5], b"TRK006", 9, 7));
+    assert!(is(&d[6], b"TRK006", 10, 7) && is(&d[7], b"TRK005", 11, 1));
+    assert!(is(&d[8], b"TRK005", 13, 1) && d[8].message.as_bytes() == b"`seed` is given twice; the first is on line 12");
+    // laps without close is reported at the laps line once the whole file has been read.
+    assert!(is(&d[9], b"TRK022", 14, 1));
+    // No start and no segment: one TRK003 each.
+    let d = match parse(b"mimesis-track 1\ntrack \"T\"\n") {
+        Ok(_) => panic!(),
+        Err(d) => d,
+    };
+    assert!(d.len() == 2 && is(&d[0], b"TRK003", 1, 1) && is(&d[1], b"TRK003", 1, 1));
+    assert!(d[0].message.as_bytes() == b"no `start` statement" && d[1].message.as_bytes() == b"no `segment` statement");
+    // The limits themselves are allowed, and the values just past them are not.
+    assert!(errors("segment straight 5\nsegment straight 2000\nwidth 6 shoulder 0\nlanes 3 0\nsegment curve left radius 25 angle 1 bank -12\nsegment curve right radius 25 angle 270 bank 12\n").len() == 0);
+    let d = errors("segment straight 5\nsegment curve left radius 24.99999 angle 9\n");
+    assert!(d.len() == 1 && is(&d[0], b"TRK006", 5, 27));
+    let d = errors("laps 0\nsegment straight 5\nclose auto\n");
+    assert!(d.len() == 1 && is(&d[0], b"TRK006", 4, 6));
+}
+
+#[test]
+#[partial]
+fn each_feature_option_may_be_given_once() {
+    let d = errors("segment straight 5\nfeature rocks at 1 at 2\nfeature rocks from 1 to 2 from 3 to end\nfeature rocks every 1 every 2\nfeature rocks side left side right\nfeature rocks offset 1 offset 2\nfeature rocks jitter 1 jitter 2\n");
+    assert!(d.len() == 6);
+    assert!(is(&d[0], b"TRK005", 5, 20) && is(&d[1], b"TRK005", 6, 27) && is(&d[2], b"TRK005", 7, 23));
+    assert!(is(&d[3], b"TRK005", 8, 25) && is(&d[4], b"TRK005", 9, 24) && is(&d[5], b"TRK005", 10, 24));
+}
+
+#[test]
+#[partial]
+fn distance_counts_insertions_deletions_and_substitutions() {
+    assert!(distance(b"kitten", b"sitting") == 3);
+    assert!(distance(b"abcd", b"ab") == 2 && distance(b"ab", b"abcd") == 2);
+    assert!(distance(b"ab", b"a") == 1 && distance(b"a", b"ab") == 1);
+    assert!(distance(b"", b"abc") == 3 && distance(b"abc", b"") == 3 && distance(b"same", b"same") == 0);
+}
+
+/// xorshift64, the test's own seeded source.
+#[derive(Drop)]
+struct Draw {
+    state: u64,
+}
+
+impl Draw {
+    #[partial]
+    fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    /// From `lo` to `hi` raw units.
+    #[partial]
+    fn fx(&mut self, lo: i32, hi: i32) -> Fx {
+        let span = hi as i64 - lo as i64 + 1;
+        let span = if span < 1 { 1 } else { span as u64 };
+        let v = lo as i64 + (self.next() % span) as i64;
+        Fx { raw: if v < lo as i64 { lo } else if v > hi as i64 { hi } else { v as i32 } }
+    }
+
+    #[partial]
+    fn any_fx(&mut self) -> Fx {
+        Fx { raw: ((self.next() >> 32) as i64 - 2147483648) as i32 }
+    }
+
+    #[partial]
+    fn below(&mut self, n: u64) -> u64
+        requires { 0 < n }
+        ensures { result < n }
+    {
+        self.next() % n
+    }
+
+    #[partial]
+    fn maybe(&mut self) -> bool {
+        self.next() & 1 == 1
+    }
+
+    #[partial]
+    fn opt(&mut self) -> Option<Fx> {
+        if self.maybe() { Some(self.any_fx()) } else { None }
+    }
+
+    #[partial]
+    fn span(&mut self) -> Span {
+        Span { from: self.any_fx(), to: self.opt() }
+    }
+
+    #[partial]
+    fn side(&mut self) -> Side {
+        match self.below(3) {
+            0 => Side::Left,
+            1 => Side::Right,
+            _ => Side::Both,
+        }
+    }
+}
+
+const FEATURES: [FeatureKind; 11] = [
+    FeatureKind::Tunnel,
+    FeatureKind::Bridge,
+    FeatureKind::Lighthouse,
+    FeatureKind::Lamps,
+    FeatureKind::Palms,
+    FeatureKind::Rocks,
+    FeatureKind::Cliffs,
+    FeatureKind::Sea,
+    FeatureKind::Town,
+    FeatureKind::Signs,
+    FeatureKind::Harbour,
+];
+
+/// A def that `parse` can produce: every value within its limits, and `laps` left at 3 without `close`.
+#[partial]
+fn random_def(r: &mut Draw) -> TrackDef {
+    let mut d = TrackDef::new();
+    let name_len = 1 + r.below(63);
+    for _ in 0..name_len {
+        // Printable ASCII, quotes, backslashes, spaces and `#` included.
+        d.name.push((0x20 + r.below(95)) as u8);
+    }
+    d.seed = r.next();
+    d.close = r.maybe();
+    if d.close {
+        d.laps = (1 + r.below(9)) as u8;
+    }
+    d.width = r.fx(6 << 16, 16 << 16);
+    d.shoulder = r.fx(0, 3 << 16);
+    d.lanes_fwd = (1 + r.below(3)) as u8;
+    d.lanes_onc = r.below(3) as u8;
+    if r.maybe() {
+        let letters = 1 + r.below(12);
+        for i in 0..letters {
+            let c = r.below(37);
+            d.preset.push(if c < 26 { b'a' + c as u8 } else if c < 36 && i > 0 { b'0' + (c - 26) as u8 } else { b'_' });
+        }
+    }
+    d.start = Start { x: r.any_fx(), y: r.any_fx(), z: r.any_fx(), heading: r.any_fx() };
+    let segments = 1 + r.below(8);
+    for _ in 0..segments {
+        let s = match r.below(3) {
+            0 => Segment::Straight { length: r.fx(5 << 16, 2000 << 16) },
+            1 => Segment::Curve {
+                right: r.maybe(),
+                radius: r.fx(25 << 16, 2147483647),
+                angle: r.fx(1 << 16, 270 << 16),
+                bank: if r.maybe() { r.fx(-12 << 16, 12 << 16) } else { Fx { raw: 0 } },
+            },
+            _ => Segment::Hill { rise: r.any_fx(), length: r.any_fx() },
+        };
+        d.segments.push(s);
+    }
+    for _ in 0..r.below(4) {
+        let kind = FEATURES[r.below(11) as usize];
+        let span = if r.maybe() { Some(r.span()) } else { None };
+        let side = if r.maybe() { Some(r.side()) } else { None };
+        d.features.push(Feature { kind, at: r.opt(), span, every: r.opt(), side, offset: r.opt(), jitter: r.opt() });
+    }
+    for _ in 0..r.below(3) {
+        let surface = match r.below(4) {
+            0 => Surface::Asphalt,
+            1 => Surface::Worn,
+            2 => Surface::Gravel,
+            _ => Surface::Wet,
+        };
+        d.surfaces.push(SurfaceSpan { surface, span: r.span() });
+    }
+    for _ in 0..r.below(3) {
+        let barrier = match r.below(4) {
+            0 => Barrier::Guardrail,
+            1 => Barrier::Wall,
+            2 => Barrier::Sea,
+            _ => Barrier::None,
+        };
+        let side = r.side();
+        let span = if r.maybe() { Some(r.span()) } else { None };
+        d.barriers.push(BarrierSpan { barrier, side, span });
+    }
+    for _ in 0..r.below(3) {
+        let density = r.any_fx();
+        let oncoming = r.opt();
+        let span = if r.maybe() { Some(r.span()) } else { None };
+        d.traffic.push(Traffic { density, oncoming, span });
+    }
+    for _ in 0..r.below(4) {
+        d.checkpoints.push(r.any_fx());
+    }
+    for _ in 0..r.below(3) {
+        let kind = if r.maybe() { TriggerKind::Boost } else { TriggerKind::Slick };
+        let span = r.span();
+        let d_band = if r.maybe() { Some((r.any_fx(), r.any_fx())) } else { None };
+        d.triggers.push(Trigger { kind, span, d: d_band });
+    }
+    d
+}
+
+#[test]
+#[partial]
+fn random_defs_round_trip_through_the_canonical_text() {
+    let mut r = Draw { state: 0x9E37_79B9_7F4A_7C15 };
+    for _ in 0..200 {
+        let d = random_def(&mut r);
+        let text = write(&d);
+        match parse(text.as_slice()) {
+            Ok(back) => {
+                assert!(back == d);
+                // And the canonical text is a fixed point.
+                assert!(write(&back) == text);
+            }
+            Err(_) => panic!(),
+        }
+    }
+}

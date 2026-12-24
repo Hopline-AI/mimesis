@@ -1,0 +1,22 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Track files (specs/0009-assets-schema.md, "Track file"): `parse` reads one into a `TrackDef`, collecting every
+//! syntax-level diagnostic, and `write` prints a `TrackDef` as canonical text, which `parse` reads back unchanged.
+
+#![targets("x86_64-linux")]
+
+mod def;
+mod lex;
+mod parse;
+mod write;
+
+pub use def::{
+    Barrier, BarrierSpan, DEFAULT_LAPS, DEFAULT_SEED, DEFAULT_SHOULDER, DEFAULT_WIDTH, Feature, FeatureKind, MAX_NAME,
+    Segment, Side, Span, Start, Surface, SurfaceSpan, TrackDef, Traffic, Trigger, TriggerKind,
+};
+pub use parse::parse;
+pub use write::write;
+
+#[cfg(test)]
+mod tests;
