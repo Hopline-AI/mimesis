@@ -1,0 +1,7 @@
+mimesis-scene 1
+entity root
+entity child_1 parent root
+entity rival_1 from "prefabs/bike rider.scene"
+entity wheel parent rival_1/rider from "prefabs/wheel.scene"
+entity lamp/42 parent child_1
+entity a234567890123456789012345678901

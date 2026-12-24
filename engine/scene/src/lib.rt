@@ -1,0 +1,13 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Scenes (specs/0005-ecs-scene.md, "engine/scene"). So far the text format's generic part: `read` turns a `.scene`
+//! file into a `SceneDoc` that knows no components, with SCN diagnostics, and `write` writes one canonically.
+
+#![targets("x86_64-linux")]
+
+mod doc;
+#[cfg(test)]
+mod tests;
+
+pub use doc::{Capacity, CompLine, EntityDoc, Field, NAME_MAX, RawValue, SceneDoc, read, write};

@@ -8,7 +8,7 @@ Every mimesis crate and tool reports errors as diagnostics, one JSON object per 
 
 A code's meaning never changes and a code is never reused: one that is dropped stays here with severity `retired`. To add one, put it in [`engine/diag/codes.txt`](../engine/diag/codes.txt), then copy it into `engine/diag/src/codes.rt` and the table below. `scripts/check-diag.sh` compares the three and prints the lines that are missing.
 
-A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` capture (0014), `CLI` the command line and `MCP` the MCP server (0010), `GAM` the game (0013), `RND` render and `AUD` audio (0007), `STY` style and assets (0011), `TRK` tracks (0009). Other specs add theirs with their first code. The agent interface (`tools/agent_diag`) adds `tick`, `entity`, `docs` and `seq` to the line above.
+A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` capture (0014), `CLI` the command line and `MCP` the MCP server (0010), `GAM` the game (0013), `RND` render and `AUD` audio (0007), `SCN` scene files (0005), `STY` style and assets (0011), `TRK` tracks (0009). Other specs add theirs with their first code. The agent interface (`tools/agent_diag`) adds `tick`, `entity`, `docs` and `seq` to the line above.
 
 | Code | Severity | Meaning |
 |---|---|---|
@@ -25,6 +25,14 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="rnd003"></a>RND003 | error | no free resource slot |
 | <a id="rnd010"></a>RND010 | error | ragged glyph rows in a font |
 | <a id="rnd011"></a>RND011 | warning | debug line limit reached |
+| <a id="scn001"></a>SCN001 | error | scene syntax error |
+| <a id="scn002"></a>SCN002 | error | entity name given twice |
+| <a id="scn003"></a>SCN003 | error | parent not an entity above |
+| <a id="scn004"></a>SCN004 | error | component line before any entity |
+| <a id="scn005"></a>SCN005 | error | capacity line after the first entity |
+| <a id="scn006"></a>SCN006 | error | name over 31 bytes |
+| <a id="scn007"></a>SCN007 | error | value out of range |
+| <a id="scn008"></a>SCN008 | error | capacity, component or field given twice |
 | <a id="sty001"></a>STY001 | error | unknown preset key |
 | <a id="sty010"></a>STY010 | error | golden image differs |
 | <a id="sty011"></a>STY011 | error | renderer driver differs from the golden |

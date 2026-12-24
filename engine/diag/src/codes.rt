@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 42] = [
+pub static CODES: [Entry; 50] = [
     Entry { code: *b"BUD001", severity: Some(Severity::Error), meaning: "budget exceeded" },
     Entry { code: *b"BUD002", severity: Some(Severity::Warning), meaning: "budget unmeasured; an error when the budget is required" },
     Entry { code: *b"BUD003", severity: Some(Severity::Info), meaning: "within budget" },
@@ -26,6 +26,14 @@ pub static CODES: [Entry; 42] = [
     Entry { code: *b"RND003", severity: Some(Severity::Error), meaning: "no free resource slot" },
     Entry { code: *b"RND010", severity: Some(Severity::Error), meaning: "ragged glyph rows in a font" },
     Entry { code: *b"RND011", severity: Some(Severity::Warning), meaning: "debug line limit reached" },
+    Entry { code: *b"SCN001", severity: Some(Severity::Error), meaning: "scene syntax error" },
+    Entry { code: *b"SCN002", severity: Some(Severity::Error), meaning: "entity name given twice" },
+    Entry { code: *b"SCN003", severity: Some(Severity::Error), meaning: "parent not an entity above" },
+    Entry { code: *b"SCN004", severity: Some(Severity::Error), meaning: "component line before any entity" },
+    Entry { code: *b"SCN005", severity: Some(Severity::Error), meaning: "capacity line after the first entity" },
+    Entry { code: *b"SCN006", severity: Some(Severity::Error), meaning: "name over 31 bytes" },
+    Entry { code: *b"SCN007", severity: Some(Severity::Error), meaning: "value out of range" },
+    Entry { code: *b"SCN008", severity: Some(Severity::Error), meaning: "capacity, component or field given twice" },
     Entry { code: *b"STY001", severity: Some(Severity::Error), meaning: "unknown preset key" },
     Entry { code: *b"STY010", severity: Some(Severity::Error), meaning: "golden image differs" },
     Entry { code: *b"STY011", severity: Some(Severity::Error), meaning: "renderer driver differs from the golden" },

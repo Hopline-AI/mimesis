@@ -1,0 +1,46 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Scenes (specs/0005-ecs-scene.md, "engine/scene"). So far the text format's generic part: SceneDoc, read and write.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_library(
+    name = "scene",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/textio",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":scene",
+)
+
+# scenecheck prints a file's canonical text or its diagnostics: every file in testdata/good/ must give its
+# testdata/canonical/ twin, which must read back as itself, and every file in testdata/bad/ must fail with the code
+# its name starts with.
+sh_test(
+    name = "fixtures",
+    size = "small",
+    srcs = ["tests/fixtures_test.sh"],
+    args = [
+        "$(rootpath //engine/scene/tests/check:scenecheck)",
+        "$(rootpath testdata/good/example.scene)",
+    ],
+    data = ["//engine/scene/tests/check:scenecheck"] + glob(["testdata/**"]),
+)
+
+test_suite(
+    name = "doc_tests",
+    tests = [
+        ":fixtures",
+        ":unit",
+    ],
+)

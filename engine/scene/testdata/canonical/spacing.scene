@@ -1,0 +1,6 @@
+mimesis-scene 1
+capacity entities 8
+entity a
+  Transform pos=(0,0,0)
+  Name text="tab indent"
+entity b parent a

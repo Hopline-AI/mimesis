@@ -1,0 +1,1000 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The text scene format (specs/0005-ecs-scene.md, "Text scene format"). `read` parses a `.scene` file into a
+//! `SceneDoc`, which knows nothing of components, and `write` writes one in canonical form. Lines are split into
+//! space-separated tokens here, and numbers and strings are read by textio, token by token, as every text format
+//! reads them.
+
+use diag::{Change, Diagnostic, Edit, Severity};
+use fixed::Fx;
+use textio::{Lexer, TextErr, write_fx, write_int, write_string};
+
+/// The longest name, in bytes.
+pub const NAME_MAX: usize = 31;
+
+/// A field's value as written, before a schema gives it a type.
+#[derive(Drop)]
+pub enum RawValue {
+    /// A number without a point, such as `16` or `-3`.
+    Int(i64),
+    /// A number with a point, such as `0.1`.
+    Decimal(Fx),
+    Bool(bool),
+    Str(Vec<u8>),
+    Vec3(Fx, Fx, Fx),
+    /// `(x,y,z,w)`.
+    Quat(Fx, Fx, Fx, Fx),
+    /// Degrees, such as `60deg`.
+    Angle(Fx),
+    /// `@name`: the name.
+    EntityRef(Vec<u8>),
+    /// `asset:"path"`: the path.
+    AssetRef(Vec<u8>),
+    /// An upper-case word, such as `Cutout`.
+    EnumVal(Vec<u8>),
+}
+
+/// `name=value`, at a 1-based column.
+#[derive(Drop)]
+pub struct Field {
+    pub name: Vec<u8>,
+    pub value: RawValue,
+    pub col: u32,
+}
+
+/// An indented line: a component and the fields it sets, at a 1-based line and column.
+#[derive(Drop)]
+pub struct CompLine {
+    pub name: Vec<u8>,
+    pub fields: Vec<Field>,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// An `entity` line and the component lines under it.
+#[derive(Drop)]
+pub struct EntityDoc {
+    pub name: Vec<u8>,
+    pub parent: Option<Vec<u8>>,
+    /// The prefab's path, after `from`.
+    pub prefab: Option<Vec<u8>>,
+    pub comps: Vec<CompLine>,
+    pub line: u32,
+}
+
+/// `capacity entities 512` or `capacity Bike 16`.
+#[derive(Drop)]
+pub struct Capacity {
+    /// `entities` or a component's name.
+    pub name: Vec<u8>,
+    pub count: u32,
+    pub line: u32,
+}
+
+/// A scene file's capacities and entities, in file order.
+#[derive(Drop)]
+pub struct SceneDoc {
+    pub capacities: Vec<Capacity>,
+    pub entities: Vec<EntityDoc>,
+}
+
+#[derive(Clone, Copy)]
+enum Code {
+    Syntax,
+    Duplicate,
+    Parent,
+    Orphan,
+    Late,
+    Long,
+    Range,
+    Twice,
+}
+
+#[total]
+fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> Diagnostic {
+    let code = match code {
+        Code::Syntax => *b"SCN001",
+        Code::Duplicate => *b"SCN002",
+        Code::Parent => *b"SCN003",
+        Code::Orphan => *b"SCN004",
+        Code::Late => *b"SCN005",
+        Code::Long => *b"SCN006",
+        Code::Range => *b"SCN007",
+        Code::Twice => *b"SCN008",
+    };
+    Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
+}
+
+/// The parts joined, with any byte that isn't printable ASCII shown as `?`, so a message is always UTF-8.
+#[total]
+fn text(parts: &[&[u8]]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        for b in *part {
+            bytes.push(if *b >= 0x20 && *b < 0x7F { *b } else { b'?' });
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// A 1-based column or line number from a 0-based position.
+#[total]
+fn one_based(at: usize) -> u32 {
+    if at < 4294967295 { (at + 1) as u32 } else { 4294967295 }
+}
+
+#[total]
+fn owned(t: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(t);
+    v
+}
+
+/// Where each line of `text` starts and ends, without its `\n`.
+#[total]
+fn line_spans(text: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for i in 0..text.len() {
+        if text[i] == b'\n' {
+            spans.push((start, i));
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        spans.push((start, text.len()));
+    }
+    spans
+}
+
+/// Where each token of `line` starts and ends. Tokens are separated by spaces and tabs; `#` at the start of a token
+/// begins a comment, and a `"` opens a string, which may hold spaces and `#`.
+#[total]
+fn tokens(line: &[u8]) -> Vec<(usize, usize)> {
+    let mut toks = Vec::new();
+    let mut start = 0;
+    let mut in_token = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    for i in 0..line.len() {
+        let c = line[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                in_string = false;
+            }
+        } else if c == b' ' || c == b'\t' {
+            if in_token {
+                toks.push((start, i));
+                in_token = false;
+            }
+        } else if !in_token {
+            if c == b'#' {
+                return toks;
+            }
+            start = i;
+            in_token = true;
+            in_string = c == b'"';
+        } else if c == b'"' {
+            in_string = true;
+        }
+    }
+    if in_token {
+        toks.push((start, line.len()));
+    }
+    toks
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Decimal,
+    Int,
+    Str,
+    Vec3,
+    Quat,
+}
+
+/// The whole token as textio reads a value of this kind.
+#[total]
+fn read_token(token: &[u8], kind: Kind) -> Result<RawValue, TextErr> {
+    let mut lexer = Lexer::new(token);
+    let Some(mut line) = lexer.next_line() else {
+        return Err(TextErr::Number);
+    };
+    let value = match kind {
+        Kind::Decimal => match line.fx() {
+            Ok(x) => RawValue::Decimal(x),
+            Err(e) => return Err(e.err),
+        },
+        Kind::Int => match line.int_i64() {
+            Ok(n) => RawValue::Int(n),
+            Err(e) => return Err(e.err),
+        },
+        Kind::Str => match line.string() {
+            Ok(s) => RawValue::Str(s),
+            Err(e) => return Err(e.err),
+        },
+        Kind::Vec3 => match line.vec3() {
+            Ok((x, y, z)) => RawValue::Vec3(x, y, z),
+            Err(e) => return Err(e.err),
+        },
+        Kind::Quat => match line.quat() {
+            Ok((x, y, z, w)) => RawValue::Quat(x, y, z, w),
+            Err(e) => return Err(e.err),
+        },
+    };
+    match line.end() {
+        Ok(()) => Ok(value),
+        Err(e) => Err(e.err),
+    }
+}
+
+#[total]
+fn is_lower(c: u8) -> bool {
+    c >= b'a' && c <= b'z'
+}
+
+#[total]
+fn is_upper(c: u8) -> bool {
+    c >= b'A' && c <= b'Z'
+}
+
+#[total]
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+/// Whether `t` is a first byte that `first` accepts, then bytes that `rest` accepts. `rest` is 0 for lower-case
+/// letters, digits, `_` and `/` (names); 1 for lower-case letters, digits and `_` (fields); 2 for letters and digits
+/// (component names); and 3 for letters (enum values).
+#[total]
+fn is_word(t: &[u8], upper: bool, rest: u8) -> bool {
+    let Some(first) = t.first() else {
+        return false;
+    };
+    if upper != is_upper(*first) || !(is_upper(*first) || is_lower(*first)) {
+        return false;
+    }
+    for c in t {
+        let c = *c;
+        let ok = if rest == 0 {
+            is_lower(c) || is_digit(c) || c == b'_' || c == b'/'
+        } else if rest == 1 {
+            is_lower(c) || is_digit(c) || c == b'_'
+        } else if rest == 2 {
+            is_lower(c) || is_upper(c) || is_digit(c)
+        } else {
+            is_lower(c) || is_upper(c)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn is_name(t: &[u8]) -> bool {
+    is_word(t, false, 0)
+}
+
+#[total]
+fn is_comp_name(t: &[u8]) -> bool {
+    is_word(t, true, 2)
+}
+
+/// The rest of `v` after `head`, if `v` starts with it.
+#[total]
+fn after<'a>(v: &'a [u8], head: &[u8]) -> Option<&'a [u8]> {
+    match (v.get(..head.len()), v.get(head.len()..)) {
+        (Some(start), Some(rest)) if start == head => Some(rest),
+        _ => None,
+    }
+}
+
+/// `v` without `tail`, if it ends with it.
+#[total]
+fn before<'a>(v: &'a [u8], tail: &[u8]) -> Option<&'a [u8]> {
+    if v.len() < tail.len() {
+        return None;
+    }
+    let cut = v.len() - tail.len();
+    match (v.get(..cut), v.get(cut..)) {
+        (Some(start), Some(end)) if end == tail => Some(start),
+        _ => None,
+    }
+}
+
+#[total]
+fn has_byte(v: &[u8], b: u8) -> usize {
+    let mut n: usize = 0;
+    for c in v {
+        if *c == b {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// A value, or why it isn't one: `Syntax`, `Range` for a number beyond its type, or `Long` for an entity name over
+/// `NAME_MAX` bytes.
+#[total]
+fn value(v: &[u8]) -> Result<RawValue, Code> {
+    let Some(first) = v.first() else {
+        return Err(Code::Syntax);
+    };
+    let c = *first;
+    let got = if c == b'(' {
+        let commas = has_byte(v, b',');
+        if commas == 2 {
+            read_token(v, Kind::Vec3)
+        } else if commas == 3 {
+            read_token(v, Kind::Quat)
+        } else {
+            return Err(Code::Syntax);
+        }
+    } else if c == b'"' {
+        read_token(v, Kind::Str)
+    } else if c == b'@' {
+        let name = match v.get(1..) {
+            Some(name) => name,
+            None => return Err(Code::Syntax),
+        };
+        if !is_name(name) {
+            return Err(Code::Syntax);
+        }
+        if name.len() > NAME_MAX {
+            return Err(Code::Long);
+        }
+        return Ok(RawValue::EntityRef(owned(name)));
+    } else if let Some(path) = after(v, b"asset:") {
+        match read_token(path, Kind::Str) {
+            Ok(RawValue::Str(p)) => Ok(RawValue::AssetRef(p)),
+            Ok(_) => Err(TextErr::Str),
+            Err(e) => Err(e),
+        }
+    } else if v == b"true" {
+        return Ok(RawValue::Bool(true));
+    } else if v == b"false" {
+        return Ok(RawValue::Bool(false));
+    } else if is_upper(c) {
+        if is_word(v, true, 3) {
+            return Ok(RawValue::EnumVal(owned(v)));
+        }
+        return Err(Code::Syntax);
+    } else if c == b'-' || is_digit(c) {
+        if let Some(degrees) = before(v, b"deg") {
+            match read_token(degrees, Kind::Decimal) {
+                Ok(RawValue::Decimal(x)) => Ok(RawValue::Angle(x)),
+                Ok(_) => Err(TextErr::Number),
+                Err(e) => Err(e),
+            }
+        } else if has_byte(v, b'.') > 0 {
+            read_token(v, Kind::Decimal)
+        } else {
+            read_token(v, Kind::Int)
+        }
+    } else {
+        return Err(Code::Syntax);
+    };
+    match got {
+        Ok(value) => Ok(value),
+        Err(TextErr::Range) => Err(Code::Range),
+        Err(_) => Err(Code::Syntax),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tok<'a> {
+    text: &'a [u8],
+    start: usize,
+    end: usize,
+}
+
+/// One line's tokens, and how many have been read.
+#[derive(Drop)]
+struct Line<'a> {
+    text: &'a [u8],
+    toks: Vec<(usize, usize)>,
+    next: usize,
+    number: u32,
+}
+
+impl<'a> Line<'a> {
+    #[total]
+    fn at(&self, k: usize) -> Option<Tok<'a>> {
+        let (start, end) = match self.toks.get(k) {
+            Some(span) => *span,
+            None => return None,
+        };
+        match self.text.get(start..end) {
+            Some(text) => Some(Tok { text, start, end }),
+            None => None,
+        }
+    }
+
+    #[total]
+    fn peek(&self) -> Option<Tok<'a>> {
+        self.at(self.next)
+    }
+
+    #[total]
+    fn skip(&mut self) {
+        self.next = self.next.saturating_add(1);
+    }
+
+    #[total]
+    fn error(&self, code: Code, at: usize, message: String, fix: String) -> Diagnostic {
+        diagnostic(code, self.number, one_based(at), message, fix)
+    }
+
+    /// SCN001 at the next token, or at the end of the line: `what` was expected.
+    #[total]
+    fn expected(&self, what: &[u8]) -> Diagnostic {
+        match self.peek() {
+            Some(tok) => self.error(
+                Code::Syntax,
+                tok.start,
+                text(&[b"expected ", what, b", found `", tok.text, b"`"]),
+                text(&[b"write ", what, b" here"]),
+            ),
+            None => self.error(Code::Syntax, self.text.len(), text(&[b"expected ", what]), text(&[b"add ", what])),
+        }
+    }
+
+    /// SCN001 for a word that is none of `words`, with the nearest as the fix and as an edit.
+    #[total]
+    fn unknown(&self, tok: Tok<'a>, words: &[&[u8]], what: &[u8]) -> Diagnostic {
+        let suggestion = match words.get(nearest(tok.text, words)) {
+            Some(word) => *word,
+            None => b"",
+        };
+        let mut d = self.error(
+            Code::Syntax,
+            tok.start,
+            text(&[b"unknown ", what, b" `", tok.text, b"`"]),
+            text(&[b"did you mean `", suggestion, b"`?"]),
+        );
+        let mut fixed_line = Vec::new();
+        if let (Some(head), Some(tail)) = (self.text.get(..tok.start), self.text.get(tok.end..)) {
+            fixed_line.extend_from_slice(head);
+            fixed_line.extend_from_slice(suggestion);
+            fixed_line.extend_from_slice(tail);
+            if let Ok(replacement) = String::from_utf8(fixed_line) {
+                d.edits.push(Edit { file: String::new(), line: self.number, change: Change::Replace(replacement) });
+            }
+        }
+        d
+    }
+
+    /// A name, with its 0-based column.
+    #[total]
+    fn name(&mut self, what: &[u8]) -> Result<(Vec<u8>, usize), Diagnostic> {
+        let Some(tok) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        if !is_name(tok.text) {
+            return Err(self.expected(what));
+        }
+        if tok.text.len() > NAME_MAX {
+            return Err(self.long(tok.text, tok.start));
+        }
+        self.skip();
+        Ok((owned(tok.text), tok.start))
+    }
+
+    #[total]
+    fn long(&self, name: &[u8], at: usize) -> Diagnostic {
+        self.error(
+            Code::Long,
+            at,
+            text(&[b"the name `", name, b"` is over 31 bytes"]),
+            text(&[b"use a name of at most 31 bytes"]),
+        )
+    }
+
+    /// The line has no more tokens.
+    #[total]
+    fn end(&self) -> Result<(), Diagnostic> {
+        match self.peek() {
+            Some(_) => Err(self.expected(b"the end of the line")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The edit distance between `a` and `b`: insertions, deletions and substitutions.
+#[total]
+fn distance(a: &[u8], b: &[u8]) -> usize {
+    let mut row: Vec<usize> = Vec::new();
+    for j in 0..b.len() + 1 {
+        row.push(j);
+    }
+    for i in 0..a.len() {
+        let mut diagonal = match row.get(0) {
+            Some(v) => *v,
+            None => 0,
+        };
+        if let Some(first) = row.get_mut(0) {
+            *first = i + 1;
+        }
+        for j in 0..b.len() {
+            let up = match row.get(j + 1) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let left = match row.get(j) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let cost = if a[i] == b[j] { 0 } else { 1 };
+            let mut best = diagonal.saturating_add(cost);
+            if up.saturating_add(1) < best {
+                best = up.saturating_add(1);
+            }
+            if left.saturating_add(1) < best {
+                best = left.saturating_add(1);
+            }
+            diagonal = up;
+            if let Some(cell) = row.get_mut(j + 1) {
+                *cell = best;
+            }
+        }
+    }
+    match row.get(b.len()) {
+        Some(v) => *v,
+        None => 0,
+    }
+}
+
+/// The index of the word in `words` nearest `word`, the first of equals.
+#[total]
+fn nearest(word: &[u8], words: &[&[u8]]) -> usize {
+    let mut best = 0;
+    let mut best_distance = usize::MAX;
+    for k in 0..words.len() {
+        let d = distance(word, words[k]);
+        if d < best_distance {
+            best = k;
+            best_distance = d;
+        }
+    }
+    best
+}
+
+#[derive(Drop)]
+struct Parser {
+    doc: SceneDoc,
+    diags: Vec<Diagnostic>,
+    /// The last `entity` line had an error, so the component lines under it are checked but kept nowhere.
+    broken: bool,
+}
+
+impl Parser {
+    /// Whether `name` is an entity above, or one of the prefab entities `<instance>/<name>` of an instance above.
+    #[total]
+    fn declared(&self, name: &[u8]) -> bool {
+        for e in self.doc.entities.iter() {
+            if e.name.as_slice() == name {
+                return true;
+            }
+            if e.prefab.is_some() {
+                if let Some(rest) = after(name, e.name.as_slice()) {
+                    if let Some(slash) = rest.first() {
+                        if *slash == b'/' && rest.len() > 1 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[total]
+    fn statement(&mut self, line: &mut Line, indented: bool) -> Result<(), Diagnostic> {
+        if indented {
+            return self.component(line);
+        }
+        let Some(tok) = line.peek() else {
+            return Ok(());
+        };
+        if tok.text == b"entity" {
+            line.skip();
+            let result = self.entity(line);
+            self.broken = result.is_err();
+            result
+        } else if tok.text == b"capacity" {
+            line.skip();
+            self.capacity(line, tok.start)
+        } else if is_word(tok.text, false, 3) {
+            let words: [&[u8]; 2] = [b"entity", b"capacity"];
+            Err(line.unknown(tok, &words, b"line"))
+        } else {
+            Err(line.expected(b"`entity`, `capacity` or an indented component line"))
+        }
+    }
+
+    /// `capacity (entities | Comp) count`, after `capacity` at `at`.
+    #[total]
+    fn capacity(&mut self, line: &mut Line, at: usize) -> Result<(), Diagnostic> {
+        if self.doc.entities.len() > 0 {
+            return Err(line.error(
+                Code::Late,
+                at,
+                text(&[b"a capacity line after the first entity"]),
+                text(&[b"move the capacity lines above the first `entity` line"]),
+            ));
+        }
+        let what: &[u8] = b"`entities` or a component name";
+        let Some(name) = line.peek() else {
+            return Err(line.expected(what));
+        };
+        if !(name.text == b"entities" || is_comp_name(name.text)) {
+            return Err(line.expected(what));
+        }
+        line.skip();
+        let Some(tok) = line.peek() else {
+            return Err(line.expected(b"a count"));
+        };
+        let count = match read_token(tok.text, Kind::Int) {
+            Ok(RawValue::Int(n)) => n,
+            Err(TextErr::Range) => 4294967296,
+            _ => return Err(line.expected(b"a count")),
+        };
+        if count < 0 {
+            return Err(line.expected(b"a count"));
+        }
+        if count > 4294967295 {
+            return Err(line.error(
+                Code::Range,
+                tok.start,
+                text(&[b"the count `", tok.text, b"` is above 4294967295"]),
+                text(&[b"use a count of at most 4294967295"]),
+            ));
+        }
+        line.skip();
+        line.end()?;
+        for c in self.doc.capacities.iter() {
+            if c.name.as_slice() == name.text {
+                return Err(line.error(
+                    Code::Twice,
+                    name.start,
+                    text(&[b"a second capacity for `", name.text, b"`"]),
+                    text(&[b"keep one `capacity ", name.text, b"` line"]),
+                ));
+            }
+        }
+        self.doc.capacities.push(Capacity { name: owned(name.text), count: count as u32, line: line.number });
+        Ok(())
+    }
+
+    /// `entity name [parent name] [from "path"]`, after `entity`.
+    #[total]
+    fn entity(&mut self, line: &mut Line) -> Result<(), Diagnostic> {
+        let (name, name_at) = line.name(b"an entity name")?;
+        let mut parent: Option<(Vec<u8>, usize)> = None;
+        if let Some(tok) = line.peek() {
+            if tok.text == b"parent" {
+                line.skip();
+                parent = Some(line.name(b"the parent's name")?);
+            }
+        }
+        let mut prefab = None;
+        if let Some(tok) = line.peek() {
+            if tok.text == b"from" {
+                line.skip();
+                let Some(path) = line.peek() else {
+                    return Err(line.expected(b"a quoted prefab path"));
+                };
+                match read_token(path.text, Kind::Str) {
+                    Ok(RawValue::Str(p)) => prefab = Some(p),
+                    _ => return Err(line.expected(b"a quoted prefab path")),
+                }
+                line.skip();
+            }
+        }
+        if let Some(tok) = line.peek() {
+            if is_word(tok.text, false, 3) {
+                let words: [&[u8]; 2] = [b"parent", b"from"];
+                return Err(line.unknown(tok, &words, b"option"));
+            }
+        }
+        line.end()?;
+        for e in self.doc.entities.iter() {
+            if e.name.as_slice() == name.as_slice() {
+                return Err(line.error(
+                    Code::Duplicate,
+                    name_at,
+                    text(&[b"a second entity named `", name.as_slice(), b"`"]),
+                    text(&[b"give each entity its own name"]),
+                ));
+            }
+        }
+        let parent = match parent {
+            Some((p, at)) => {
+                if !self.declared(p.as_slice()) {
+                    return Err(line.error(
+                        Code::Parent,
+                        at,
+                        text(&[b"the parent `", p.as_slice(), b"` is not an entity above this line"]),
+                        text(&[b"declare `", p.as_slice(), b"` before its children"]),
+                    ));
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        self.doc.entities.push(EntityDoc { name, parent, prefab, comps: Vec::new(), line: line.number });
+        Ok(())
+    }
+
+    /// `  Comp field=value...`, belonging to the last entity.
+    #[total]
+    fn component(&mut self, line: &mut Line) -> Result<(), Diagnostic> {
+        let Some(tok) = line.peek() else {
+            return Ok(());
+        };
+        if self.doc.entities.len() == 0 && !self.broken {
+            return Err(line.error(
+                Code::Orphan,
+                tok.start,
+                text(&[b"a component line before any entity"]),
+                text(&[b"put an `entity` line above it"]),
+            ));
+        }
+        if !is_comp_name(tok.text) {
+            return Err(line.expected(b"a component name such as `Transform`"));
+        }
+        let mut fields: Vec<Field> = Vec::new();
+        for k in 1..line.toks.len() {
+            let Some(f) = line.at(k) else {
+                continue;
+            };
+            line.next = k;
+            let mut eq = f.text.len();
+            for i in 0..f.text.len() {
+                if f.text[i] == b'=' && eq == f.text.len() {
+                    eq = i;
+                }
+            }
+            let (Some(key), Some(raw)) = (f.text.get(..eq), f.text.get(eq.saturating_add(1)..)) else {
+                return Err(line.expected(b"`field=value`"));
+            };
+            if eq == f.text.len() || !is_word(key, false, 1) {
+                return Err(line.expected(b"`field=value`, with a lower-case field name"));
+            }
+            for g in fields.iter() {
+                if g.name.as_slice() == key {
+                    return Err(line.error(
+                        Code::Twice,
+                        f.start,
+                        text(&[b"the field `", key, b"` is given twice"]),
+                        text(&[b"keep one `", key, b"=`"]),
+                    ));
+                }
+            }
+            let at = f.start.saturating_add(eq).saturating_add(1);
+            let v = match value(raw) {
+                Ok(v) => v,
+                Err(Code::Range) => {
+                    return Err(line.error(
+                        Code::Range,
+                        at,
+                        text(&[b"`", raw, b"` is out of range"]),
+                        text(&[b"use a smaller number: decimals lie in -32768..32768, integers in 64 bits"]),
+                    ));
+                }
+                Err(Code::Long) => {
+                    let name = match raw.get(1..) {
+                        Some(name) => name,
+                        None => raw,
+                    };
+                    return Err(line.long(name, at.saturating_add(1)));
+                }
+                Err(_) => {
+                    return Err(line.error(
+                        Code::Syntax,
+                        at,
+                        text(&[b"`", raw, b"` is not a value"]),
+                        text(&[
+                            b"write a number, 60deg, true, false, \"text\", (x,y,z), (x,y,z,w), @name, ",
+                            b"asset:\"path\" or an upper-case word, with no spaces inside",
+                        ]),
+                    ));
+                }
+            };
+            fields.push(Field { name: owned(key), value: v, col: one_based(f.start) });
+        }
+        let comp = CompLine { name: owned(tok.text), fields, line: line.number, col: one_based(tok.start) };
+        if self.broken {
+            return Ok(());
+        }
+        let Some(entity) = self.doc.entities.last_mut() else {
+            return Ok(());
+        };
+        for c in entity.comps.iter() {
+            if c.name.as_slice() == tok.text {
+                return Err(line.error(
+                    Code::Twice,
+                    tok.start,
+                    text(&[b"a second `", tok.text, b"` line for this entity"]),
+                    text(&[b"set all of its fields on one line"]),
+                ));
+            }
+        }
+        entity.comps.push(comp);
+        Ok(())
+    }
+}
+
+/// Reads a `.scene` file. On `Err`, every problem found, one per line at most, in line order.
+#[total]
+pub fn read(text_bytes: &[u8]) -> Result<SceneDoc, Vec<Diagnostic>> {
+    let mut p = Parser {
+        doc: SceneDoc { capacities: Vec::new(), entities: Vec::new() },
+        diags: Vec::new(),
+        broken: false,
+    };
+    let spans = line_spans(text_bytes);
+    let mut header = false;
+    let mut other_version = false;
+    for k in 0..spans.len() {
+        let (start, end) = spans[k];
+        let Some(raw) = text_bytes.get(start..end) else {
+            continue;
+        };
+        let bytes = match raw.split_last() {
+            Some((last, rest)) if *last == b'\r' => rest,
+            _ => raw,
+        };
+        let toks = tokens(bytes);
+        if toks.len() == 0 {
+            continue;
+        }
+        let indented = match bytes.first() {
+            Some(c) => *c == b' ' || *c == b'\t',
+            None => false,
+        };
+        let mut line = Line { text: bytes, toks, next: 0, number: one_based(k) };
+        if k == 0 && !indented {
+            let first = line.at(0);
+            let version = line.at(1);
+            if let (Some(a), Some(b), None) = (first, version, line.at(2)) {
+                header = a.text == b"mimesis-scene" && b.text == b"1";
+            }
+            // A header of another version is reported as such, not read as a line too.
+            other_version = !header
+                && match first {
+                    Some(tok) => tok.text == b"mimesis-scene",
+                    None => false,
+                };
+            if header || other_version {
+                continue;
+            }
+        }
+        if let Err(d) = p.statement(&mut line, indented) {
+            p.diags.push(d);
+        }
+    }
+    let mut out = Vec::new();
+    if other_version {
+        out.push(diagnostic(
+            Code::Syntax,
+            1,
+            1,
+            text(&[b"this build reads `mimesis-scene 1` only"]),
+            text(&[b"write the scene in version 1"]),
+        ));
+    } else if !header {
+        let mut d = diagnostic(
+            Code::Syntax,
+            1,
+            1,
+            text(&[b"the first line must be `mimesis-scene 1`"]),
+            text(&[b"insert `mimesis-scene 1` as the first line"]),
+        );
+        d.edits.push(Edit { file: String::new(), line: 1, change: Change::Insert(text(&[b"mimesis-scene 1"])) });
+        out.push(d);
+    }
+    for d in p.diags {
+        out.push(d);
+    }
+    if out.len() == 0 { Ok(p.doc) } else { Err(out) }
+}
+
+#[total]
+fn write_value(out: &mut Vec<u8>, v: &RawValue) {
+    match v {
+        RawValue::Int(n) => write_int(out, *n),
+        RawValue::Decimal(x) => write_fx(out, *x),
+        RawValue::Bool(b) => {
+            if *b {
+                out.extend_from_slice(b"true");
+            } else {
+                out.extend_from_slice(b"false");
+            }
+        }
+        RawValue::Str(s) => write_string(out, s.as_slice()),
+        RawValue::Vec3(x, y, z) => {
+            out.push(b'(');
+            write_fx(out, *x);
+            out.push(b',');
+            write_fx(out, *y);
+            out.push(b',');
+            write_fx(out, *z);
+            out.push(b')');
+        }
+        RawValue::Quat(x, y, z, w) => {
+            out.push(b'(');
+            write_fx(out, *x);
+            out.push(b',');
+            write_fx(out, *y);
+            out.push(b',');
+            write_fx(out, *z);
+            out.push(b',');
+            write_fx(out, *w);
+            out.push(b')');
+        }
+        RawValue::Angle(x) => {
+            write_fx(out, *x);
+            out.extend_from_slice(b"deg");
+        }
+        RawValue::EntityRef(name) => {
+            out.push(b'@');
+            out.extend_from_slice(name.as_slice());
+        }
+        RawValue::AssetRef(path) => {
+            out.extend_from_slice(b"asset:");
+            write_string(out, path.as_slice());
+        }
+        RawValue::EnumVal(word) => out.extend_from_slice(word.as_slice()),
+    }
+}
+
+/// The document in canonical form: the header, the capacities, then each entity and its component lines, in the
+/// document's order, with single spaces, a two-space indent and no comments or blank lines.
+#[total]
+pub fn write(doc: &SceneDoc) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"mimesis-scene 1\n");
+    for c in doc.capacities.iter() {
+        out.extend_from_slice(b"capacity ");
+        out.extend_from_slice(c.name.as_slice());
+        out.push(b' ');
+        write_int(&mut out, c.count as i64);
+        out.push(b'\n');
+    }
+    for e in doc.entities.iter() {
+        out.extend_from_slice(b"entity ");
+        out.extend_from_slice(e.name.as_slice());
+        if let Some(p) = &e.parent {
+            out.extend_from_slice(b" parent ");
+            out.extend_from_slice(p.as_slice());
+        }
+        if let Some(path) = &e.prefab {
+            out.extend_from_slice(b" from ");
+            write_string(&mut out, path.as_slice());
+        }
+        out.push(b'\n');
+        for c in e.comps.iter() {
+            out.extend_from_slice(b"  ");
+            out.extend_from_slice(c.name.as_slice());
+            for f in c.fields.iter() {
+                out.push(b' ');
+                out.extend_from_slice(f.name.as_slice());
+                out.push(b'=');
+                write_value(&mut out, &f.value);
+            }
+            out.push(b'\n');
+        }
+    }
+    out
+}
