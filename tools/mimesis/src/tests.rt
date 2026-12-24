@@ -1,0 +1,154 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use std::vec::Vec;
+
+fn line(words: &[&'static str]) -> Vec<&'static [u8]> {
+    let mut v: Vec<&'static [u8]> = Vec::new();
+    for w in words {
+        v.push(w.as_bytes());
+    }
+    v
+}
+
+fn parsed(words: &[&'static str]) -> Parsed {
+    match parse(&line(words)) {
+        Ok(p) => p,
+        Err(_) => panic!("the line should parse"),
+    }
+}
+
+fn error(words: &[&'static str]) -> ArgError {
+    match parse(&line(words)) {
+        Ok(_) => panic!("the line should not parse"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn every_command_parses_by_its_name() {
+    for c in COMMANDS {
+        let p = parsed(&[c.name()]);
+        assert!(p.command == Some(c) && p.args.is_empty() && !p.json && !p.quiet && !p.help && p.root.is_none());
+    }
+    let games = [Command::Run, Command::Headless, Command::Package, Command::Mcp, Command::Replay, Command::Screenshot];
+    for c in COMMANDS {
+        assert!(c.needs_game() == games.contains(&c));
+    }
+}
+
+#[test]
+fn global_flags_go_anywhere_and_command_arguments_are_kept_in_order() {
+    let p = parsed(&["--json", "headless", "games/g", "--quiet", "--ticks", "60", "--no-render", "--root", "/r", "-"]);
+    assert!(p.json && p.quiet && !p.help);
+    assert!(p.command == Some(Command::Headless));
+    assert!(p.root == Some(8));
+    // games/g, --ticks and its value, --no-render, and the lone dash, which is an argument.
+    assert!(p.args == [2, 4, 5, 6, 9]);
+    let q = parsed(&["--root", "x", "import"]);
+    assert!(q.root == Some(1) && q.command == Some(Command::Import));
+}
+
+#[test]
+fn help_needs_no_command() {
+    let p = parsed(&["--help"]);
+    assert!(p.help && p.command.is_none());
+    let q = parsed(&["bench", "--help"]);
+    assert!(q.help && q.command == Some(Command::Bench));
+}
+
+#[test]
+fn a_line_without_a_command_or_with_an_unknown_one_is_refused() {
+    assert!(error(&[]) == ArgError::NoCommand);
+    assert!(error(&["--json", "--quiet"]) == ArgError::NoCommand);
+    assert!(error(&["imprt"]) == ArgError::UnknownCommand(0, Command::Import));
+    assert!(error(&["--json", "headles"]) == ArgError::UnknownCommand(1, Command::Headless));
+}
+
+#[test]
+fn an_unknown_flag_names_the_nearest_known_one() {
+    assert!(error(&["--jsn"]) == ArgError::UnknownFlag(0, "--json"));
+    assert!(error(&["-q"]) == ArgError::UnknownFlag(0, "--json"));
+    // A command's flag before the command isn't known yet; the nearest is the first of four at distance 5.
+    assert!(error(&["--ticks", "5", "headless"]) == ArgError::UnknownFlag(0, "--json"));
+    assert!(owner(b"--ticks") == Some(Command::Headless) && owner(b"--web") == Some(Command::Package));
+    assert!(owner(b"--out") == Some(Command::Import) && owner(b"--json").is_none());
+    assert!(error(&["headless", "--tick", "5"]) == ArgError::UnknownFlag(1, "--ticks"));
+    assert!(error(&["timelapse", "d", "--caption", "--fsp", "6"]) == ArgError::UnknownFlag(3, "--fps"));
+    // Another command's flag is unknown to this one.
+    assert!(error(&["bench", "--web"]) == ArgError::UnknownFlag(1, "--help"));
+}
+
+#[test]
+fn a_flag_that_takes_a_value_needs_one() {
+    assert!(error(&["--root"]) == ArgError::NoValue(0));
+    assert!(error(&["import", "--out"]) == ArgError::NoValue(1));
+    // A value may look like a flag: it is taken as written.
+    let p = parsed(&["import", "--out", "--check"]);
+    assert!(p.args == [1, 2]);
+}
+
+#[test]
+fn distance_counts_byte_edits_over_the_first_32_bytes() {
+    assert!(distance(b"kitten", b"sitting") == 3);
+    assert!(distance(b"", b"abc") == 3 && distance(b"abc", b"") == 3 && distance(b"", b"") == 0);
+    assert!(distance(b"--json", b"--json") == 0);
+    assert!(distance(b"--ticks", b"--tick") == 1);
+    let long = [b'a'; 40];
+    assert!(distance(&long, &long[..32]) == 0);
+    assert!(distance(&long, b"") == 32);
+}
+
+fn outcome(words: &[&'static str]) -> Outcome {
+    run(&mut NoGame {}, &NO_GAME, &line(words))
+}
+
+fn has_text(bytes: &[u8], text: &str) -> bool {
+    let t = text.as_bytes();
+    bytes.windows(t.len()).any(|w| w == t)
+}
+
+#[test]
+fn each_outcome_has_its_exit_status_and_code() {
+    let o = outcome(&["--help"]);
+    assert!(o.status == OK && has_text(&o.out, "usage: mimesis") && o.err.is_empty());
+    let o = outcome(&[]);
+    assert!(o.status == USAGE && has_text(&o.err, "error CLI001: no command given"));
+    let o = outcome(&["--jsn"]);
+    assert!(o.status == USAGE && has_text(&o.err, "CLI002") && has_text(&o.err, "did you mean `--json`?"));
+    let o = outcome(&["--ticks", "5", "headless"]);
+    assert!(o.status == USAGE && has_text(&o.err, "`--ticks` is a flag of `mimesis headless`, and goes after"));
+    let o = outcome(&["headless", "g", "--tick", "5"]);
+    assert!(has_text(&o.err, "did you mean `--ticks`? `--tick` is a flag of `mimesis screenshot`"));
+    for c in COMMANDS {
+        let o = outcome(&[c.name()]);
+        if c.needs_game() {
+            assert!(o.status == USAGE && has_text(&o.err, "CLI001") && has_text(&o.err, "the game's own binary"));
+        } else {
+            assert!(o.status == ERROR && has_text(&o.err, "CLI003") && has_text(&o.err, "is not implemented yet"));
+        }
+        assert!(o.out.is_empty());
+    }
+}
+
+#[test]
+fn json_diagnostics_are_one_line_each() {
+    let o = outcome(&["bench", "--json"]);
+    assert!(o.status == ERROR);
+    assert!(o.err.first() == Some(&b'{') && o.err.last() == Some(&b'\n'));
+    assert!(o.err.iter().filter(|b| **b == b'\n').count() == 1);
+    assert!(has_text(&o.err, "\"code\":\"CLI003\"") && has_text(&o.err, "\"docs\":\"docs/diagnostics.md#cli003\""));
+    // Even a line that doesn't parse reports as JSON when --json is on it.
+    let o = outcome(&["--json", "nope"]);
+    assert!(o.status == USAGE && o.err.first() == Some(&b'{') && has_text(&o.err, "\"col\":2"));
+}
+
+#[test]
+fn a_game_binary_runs_the_game_commands() {
+    let info = GameInfo { name: "gilt_coast", input_map: "games/gilt_coast/input.actions", presets: &["gilt"] };
+    let o = run(&mut NoGame {}, &info, &line(&["headless", "games/gilt_coast", "--ticks", "60"]));
+    assert!(o.status == ERROR && has_text(&o.err, "`gilt_coast headless` is not implemented yet"));
+    let o = run(&mut NoGame {}, &info, &line(&["--help"]));
+    assert!(has_text(&o.out, "usage: gilt_coast"));
+}

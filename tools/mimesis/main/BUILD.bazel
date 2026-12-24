@@ -1,0 +1,15 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# //tools/mimesis:mimesis: the command line with no game (specs/0010-agent-interface.md, "Crates and binaries").
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "mimesis",
+    visibility = ["//tools/mimesis:__pkg__"],
+    deps = [
+        "//tools/mimesis:mimesis_cli",
+        "@rattle//library/std",
+    ],
+)

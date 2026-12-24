@@ -1,0 +1,49 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The mimesis command line (specs/0010-agent-interface.md, "CLI"): the mimesis_cli library that each game's binary
+# calls with its Game, and :mimesis, the binary with no game, for the commands that need none.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_library(
+    name = "mimesis_cli",
+    const_eval = True,  # the flag tables are constants that flags() lends out
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/app",
+        "//engine/diag",
+        "//engine/ecs",
+        "//engine/world",
+        "//tools/agent_diag",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "mimesis",
+    actual = "//tools/mimesis/main:mimesis",
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":mimesis_cli",
+)
+
+# Usage errors and exit codes of the binary, for every command.
+sh_test(
+    name = "cli",
+    size = "small",
+    srcs = ["tests/cli.sh"],
+    data = ["//tools/mimesis/main:mimesis"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":cli",
+        ":unit",
+    ],
+)

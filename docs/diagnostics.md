@@ -22,6 +22,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="bud003"></a>BUD003 | info | within budget |
 | <a id="cli001"></a>CLI001 | error | usage error |
 | <a id="cli002"></a>CLI002 | error | unknown flag |
+| <a id="cli003"></a>CLI003 | error | command not implemented yet |
 | <a id="cli900"></a>CLI900 | error | internal fault |
 | <a id="gam020"></a>GAM020 | error | race replay never finished |
 | <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |

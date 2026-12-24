@@ -1,0 +1,337 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The command line (specs/0010-agent-interface.md, "CLI"): a hand-written parser over the arguments' bytes, total,
+//! that allocates only its result. Global flags may come anywhere; a command's own flags come after it.
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Run,
+    Headless,
+    Import,
+    Package,
+    Bench,
+    Mcp,
+    Replay,
+    Screenshot,
+    Golden,
+    Review,
+    Timelapse,
+}
+
+/// A flag, and whether it takes the argument after it as its value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Flag {
+    pub name: &'static str,
+    pub value: bool,
+}
+
+/// Every command, in the order `--help` lists them.
+pub const COMMANDS: [Command; 11] = [
+    Command::Run,
+    Command::Headless,
+    Command::Import,
+    Command::Package,
+    Command::Bench,
+    Command::Mcp,
+    Command::Replay,
+    Command::Screenshot,
+    Command::Golden,
+    Command::Review,
+    Command::Timelapse,
+];
+
+/// The flags every command takes. `--root`'s value is the project root, `.` if it isn't given.
+pub const GLOBAL: [Flag; 4] = [Flag { name: "--json", value: false }, Flag { name: "--root", value: true }, Flag { name: "--quiet", value: false }, Flag { name: "--help", value: false }];
+
+// Each command's own flags, from specs/0010-agent-interface.md, 0011 and 0014.
+const RUN: [Flag; 4] = [Flag { name: "--track", value: true }, Flag { name: "--seed", value: true }, Flag { name: "--record", value: true }, Flag { name: "--preset", value: true }];
+const HEADLESS: [Flag; 12] = [
+    Flag { name: "--ticks", value: true },
+    Flag { name: "--replay", value: true },
+    Flag { name: "--seed", value: true },
+    Flag { name: "--screenshot", value: true },
+    Flag { name: "--hash-out", value: true },
+    Flag { name: "--no-render", value: false },
+    Flag { name: "--capture-rgb", value: true },
+    Flag { name: "--capture-y4m", value: true },
+    Flag { name: "--capture-wav", value: true },
+    Flag { name: "--shots", value: true },
+    Flag { name: "--from", value: true },
+    Flag { name: "--to", value: true },
+];
+const IMPORT: [Flag; 5] =
+    [Flag { name: "--src", value: true }, Flag { name: "--out", value: true }, Flag { name: "--cache", value: true }, Flag { name: "--preset", value: true }, Flag { name: "--check", value: false }];
+const PACKAGE: [Flag; 2] = [Flag { name: "--out", value: true }, Flag { name: "--web", value: false }];
+const BENCH: [Flag; 1] = [Flag { name: "--suite", value: true }];
+const MCP: [Flag; 1] = [Flag { name: "--trace-screenshots", value: true }];
+const REPLAY: [Flag; 4] = [Flag { name: "--out", value: true }, Flag { name: "--verify", value: false }, Flag { name: "--until", value: true }, Flag { name: "--race", value: false }];
+const SCREENSHOT: [Flag; 7] = [
+    Flag { name: "--tick", value: true },
+    Flag { name: "--out", value: true },
+    Flag { name: "--replay", value: true },
+    Flag { name: "--camera", value: true },
+    Flag { name: "--debug", value: false },
+    Flag { name: "--preset", value: true },
+    Flag { name: "--scale", value: true },
+];
+const GOLDEN: [Flag; 1] = [Flag { name: "--reference", value: true }];
+const REVIEW: [Flag; 2] = [Flag { name: "--preset", value: true }, Flag { name: "--assets", value: false }];
+const TIMELAPSE: [Flag; 3] = [Flag { name: "--out", value: true }, Flag { name: "--fps", value: true }, Flag { name: "--caption", value: false }];
+
+impl Command {
+    #[total]
+    pub fn name(self) -> &'static str {
+        match self {
+            Command::Run => "run",
+            Command::Headless => "headless",
+            Command::Import => "import",
+            Command::Package => "package",
+            Command::Bench => "bench",
+            Command::Mcp => "mcp",
+            Command::Replay => "replay",
+            Command::Screenshot => "screenshot",
+            Command::Golden => "golden",
+            Command::Review => "review",
+            Command::Timelapse => "timelapse",
+        }
+    }
+
+    /// Whether the command runs a game's step, so only a game's own binary can do it (specs/0010, "Crates and
+    /// binaries": Rattle can't load code at run time).
+    #[total]
+    pub fn needs_game(self) -> bool {
+        match self {
+            Command::Run | Command::Headless | Command::Package | Command::Mcp | Command::Replay | Command::Screenshot => {
+                true
+            }
+            Command::Import | Command::Bench | Command::Golden | Command::Review | Command::Timelapse => false,
+        }
+    }
+
+    /// The command's own flags.
+    #[total]
+    pub fn flags(self) -> &'static [Flag] {
+        match self {
+            Command::Run => &RUN,
+            Command::Headless => &HEADLESS,
+            Command::Import => &IMPORT,
+            Command::Package => &PACKAGE,
+            Command::Bench => &BENCH,
+            Command::Mcp => &MCP,
+            Command::Replay => &REPLAY,
+            Command::Screenshot => &SCREENSHOT,
+            Command::Golden => &GOLDEN,
+            Command::Review => &REVIEW,
+            Command::Timelapse => &TIMELAPSE,
+        }
+    }
+}
+
+/// A command line that parses. Arguments are kept as their indices in `argv`.
+#[derive(Drop)]
+pub struct Parsed {
+    pub json: bool,
+    pub quiet: bool,
+    pub help: bool,
+    /// The argument after `--root`.
+    pub root: Option<usize>,
+    /// `None` only with `--help`.
+    pub command: Option<Command>,
+    /// The command's own arguments, in order: its positionals, and its flags each followed by its value if it takes
+    /// one.
+    pub args: Vec<usize>,
+}
+
+/// Why a command line doesn't parse. Each names its argument by its index in `argv`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArgError {
+    /// No command, and no `--help`.
+    NoCommand,
+    /// The argument isn't a command; the second is the command nearest it.
+    UnknownCommand(usize, Command),
+    /// Neither the global flags nor the command know the flag; the second is the known flag nearest it.
+    UnknownFlag(usize, &'static str),
+    /// The flag takes a value, and nothing follows it.
+    NoValue(usize),
+}
+
+/// Whether `a` is written as a flag: a dash and something more. A lone `-` is an argument (standard output).
+#[total]
+fn is_flag(a: &[u8]) -> bool {
+    a.len() > 1 && a[0] == b'-'
+}
+
+#[total]
+fn find(flags: &[Flag], a: &[u8]) -> Option<Flag> {
+    let mut k: usize = 0;
+    while k < flags.len() {
+        if flags[k].name.as_bytes() == a {
+            return Some(flags[k]);
+        }
+        k += 1;
+    }
+    None
+}
+
+#[total]
+fn command(a: &[u8]) -> Option<Command> {
+    let mut k: usize = 0;
+    while k < COMMANDS.len() {
+        if COMMANDS[k].name().as_bytes() == a {
+            return Some(COMMANDS[k]);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The first command that has the flag `a`, if one does.
+#[total]
+pub fn owner(a: &[u8]) -> Option<Command> {
+    let mut k: usize = 0;
+    while k < COMMANDS.len() {
+        if find(COMMANDS[k].flags(), a).is_some() {
+            return Some(COMMANDS[k]);
+        }
+        k += 1;
+    }
+    None
+}
+
+#[total]
+pub fn parse(argv: &[&[u8]]) -> Result<Parsed, ArgError> {
+    let mut p = Parsed { json: false, quiet: false, help: false, root: None, command: None, args: Vec::new() };
+    let mut i: usize = 0;
+    while i < argv.len() {
+        let a = argv[i];
+        if !is_flag(a) {
+            match p.command {
+                Some(_) => p.args.push(i),
+                None => match command(a) {
+                    Some(c) => p.command = Some(c),
+                    None => return Err(ArgError::UnknownCommand(i, nearest_command(a))),
+                },
+            }
+            i += 1;
+        } else if a == "--json".as_bytes() {
+            p.json = true;
+            i += 1;
+        } else if a == "--quiet".as_bytes() {
+            p.quiet = true;
+            i += 1;
+        } else if a == "--help".as_bytes() {
+            p.help = true;
+            i += 1;
+        } else if a == "--root".as_bytes() {
+            if i + 1 >= argv.len() {
+                return Err(ArgError::NoValue(i));
+            }
+            p.root = Some(i + 1);
+            i += 2;
+        } else {
+            let own: &[Flag] = match p.command {
+                Some(c) => c.flags(),
+                None => &[],
+            };
+            match find(own, a) {
+                None => return Err(ArgError::UnknownFlag(i, nearest_flag(a, own))),
+                Some(f) => {
+                    p.args.push(i);
+                    if f.value {
+                        if i + 1 >= argv.len() {
+                            return Err(ArgError::NoValue(i));
+                        }
+                        p.args.push(i + 1);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    if p.command.is_none() && !p.help {
+        return Err(ArgError::NoCommand);
+    }
+    Ok(p)
+}
+
+/// The global flag or flag of `own` nearest `a` by edit distance, the first of those nearest.
+#[total]
+fn nearest_flag(a: &[u8], own: &[Flag]) -> &'static str {
+    let mut best = GLOBAL[0].name;
+    let mut least = distance(a, best.as_bytes());
+    let mut k: usize = 1;
+    while k < GLOBAL.len() {
+        let d = distance(a, GLOBAL[k].name.as_bytes());
+        if d < least {
+            best = GLOBAL[k].name;
+            least = d;
+        }
+        k += 1;
+    }
+    let mut j: usize = 0;
+    while j < own.len() {
+        let d = distance(a, own[j].name.as_bytes());
+        if d < least {
+            best = own[j].name;
+            least = d;
+        }
+        j += 1;
+    }
+    best
+}
+
+/// The command nearest `a` by edit distance, the first of those nearest.
+#[total]
+fn nearest_command(a: &[u8]) -> Command {
+    let mut best = COMMANDS[0];
+    let mut least = distance(a, best.name().as_bytes());
+    let mut k: usize = 1;
+    while k < COMMANDS.len() {
+        let d = distance(a, COMMANDS[k].name().as_bytes());
+        if d < least {
+            best = COMMANDS[k];
+            least = d;
+        }
+        k += 1;
+    }
+    best
+}
+
+#[total]
+fn min3(a: u32, b: u32, c: u32) -> u32 {
+    let m = if a < b { a } else { b };
+    if m < c { m } else { c }
+}
+
+/// The edit distance between `a` and `b` (insertions, deletions and substitutions of a byte), counting only their
+/// first 32 bytes, which is more than any flag or command has.
+#[total]
+pub fn distance(a: &[u8], b: &[u8]) -> u32 {
+    let la = if a.len() > 32 { 32 } else { a.len() };
+    let lb = if b.len() > 32 { 32 } else { b.len() };
+    let mut prev = [0u32; 33];
+    let mut col: usize = 0;
+    while col <= lb {
+        prev[col] = col as u32;
+        col += 1;
+    }
+    let mut row: usize = 1;
+    while row <= la {
+        let mut cur = [0u32; 33];
+        cur[0] = row as u32;
+        let mut j: usize = 1;
+        while j <= lb {
+            let cost = if a[row - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = min3(prev[j].saturating_add(1), cur[j - 1].saturating_add(1), prev[j - 1].saturating_add(cost));
+            j += 1;
+        }
+        prev = cur;
+        row += 1;
+    }
+    prev[lb]
+}

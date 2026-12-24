@@ -1,0 +1,26 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `mimesis`: the command line with no game, for the commands that need none. A game's binary is this `main` with
+//! its own `Game` and `GameInfo` (specs/0010-agent-interface.md, "Crates and binaries").
+
+use mimesis_cli::{run_cli, GameInfo, NoGame};
+use std::string::String;
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    let mut owned: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        owned.push(a);
+    }
+    let mut argv: Vec<&[u8]> = Vec::new();
+    for a in &owned {
+        argv.push(a.as_bytes());
+    }
+    let info = GameInfo { name: "", input_map: "", presets: &[] };
+    let status = run_cli(&mut NoGame {}, &info, &argv);
+    if (0..=255).contains(&status) { status as u8 } else { 3 }
+}
