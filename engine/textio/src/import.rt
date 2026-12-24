@@ -1,0 +1,287 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Import mode: the decimals that exporters write, read exactly. Only the OBJ and glTF importers use it; every engine
+//! text format stays strict.
+//!
+//! A decimal `[+-]digits[.digits][(e|E)[+-]digits]` is `m · 10^e`, where `m` is a big integer of its first 50
+//! significant digits. The digits after them can't change the rounding: a halfway point between two `Fxw` values is
+//! an odd number over 2^33 below 2^31, which has at most 43 significant digits, so none lies above the truncated
+//! value and at or below the true one. The value is then `round(m · 10^e · 2^bits)` by integer multiplication and
+//! long division, which never exceeds 2^272.
+
+use fixed::{Fx, Fxw};
+
+use crate::line::TextErr;
+
+/// A non-negative integer, least significant limb first.
+type Big = [u64; 24];
+
+/// Significant digits kept exactly.
+const KEPT: u32 = 50;
+
+const LIMB: u128 = 18446744073709551616;
+
+/// `b · 10 + d`, dropping what passes the top limb.
+#[total]
+fn times10_plus(b: &mut Big, d: u64) {
+    let mut carry = d;
+    for i in 0..24 {
+        let t = (b[i] as u128) * 10 + (carry as u128);
+        b[i] = (t % LIMB) as u64;
+        carry = (t / LIMB) as u64;
+    }
+}
+
+/// `b · 2`, dropping what passes the top limb.
+#[total]
+fn double(b: &mut Big) {
+    let mut carry: u64 = 0;
+    for i in 0..24 {
+        let x = b[i];
+        b[i] = (x << 1) | carry;
+        carry = x >> 63;
+    }
+}
+
+/// `b / 2`, rounded down.
+#[total]
+fn halve(b: &mut Big) {
+    let mut carry: u64 = 0;
+    for k in 0..24 {
+        let i = 23 - k;
+        let x = b[i];
+        b[i] = (x >> 1) | (carry << 63);
+        carry = x & 1;
+    }
+}
+
+/// `a + b`, dropping what passes the top limb.
+#[total]
+fn add(a: &mut Big, b: &Big) {
+    let mut carry = false;
+    for i in 0..24 {
+        let t = (a[i] as u128) + (b[i] as u128) + if carry { 1 } else { 0 };
+        a[i] = (t % LIMB) as u64;
+        carry = t >= LIMB;
+    }
+}
+
+/// `a − b`, for `a ≥ b`.
+#[total]
+fn subtract(a: &mut Big, b: &Big) {
+    let mut borrow = false;
+    for i in 0..24 {
+        let x = a[i] as u128;
+        let y = (b[i] as u128) + if borrow { 1 } else { 0 };
+        if x >= y {
+            a[i] = (x - y) as u64;
+            borrow = false;
+        } else {
+            a[i] = (x + LIMB - y) as u64;
+            borrow = true;
+        }
+    }
+}
+
+/// Whether `a ≥ b`.
+#[total]
+fn at_least(a: &Big, b: &Big) -> bool {
+    for k in 0..24 {
+        let i = 23 - k;
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+#[total]
+fn is_zero(b: &Big) -> bool {
+    for i in 0..24 {
+        if b[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// `round(m · 10^e · 2^bits)`, halves up, or `None` if that is 2^64 or more.
+#[total]
+fn magnitude(m: Big, e: i64, bits: u32) -> Option<u64>
+    requires { bits ≤ 32 }
+{
+    if is_zero(&m) {
+        return Some(0);
+    }
+    // m ≥ 1, so with e ≥ 10 the value is at least 10^10, beyond any Fxw; m < 10^50, so with e < −62 it is below
+    // 10^-12, under half of 2^-32.
+    if e >= 10 {
+        return None;
+    }
+    if e < -62 {
+        return Some(0);
+    }
+    // round(P · 2^bits / Q) = floor((2 · P · 2^bits + Q) / 2Q), with P = m · 10^max(e, 0) and Q = 10^max(−e, 0).
+    let mut num = m;
+    let mut den: Big = [0; 24];
+    den[0] = 1;
+    if e >= 0 {
+        for _ in 0..e {
+            times10_plus(&mut num, 0);
+        }
+    } else {
+        for _ in 0..(-e) {
+            times10_plus(&mut den, 0);
+        }
+    }
+    for _ in 0..(bits + 1) {
+        double(&mut num);
+    }
+    add(&mut num, &den);
+    double(&mut den);
+    // The quotient fits in 64 bits if num < den · 2^64. Then long division, one bit at a time from bit 63.
+    let mut d = den;
+    for _ in 0..64 {
+        double(&mut d);
+    }
+    if at_least(&num, &d) {
+        return None;
+    }
+    halve(&mut d);
+    let mut q: u64 = 0;
+    for _ in 0..64 {
+        q = q << 1;
+        if at_least(&num, &d) {
+            subtract(&mut num, &d);
+            q = q | 1;
+        }
+        halve(&mut d);
+    }
+    Some(q)
+}
+
+/// Where the reader is in a decimal.
+#[derive(Clone, Copy)]
+enum At {
+    Start,
+    Sign,
+    Whole,
+    Point,
+    Fraction,
+    E,
+    ExponentSign,
+    Exponent,
+}
+
+/// A decimal in import mode: whether it is negative, `m` and `e`.
+#[derive(Clone, Copy)]
+struct Decimal {
+    neg: bool,
+    m: Big,
+    e: i64,
+}
+
+/// Reads all of `s` as a decimal in import mode.
+#[total]
+fn decimal(s: &[u8]) -> Result<Decimal, TextErr> {
+    let mut at = At::Start;
+    let mut neg = false;
+    let mut m: Big = [0; 24];
+    let mut kept: u32 = 0;
+    // The power of ten of m's last digit, before the exponent; saturating, since a decimal may be any length.
+    let mut scale: i64 = 0;
+    let mut exp_neg = false;
+    let mut exp: u32 = 0;
+    for j in 0..s.len() {
+        let c = s[j];
+        let digit = c >= b'0' && c <= b'9';
+        let d: u64 = if digit { (c - b'0') as u64 } else { 0 };
+        let whole = digit
+            && match at {
+                At::Start | At::Sign | At::Whole => true,
+                _ => false,
+            };
+        let fraction = digit
+            && match at {
+                At::Point | At::Fraction => true,
+                _ => false,
+            };
+        if whole || fraction {
+            if kept < KEPT {
+                if kept > 0 || d > 0 {
+                    times10_plus(&mut m, d);
+                    kept += 1;
+                }
+                if fraction {
+                    scale = scale.saturating_sub(1);
+                }
+            } else if whole {
+                scale = scale.saturating_add(1);
+            }
+        }
+        at = match at {
+            At::Start if c == b'+' || c == b'-' => {
+                neg = c == b'-';
+                At::Sign
+            }
+            At::Start | At::Sign | At::Whole if digit => At::Whole,
+            At::Whole if c == b'.' => At::Point,
+            At::Point | At::Fraction if digit => At::Fraction,
+            At::Whole | At::Fraction if c == b'e' || c == b'E' => At::E,
+            At::E if c == b'+' || c == b'-' => {
+                exp_neg = c == b'-';
+                At::ExponentSign
+            }
+            At::E | At::ExponentSign | At::Exponent if digit => {
+                // Past 400 the value is refused, so the exponent stops growing there.
+                if exp <= 400 {
+                    exp = exp * 10 + d as u32;
+                }
+                At::Exponent
+            }
+            _ => return Err(TextErr::Number),
+        };
+    }
+    match at {
+        At::Whole | At::Fraction | At::Exponent => {}
+        _ => return Err(TextErr::Number),
+    }
+    if exp > 400 {
+        return Err(TextErr::Range);
+    }
+    let exp = exp as i64;
+    Ok(Decimal { neg, m, e: scale.saturating_add(if exp_neg { -exp } else { exp }) })
+}
+
+/// All of `s` as a decimal in import mode: an optional `+` or `-`, digits, then optionally `.` and digits, then
+/// optionally `e` or `E`, an optional sign and digits, with the exponent at most 400 either way. Rounded exactly to
+/// the nearest `Fx`, halves away from zero. `TextErr::Number` if it isn't such a decimal, and `TextErr::Range` if
+/// the exponent or the value is out of range.
+#[total]
+pub fn fx_import(s: &[u8]) -> Result<Fx, TextErr> {
+    let v = match decimal(s) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    match magnitude(v.m, v.e, 16) {
+        Some(q) if v.neg && q <= 2147483648 => Ok(Fx { raw: (-(q as i64)) as i32 }),
+        Some(q) if !v.neg && q <= 2147483647 => Ok(Fx { raw: q as i32 }),
+        _ => Err(TextErr::Range),
+    }
+}
+
+/// All of `s` as `fx_import` reads it, rounded exactly to the nearest `Fxw`.
+#[total]
+pub fn fxw_import(s: &[u8]) -> Result<Fxw, TextErr> {
+    let v = match decimal(s) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    match magnitude(v.m, v.e, 32) {
+        Some(q) if v.neg && q == 9223372036854775808 => Ok(Fxw { raw: -9223372036854775807 - 1 }),
+        Some(q) if v.neg && q < 9223372036854775808 => Ok(Fxw { raw: -(q as i64) }),
+        Some(q) if !v.neg && q <= 9223372036854775807 => Ok(Fxw { raw: q as i64 }),
+        _ => Err(TextErr::Range),
+    }
+}

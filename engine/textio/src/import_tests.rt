@@ -1,0 +1,108 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Import mode against import_vectors_1.txt and _2.txt, whose results Python's `fractions.Fraction` computed exactly
+//! (tests/gen_import_vectors.py), and the strict mode's refusals.
+
+use super::*;
+use fixed::{Fx, Fxw};
+
+/// Two files, since Rattle proves no string of more than 65,536 bytes.
+const VECTORS: [&str; 2] = [include_str!("import_vectors_1.txt"), include_str!("import_vectors_2.txt")];
+
+/// What a vector expects: a raw value, or an error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Raw(i64),
+    Err(TextErr),
+}
+
+#[partial]
+fn want(field: &[u8]) -> Want {
+    if field == b"number" {
+        return Want::Err(TextErr::Number);
+    }
+    if field == b"range" {
+        return Want::Err(TextErr::Range);
+    }
+    // Negative while it grows, so that −2^63 fits.
+    let mut v: i64 = 0;
+    let mut neg = false;
+    for c in field.iter() {
+        if *c == b'-' {
+            neg = true;
+        } else {
+            v = v.wrapping_mul(10).wrapping_sub(c.wrapping_sub(b'0') as i64);
+        }
+    }
+    Want::Raw(if neg { v } else { v.wrapping_neg() })
+}
+
+fn got_fx(r: Result<Fx, TextErr>) -> Want {
+    match r {
+        Ok(x) => Want::Raw(x.raw as i64),
+        Err(e) => Want::Err(e),
+    }
+}
+
+fn got_fxw(r: Result<Fxw, TextErr>) -> Want {
+    match r {
+        Ok(x) => Want::Raw(x.raw),
+        Err(e) => Want::Err(e),
+    }
+}
+
+#[test]
+#[partial]
+fn every_vector_reads_exactly() {
+    let mut count: u32 = 0;
+    for part in VECTORS.iter() {
+        for line in part.as_bytes().split(|c| *c == b'\n') {
+            if line.len() > 0 && line[0] != b'#' {
+                let f: Vec<&[u8]> = line.split(|c| *c == b'\t').collect();
+                assert!(f.len() == 3);
+                assert!(got_fx(fx_import(f[0])) == want(f[1]));
+                assert!(got_fxw(fxw_import(f[0])) == want(f[2]));
+                count = count.wrapping_add(1);
+            }
+        }
+    }
+    assert!(count == 2000);
+}
+
+#[test]
+fn exporter_numbers() {
+    // The two examples in specs/0005-ecs-scene.md.
+    assert!(got_fx(fx_import(b"0.7071067690849304")) == Want::Raw(46341));
+    assert!(got_fxw(fxw_import(b"-4.371138828673793e-08")) == Want::Raw(-188));
+    assert!(got_fx(fx_import(b"+1.5E+1")) == Want::Raw(983040));
+    // An exact halfway point rounds away from zero; a digit 500 places later pushes it up.
+    assert!(got_fx(fx_import(b"0.00000762939453125")) == Want::Raw(1));
+    assert!(got_fx(fx_import(b"-0.00000762939453125")) == Want::Raw(-1));
+    assert!(got_fx(fx_import(b"0.000007629394531249999999")) == Want::Raw(0));
+    assert!(got_fx(fx_import(b"-0.0")) == Want::Raw(0));
+    assert!(got_fx(fx_import(b"1e-400")) == Want::Raw(0));
+    assert!(got_fx(fx_import(b"0e400")) == Want::Raw(0));
+    assert!(got_fx(fx_import(b"1e401")) == Want::Err(TextErr::Range));
+    assert!(got_fx(fx_import(b"32768")) == Want::Err(TextErr::Range));
+    assert!(got_fx(fx_import(b"-32768")) == Want::Raw(-2147483648));
+    assert!(got_fxw(fxw_import(b"-2147483648")) == Want::Raw(-9223372036854775807 - 1));
+    assert!(got_fx(fx_import(b".5")) == Want::Err(TextErr::Number));
+    assert!(got_fx(fx_import(b"")) == Want::Err(TextErr::Number));
+}
+
+#[test]
+fn the_strict_mode_still_refuses_long_fractions_exponents_and_plus() {
+    let mut lexer = Lexer::new(b"0.1234567891\n1e5\n1E5\n+1\n0.123456789\n");
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.fx().err().unwrap().err == TextErr::Digits);
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.fx().unwrap().raw == 65536 && line.end().err().unwrap().err == TextErr::End);
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.fxw().unwrap().raw == 4294967296 && line.end().err().unwrap().err == TextErr::End);
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.fx().err().unwrap().err == TextErr::Number);
+    // Up to 9 fraction digits, as specs/0005-ecs-scene.md says.
+    let mut line = lexer.next_line().unwrap();
+    assert!(line.fx().unwrap().raw == 8091 && line.end().is_ok());
+}

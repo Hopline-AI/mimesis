@@ -5,6 +5,7 @@
 # (specs/0005-ecs-scene.md, "engine/textio").
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 rattle_library(
     name = "textio",
@@ -19,4 +20,16 @@ rattle_test(
     name = "tests",
     size = "small",
     crate = ":textio",
+)
+
+# src/import_vectors_1.txt and _2.txt are what tests/gen_import_vectors.py writes.
+sh_test(
+    name = "import_vectors",
+    size = "small",
+    srcs = ["tests/check_import_vectors.sh"],
+    data = [
+        "src/import_vectors_1.txt",
+        "src/import_vectors_2.txt",
+        "tests/gen_import_vectors.py",
+    ],
 )
