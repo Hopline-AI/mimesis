@@ -1,0 +1,33 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Playing back recorded input (specs/0005-ecs-scene.md, "Replay").
+
+use crate::input::InputFrame;
+use std::vec::Vec;
+
+/// Gives recorded frames back, one per tick, in order.
+#[derive(Drop)]
+pub struct Player {
+    frames: Vec<InputFrame>,
+    at: usize,
+}
+
+impl Player {
+    /// A player of `frames`, from the first.
+    #[total]
+    pub fn from_frames(frames: Vec<InputFrame>) -> Player {
+        Player { frames, at: 0 }
+    }
+
+    /// The next frame, or `None` once every frame has been given.
+    #[total]
+    pub fn next(&mut self) -> Option<InputFrame> {
+        if self.at >= self.frames.len() {
+            return None;
+        }
+        let f = self.frames[self.at];
+        self.at += 1;
+        Some(f)
+    }
+}

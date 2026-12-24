@@ -1,0 +1,69 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What a tick's input is (specs/0005-ecs-scene.md, "Input"): the raw `InputFrame` that replays record, and the
+//! `Actions` that a game's step reads, made from it by an `InputMapper`.
+
+use fixed::Fx;
+
+/// One tick's raw input: the keys held, as bits, and the first gamepad's axes, already quantised.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InputFrame {
+    pub keys: u16,
+    /// The left stick's X, in -127..127.
+    pub steer: i8,
+    /// The right trigger, in 0..255.
+    pub throttle: u8,
+    /// The left trigger, in 0..255.
+    pub brake: u8,
+}
+
+impl InputFrame {
+    /// No key held and every axis at rest.
+    pub const NONE: InputFrame = InputFrame { keys: 0, steer: 0, throttle: 0, brake: 0 };
+}
+
+/// What a game's step reads: one bit per action of the input map, and the axes in fixed point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Actions {
+    pub held: u32,
+    pub pressed: u32,
+    pub released: u32,
+    /// In [-1, 1].
+    pub steer: Fx,
+    /// In [0, 1].
+    pub throttle: Fx,
+    /// In [0, 1].
+    pub brake: Fx,
+}
+
+/// Turns each tick's `InputFrame` into `Actions`, inside the step, so gestures are as deterministic as the replay
+/// that the frames come from. A mapper made by `new` binds no action, so it gives the axes alone.
+#[derive(Drop)]
+pub struct InputMapper {}
+
+impl InputMapper {
+    #[total]
+    pub fn new() -> InputMapper {
+        InputMapper {}
+    }
+
+    /// This tick's actions: `steer / 127`, `throttle / 255` and `brake / 255`, rounded toward zero, with a steer of
+    /// -128 read as -127.
+    #[total]
+    pub fn update(&mut self, f: InputFrame) -> Actions
+        ensures { (pos 0 -ℤ pos 65536 ≤ℤ result.steer.raw) × (result.steer.raw ≤ℤ pos 65536) }
+        ensures { (pos 0 ≤ℤ result.throttle.raw) × (result.throttle.raw ≤ℤ pos 65536) }
+        ensures { (pos 0 ≤ℤ result.brake.raw) × (result.brake.raw ≤ℤ pos 65536) }
+    {
+        let steer = if f.steer < -127 { -127 } else { f.steer as i32 };
+        Actions {
+            held: 0,
+            pressed: 0,
+            released: 0,
+            steer: Fx { raw: steer * 65536 / 127 },
+            throttle: Fx { raw: f.throttle as i32 * 65536 / 255 },
+            brake: Fx { raw: f.brake as i32 * 65536 / 255 },
+        }
+    }
+}

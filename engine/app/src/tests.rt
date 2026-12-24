@@ -1,0 +1,129 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use ecs::{Frame, DT};
+use std::vec::Vec;
+use world::{Capacities, World};
+
+#[test]
+fn a_second_of_1_ms_frames_is_exactly_60_ticks() {
+    let mut s = Stepper::new();
+    let mut ticks: u32 = 0;
+    for _ in 0..1000u32 {
+        ticks = ticks.saturating_add(s.advance(1_000_000).0);
+    }
+    assert!(ticks == 60);
+    // And again: no drift from one second to the next.
+    for _ in 0..1000u32 {
+        ticks = ticks.saturating_add(s.advance(1_000_000).0);
+    }
+    assert!(ticks == 120);
+}
+
+#[test]
+fn ticks_end_at_16_666_667_then_33_333_333_then_50_000_000_ns() {
+    let mut s = Stepper::new();
+    assert!(s.advance(16_666_666).0 == 0);
+    assert!(s.advance(1).0 == 1);
+    assert!(s.advance(16_666_665).0 == 0);
+    assert!(s.advance(1).0 == 1);
+    assert!(s.advance(16_666_666).0 == 0);
+    assert!(s.advance(1).0 == 1);
+    assert!(TICK_NS == 16_666_667);
+}
+
+#[test]
+fn a_stall_gives_at_most_five_ticks() {
+    let mut s = Stepper::new();
+    assert!(s.advance(1_000_000_000).0 == 5);
+    assert!(s.advance(18446744073709551615).0 == MAX_STEPS);
+    let mut t = Stepper::new();
+    assert!(t.advance(5 * TICK_NS).0 == 5);
+    assert!(t.advance(0).0 == 0);
+    // A frame of four ticks' time gives four ticks, under the cap.
+    let mut u = Stepper::new();
+    assert!(u.advance(4 * TICK_NS).0 == 4);
+}
+
+#[test]
+fn alpha_is_how_far_into_the_next_tick() {
+    let mut s = Stepper::new();
+    // 8,333,333 ns and the starting third are 25,000,000 thirds: half a tick.
+    let (n, a) = s.advance(8_333_333);
+    assert!(n == 0 && a.raw == 32768);
+    let (n, a) = s.advance(8_333_334);
+    assert!(n == 1 && a.raw == 0);
+    let mut t = Stepper::new();
+    for step in 1..200u64 {
+        let (_, a) = t.advance(step * 977_351);
+        assert!(a.raw >= 0 && a.raw < 65536);
+    }
+}
+
+#[test]
+fn the_mapper_scales_the_axes() {
+    let mut m = InputMapper::new();
+    let full = m.update(InputFrame { keys: 0, steer: 127, throttle: 255, brake: 255 });
+    assert!(full.steer.raw == 65536 && full.throttle.raw == 65536 && full.brake.raw == 65536);
+    let low = m.update(InputFrame { keys: 15, steer: -128, throttle: 0, brake: 1 });
+    assert!(low.steer.raw == -65536 && low.throttle.raw == 0 && low.brake.raw == 257);
+    assert!(low.held == 0 && low.pressed == 0 && low.released == 0);
+    assert!(m.update(InputFrame::NONE).steer.raw == 0);
+}
+
+/// Counts its calls and keeps what each tick was given.
+#[derive(Drop)]
+struct Counter {
+    calls: u64,
+    ticks: Vec<u64>,
+    steer: Vec<i32>,
+}
+
+impl Game for Counter {
+    fn step(&mut self, w: &mut World, input: &Actions, f: &Frame) {
+        self.calls = self.calls.saturating_add(1);
+        self.ticks.push(f.tick);
+        self.steer.push(input.steer.raw);
+        assert!(f.dt == DT && f.tick == w.tick);
+    }
+}
+
+fn frames() -> Vec<InputFrame> {
+    let mut v = Vec::new();
+    v.push(InputFrame { keys: 0, steer: 127, throttle: 0, brake: 0 });
+    v.push(InputFrame { keys: 0, steer: -127, throttle: 0, brake: 0 });
+    v.push(InputFrame::NONE);
+    v
+}
+
+#[test]
+fn a_game_is_stepped_exactly_ticks_times() {
+    let mut game = Counter { calls: 0, ticks: Vec::new(), steer: Vec::new() };
+    let mut w = World::new(&Capacities::new(4)).unwrap();
+    let mut replay = Player::from_frames(frames());
+    let mut seen: Vec<u64> = Vec::new();
+    run_headless(&mut game, &mut w, &mut replay, &mut InputMapper::new(), 10, |tick, _w| seen.push(tick));
+    assert!(game.calls == 10 && w.tick == 10);
+    assert!(game.ticks == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert!(seen == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    // The replay's three frames, then no input once it has ended.
+    assert!(game.steer == [65536, -65536, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Zero ticks steps nothing.
+    run_headless(&mut game, &mut w, &mut replay, &mut InputMapper::new(), 0, |_tick, _w| {});
+    assert!(game.calls == 10 && w.tick == 10);
+}
+
+#[test]
+fn the_state_hash_follows_the_tick_and_is_repeatable() {
+    let mut game = Counter { calls: 0, ticks: Vec::new(), steer: Vec::new() };
+    let mut a = World::new(&Capacities::new(4)).unwrap();
+    let b = World::new(&Capacities::new(4)).unwrap();
+    assert!(state_hash(&a) == state_hash(&b));
+    let mut hashes: Vec<u64> = Vec::new();
+    run_headless(&mut game, &mut a, &mut Player::from_frames(Vec::new()), &mut InputMapper::new(), 3, |_t, w| {
+        hashes.push(state_hash(w))
+    });
+    assert!(hashes.len() == 3 && hashes[0] != state_hash(&b) && hashes[0] != hashes[1] && hashes[1] != hashes[2]);
+    assert!(hashes[2] == state_hash(&a));
+}

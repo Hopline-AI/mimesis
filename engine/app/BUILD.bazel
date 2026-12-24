@@ -1,0 +1,28 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The fixed-timestep Stepper, the Game trait and the headless run loop (specs/0005-ecs-scene.md, "engine/app").
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "app",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":app",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)

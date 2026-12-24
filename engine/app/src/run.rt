@@ -1,0 +1,47 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Running a game with no clock (specs/0005-ecs-scene.md, "Headless run").
+
+use crate::input::{Actions, InputFrame, InputMapper};
+use crate::replay::Player;
+use ecs::{Frame, DT};
+use fixed::WordHasher;
+use std::marker::Unconditional;
+use world::{world_hash, World};
+
+/// A game: its schedule, one function that calls its systems in 0002's phase order. It needs no `requires`: every
+/// invariant that it relies on is part of `World`'s, which it must keep.
+pub trait Game {
+    fn step(&mut self, w: &mut World, input: &Actions, f: &Frame);
+}
+
+/// Steps `game` `ticks` times, each with `replay`'s next frame through `mapper`, or no input once the replay ends,
+/// and after each tick calls `on_tick` with the world's new tick and the world. Generic over the game, so it is
+/// compiled and proved once for every game, and `on_tick` is `Unconditional`, so calling it owes nothing.
+#[total]
+pub fn run_headless<G: Game, F: FnMut(u64, &World) + Drop + Unconditional>(
+    game: &mut G,
+    world: &mut World,
+    replay: &mut Player,
+    mapper: &mut InputMapper,
+    ticks: u64,
+    mut on_tick: F,
+) {
+    let mut i: u64 = 0;
+    while i < ticks {
+        let actions = mapper.update(replay.next().unwrap_or(InputFrame::NONE));
+        game.step(world, &actions, &Frame { tick: world.tick, dt: DT });
+        world.tick = world.tick.saturating_add(1);
+        on_tick(world.tick, world);
+        i += 1;
+    }
+}
+
+/// The world's state as one number (specs/0005-ecs-scene.md, "state_hash"), for replays' `h` lines and tests.
+#[total]
+pub fn state_hash(w: &World) -> u64 {
+    let mut h = WordHasher::new();
+    world_hash(w, &mut h);
+    h.finish()
+}
