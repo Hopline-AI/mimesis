@@ -1,0 +1,228 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Input: quantisation, latched taps, the input map file and gesture detection (specs/0005-ecs-scene.md, "Input").
+
+use crate::input::{DOWN, ESCAPE, LEFT, RETURN, RIGHT, SPACE, UP, Z};
+use crate::*;
+use std::vec::Vec;
+
+fn map(text: &str) -> InputMap {
+    match read_map(text.as_bytes()) {
+        Ok(m) => m,
+        Err(_) => panic!("the map should read"),
+    }
+}
+
+/// The code and line of the first error in `text`.
+fn error(text: &str) -> ([u8; 6], u32) {
+    match read_map(text.as_bytes()) {
+        Ok(_) => panic!("the map should not read"),
+        Err(errors) => match errors.first() {
+            Some(d) => (d.code, d.line),
+            None => panic!("an error has a diagnostic"),
+        },
+    }
+}
+
+fn keys(k: u16) -> InputFrame {
+    InputFrame { keys: k, steer: 0, throttle: 0, brake: 0 }
+}
+
+#[test]
+fn the_stick_has_a_dead_zone_and_reaches_127_either_way() {
+    assert!(quantise_stick(0) == 0 && quantise_stick(8000) == 0 && quantise_stick(-8000) == 0);
+    assert!(quantise_stick(7999) == 0 && quantise_stick(8195) == 0 && quantise_stick(8196) == 1);
+    assert!(quantise_stick(32767) == 127 && quantise_stick(-32767) == -127 && quantise_stick(-32768) == -127);
+    assert!(quantise_stick(20384) == 63 && quantise_stick(-20384) == -63);
+    // Monotonic over the whole range.
+    let mut last: i8 = -127;
+    let mut k: u32 = 0;
+    while k <= 65535 {
+        let q = quantise_stick((k as i32 - 32768) as i16);
+        assert!(q >= last && q >= -127);
+        last = q;
+        k += 7;
+    }
+}
+
+#[test]
+fn the_triggers_go_from_0_to_255() {
+    assert!(quantise_trigger(0) == 0 && quantise_trigger(-5) == 0 && quantise_trigger(-32768) == 0);
+    assert!(quantise_trigger(128) == 0 && quantise_trigger(129) == 1 && quantise_trigger(32767) == 255);
+    assert!(quantise_trigger(16384) == 127);
+}
+
+#[test]
+fn a_press_and_release_inside_one_frame_is_one_tap_on_the_next_tick() {
+    let mut m = InputMapper::with_map(map("mimesis-input 1\naction attack tap Space\naction gas hold Up\n"));
+    let mut latch = KeyLatch::new();
+    latch.key_down(SPACE);
+    latch.key_up(SPACE);
+    latch.key_down(UP);
+    latch.key_up(UP);
+    let a = m.update(keys(latch.take()));
+    assert!(a.pressed == 3 && a.held == 2 && a.released == 0);
+    // The next tick sees both released, and no second press.
+    let b = m.update(keys(latch.take()));
+    assert!(b.pressed == 0 && b.held == 0 && b.released == 2);
+    // A key still down stays held; one that went down twice in a frame is still one tap.
+    latch.key_down(SPACE);
+    latch.key_up(SPACE);
+    latch.key_down(SPACE);
+    assert!(latch.take() == SPACE && latch.take() == SPACE);
+    latch.key_up(SPACE);
+    assert!(latch.take() == 0);
+}
+
+#[test]
+fn a_held_arrow_overrides_its_axis() {
+    let mut m = InputMapper::new();
+    let analog = InputFrame { keys: 0, steer: 64, throttle: 51, brake: 255 };
+    let a = m.update(analog);
+    assert!(a.steer.raw == 33026 && a.throttle.raw == 13107 && a.brake.raw == 65536);
+    let a = m.update(InputFrame { keys: LEFT, ..analog });
+    assert!(a.steer.raw == -65536 && a.throttle.raw == 13107);
+    let a = m.update(InputFrame { keys: RIGHT | UP, ..analog });
+    assert!(a.steer.raw == 65536 && a.throttle.raw == 65536);
+    let a = m.update(InputFrame { keys: LEFT | RIGHT | DOWN, steer: -127, throttle: 0, brake: 0 });
+    assert!(a.steer.raw == 0 && a.brake.raw == 65536 && a.throttle.raw == 0);
+    // Keys that bind no axis leave them alone.
+    let a = m.update(InputFrame { keys: SPACE | Z | RETURN | ESCAPE, ..analog });
+    assert!(a.steer.raw == 33026 && a.throttle.raw == 13107 && a.brake.raw == 65536);
+}
+
+/// The `pressed` bit of action 0 over a sequence of frames' keys.
+fn presses(m: &mut InputMapper, seq: &[u16]) -> Vec<bool> {
+    let mut out = Vec::new();
+    for k in seq {
+        out.push(m.update(keys(*k)).pressed & 1 != 0);
+    }
+    out
+}
+
+#[test]
+fn every_gesture_follows_its_table() {
+    // hold: held while down, pressed and released on the edges.
+    let mut m = InputMapper::with_map(map("mimesis-input 1\naction a hold Up\n"));
+    // (keys, held, pressed, released)
+    let table: [(u16, u32, u32, u32); 6] =
+        [(0, 0, 0, 0), (UP, 1, 1, 0), (UP, 1, 0, 0), (UP | Z, 1, 0, 0), (Z, 0, 0, 1), (0, 0, 0, 0)];
+    for (k, held, pressed, released) in table {
+        let a = m.update(keys(k));
+        assert!(a.held == held && a.pressed == pressed && a.released == released);
+    }
+    // tap: pressed once per press, however long it is held, and never held or released.
+    let mut m = InputMapper::with_map(map("mimesis-input 1\naction a tap Space\n"));
+    assert!(presses(&mut m, &[SPACE, SPACE, SPACE, 0, SPACE, 0]) == [true, false, false, false, true, false]);
+    let a = m.update(keys(SPACE));
+    assert!(a.held == 0 && a.released == 0);
+    // Chords need every key; alternatives need any one of them.
+    let mut m = InputMapper::with_map(map("mimesis-input 1\naction a tap Up+Z|Return\n"));
+    assert!(presses(&mut m, &[UP, UP | Z, 0, Z, Z | UP, RETURN, RETURN | UP | Z, 0, RETURN])
+        == [false, true, false, false, true, false, false, false, true]);
+    // An alternative that takes over while another is held is no new press.
+    let mut m = InputMapper::with_map(map("mimesis-input 1\naction a hold Left|Right\n"));
+    let a = m.update(keys(LEFT));
+    let b = m.update(keys(RIGHT));
+    assert!(a.pressed == 1 && b.pressed == 0 && b.held == 1 && b.released == 0);
+}
+
+#[test]
+fn a_double_tap_counts_within_its_window_of_ticks() {
+    let text = "mimesis-input 1\naction dodge double_tap Left within 3\n";
+    // Second press 3 ticks after the first: inside the window.
+    let mut m = InputMapper::with_map(map(text));
+    assert!(presses(&mut m, &[LEFT, 0, 0, LEFT]) == [false, false, false, true]);
+    // 4 ticks after: outside, so it starts a new double tap, which the next press completes.
+    let mut m = InputMapper::with_map(map(text));
+    assert!(presses(&mut m, &[LEFT, 0, 0, 0, LEFT, 0, LEFT]) == [false, false, false, false, false, false, true]);
+    // A third press starts over; holding is one press, counted from the tick it went down.
+    let mut m = InputMapper::with_map(map(text));
+    let got = presses(&mut m, &[LEFT, 0, LEFT, 0, LEFT, LEFT, 0, LEFT]);
+    assert!(got == [false, false, true, false, false, false, false, true]);
+    let mut m = InputMapper::with_map(map(text));
+    let got = presses(&mut m, &[LEFT, 0, LEFT, 0, LEFT, LEFT, LEFT, 0, LEFT]);
+    assert!(got == [false, false, true, false, false, false, false, false, false]);
+    // A held first press still counts from the tick it went down.
+    let mut m = InputMapper::with_map(map(text));
+    assert!(presses(&mut m, &[LEFT, LEFT, LEFT, 0, LEFT]) == [false, false, false, false, false]);
+    // The widest window, after a long wait, doesn't fire.
+    let mut m = InputMapper::with_map(map("mimesis-input 1\naction d double_tap Z within 255\n"));
+    let mut seq = Vec::new();
+    seq.push(Z);
+    let mut k: u32 = 0;
+    while k < 300 {
+        seq.push(0);
+        k += 1;
+    }
+    seq.push(Z);
+    seq.push(0);
+    seq.push(Z);
+    let got = presses(&mut m, &seq);
+    assert!(got.iter().filter(|p| **p).count() == 1 && got.last() == Some(&true));
+}
+
+#[test]
+fn the_racers_map_reads_with_every_gesture() {
+    let m = map("mimesis-input 1\n# 0013's layout, with 0006's double taps\r\n\n\
+                 action throttle hold Up\naction brake hold Down\n\
+                 action steer_left hold Left\naction steer_right hold Right\naction attack tap Space|Return\n   \n\
+                 action pause tap Escape\naction attack_left double_tap Left within 12\naction boost tap Up+Z\n");
+    assert!(m.actions.len() == 8);
+    assert!(m.bit("throttle") == Some(1) && m.bit("attack") == Some(16) && m.bit("boost") == Some(128));
+    assert!(m.bit("fullscreen").is_none());
+    assert!(m.actions[4].chords == [SPACE, RETURN] && m.actions[4].gesture == Gesture::Tap);
+    assert!(m.actions[6].gesture == Gesture::DoubleTap(12) && m.actions[7].chords == [UP | Z]);
+    // A file with no actions binds none.
+    assert!(map("mimesis-input 1").actions.is_empty() && map("mimesis-input 1\r\n").actions.is_empty());
+}
+
+#[test]
+fn every_inp_code_is_reported_on_its_line() {
+    assert!(error("") == (*b"INP001", 1));
+    assert!(error("mimesis-input 2\n") == (*b"INP001", 1));
+    assert!(error("action a hold Up\n") == (*b"INP001", 1));
+    assert!(error("mimesis-input 1\nbind a hold Up\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a hold\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction 9a hold Up\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a press Up\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a hold Up Down\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a hold Up||Down\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a hold Up+\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a double_tap Up\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a double_tap Up inside 3\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a double_tap Up within x\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\naction a double_tap Up within 3 4\n") == (*b"INP002", 2));
+    assert!(error("mimesis-input 1\n\naction a tap F11\n") == (*b"INP003", 3));
+    assert!(error("mimesis-input 1\naction a tap up\n") == (*b"INP003", 2));
+    assert!(error("mimesis-input 1\naction a tap Up\naction a hold Down\n") == (*b"INP004", 3));
+    assert!(error("mimesis-input 1\naction a double_tap Up within 0\n") == (*b"INP006", 2));
+    assert!(error("mimesis-input 1\naction a double_tap Up within 256\n") == (*b"INP006", 2));
+    let mut many = std::string::String::from("mimesis-input 1\n");
+    let mut k: u32 = 0;
+    while k < 33 {
+        many.push_str(&format!("action a{k} tap Z\n"));
+        k += 1;
+    }
+    assert!(error(many.as_str()) == (*b"INP005", 34));
+    // Tabs read as spaces; the fixes name the slip.
+    assert!(map("mimesis-input 1\n\taction a\ttap  Z\n").actions.len() == 1);
+    let fix = |t: &str| match read_map(t.as_bytes()) {
+        Err(errors) => match errors.first() {
+            Some(d) => d.fix.clone(),
+            None => std::string::String::new(),
+        },
+        Ok(_) => std::string::String::new(),
+    };
+    assert!(fix("mimesis-input 1\naction a tap up\n") == "keys are written as `Up`");
+    assert!(fix("mimesis-input 1\naction a tap RETURN\n") == "keys are written as `Return`");
+    assert!(fix("mimesis-input 1\naction a tap Space | Return\n").starts_with("join keys with `+` for a chord"));
+    assert!(fix("mimesis-input 1\naction a tap Space| Return\n").starts_with("join keys with `+` for a chord"));
+    assert!(fix("mimesis-input 1\naction a tap Up||Down\n").starts_with("join keys with `+` for a chord"));
+    // Every error is reported, not just the first.
+    let Err(errors) = read_map(b"mimesis-input 1\naction a tap Q\naction b tap Up\naction b tap Up\n") else {
+        panic!("the map should not read");
+    };
+    assert!(errors.len() == 2 && errors[0].code == *b"INP003" && errors[1].code == *b"INP004");
+}

@@ -1,0 +1,72 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Reads an input map on stdin. Exits 0 after printing it back canonically, 1 after printing its diagnostics as JSON
+//! lines, and 3 on an IO error.
+
+use app::{read_map, Gesture, InputMap, KEYS};
+use std::io::{self, Read, Write};
+use std::vec::Vec;
+
+/// The map as the text that reads back as it: one line per action, keys in bit order within a chord.
+fn canonical(map: &InputMap) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"mimesis-input 1\n");
+    for b in map.actions.iter() {
+        out.extend_from_slice(b"action ");
+        out.extend_from_slice(&b.name);
+        out.extend_from_slice(match b.gesture {
+            Gesture::Hold => b" hold ",
+            Gesture::Tap => b" tap ",
+            Gesture::DoubleTap(_) => b" double_tap ",
+        });
+        let mut alternative = false;
+        for chord in b.chords.iter() {
+            if alternative {
+                out.push(b'|');
+            }
+            alternative = true;
+            let mut bit: u16 = 1;
+            let mut joined = false;
+            for name in KEYS.iter() {
+                if *chord & bit != 0 {
+                    if joined {
+                        out.push(b'+');
+                    }
+                    joined = true;
+                    out.extend_from_slice(name.as_bytes());
+                }
+                bit = bit << 1;
+            }
+        }
+        if let Gesture::DoubleTap(window) = b.gesture {
+            out.extend_from_slice(b" within ");
+            out.extend_from_slice(window.to_string().as_bytes());
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls is proved.
+#[unconfined]
+fn main() -> u8 {
+    let mut text = Vec::new();
+    if io::stdin().read_to_end(&mut text).is_err() {
+        return 3;
+    }
+    let (out, code) = match read_map(text.as_slice()) {
+        Ok(map) => (canonical(&map), 0),
+        Err(diags) => {
+            let mut out = Vec::new();
+            for d in diags.iter() {
+                diag::write_json(d, &mut out);
+            }
+            (out, 1)
+        }
+    };
+    if io::stdout().write_all(out.as_slice()).is_err() {
+        return 3;
+    }
+    code
+}

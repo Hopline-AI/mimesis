@@ -66,7 +66,7 @@ fn the_mapper_scales_the_axes() {
     let mut m = InputMapper::new();
     let full = m.update(InputFrame { keys: 0, steer: 127, throttle: 255, brake: 255 });
     assert!(full.steer.raw == 65536 && full.throttle.raw == 65536 && full.brake.raw == 65536);
-    let low = m.update(InputFrame { keys: 15, steer: -128, throttle: 0, brake: 1 });
+    let low = m.update(InputFrame { keys: 0, steer: -128, throttle: 0, brake: 1 });
     assert!(low.steer.raw == -65536 && low.throttle.raw == 0 && low.brake.raw == 257);
     assert!(low.held == 0 && low.pressed == 0 && low.released == 0);
     assert!(m.update(InputFrame::NONE).steer.raw == 0);

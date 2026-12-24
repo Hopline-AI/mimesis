@@ -26,6 +26,12 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="cli900"></a>CLI900 | error | internal fault |
 | <a id="gam020"></a>GAM020 | error | race replay never finished |
 | <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |
+| <a id="inp001"></a>INP001 | error | input map header is not mimesis-input 1 |
+| <a id="inp002"></a>INP002 | error | input map syntax error |
+| <a id="inp003"></a>INP003 | error | unknown key in an input map |
+| <a id="inp004"></a>INP004 | error | action given twice |
+| <a id="inp005"></a>INP005 | error | more than 32 actions |
+| <a id="inp006"></a>INP006 | error | double_tap window out of range |
 | <a id="mcp001"></a>MCP001 | error | tool arguments don't fit its input schema |
 | <a id="obj001"></a>OBJ001 | error | OBJ or MTL syntax error: a statement with the wrong number of values, or a value that isn't one |
 | <a id="obj002"></a>OBJ002 | error | an OBJ coordinate outside the world, 16384 m from the origin, or a number outside the fixed-point range |

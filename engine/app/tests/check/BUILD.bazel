@@ -1,0 +1,16 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# inputcheck reads an input map on stdin and prints it back canonically, or its diagnostics as JSON lines.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "inputcheck",
+    visibility = ["//engine/app:__pkg__"],
+    deps = [
+        "//engine/app",
+        "//engine/diag",
+        "@rattle//library/std",
+    ],
+)

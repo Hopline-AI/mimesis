@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 95] = [
+pub static CODES: [Entry; 101] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -27,6 +27,12 @@ pub static CODES: [Entry; 95] = [
     Entry { code: *b"CLI900", severity: Some(Severity::Error), meaning: "internal fault" },
     Entry { code: *b"GAM020", severity: Some(Severity::Error), meaning: "race replay never finished" },
     Entry { code: *b"GAM021", severity: Some(Severity::Error), meaning: "unknown track or tuning hash" },
+    Entry { code: *b"INP001", severity: Some(Severity::Error), meaning: "input map header is not mimesis-input 1" },
+    Entry { code: *b"INP002", severity: Some(Severity::Error), meaning: "input map syntax error" },
+    Entry { code: *b"INP003", severity: Some(Severity::Error), meaning: "unknown key in an input map" },
+    Entry { code: *b"INP004", severity: Some(Severity::Error), meaning: "action given twice" },
+    Entry { code: *b"INP005", severity: Some(Severity::Error), meaning: "more than 32 actions" },
+    Entry { code: *b"INP006", severity: Some(Severity::Error), meaning: "double_tap window out of range" },
     Entry { code: *b"MCP001", severity: Some(Severity::Error), meaning: "tool arguments don't fit its input schema" },
     Entry { code: *b"OBJ001", severity: Some(Severity::Error), meaning: "OBJ or MTL syntax error: a statement with the wrong number of values, or a value that isn't one" },
     Entry { code: *b"OBJ002", severity: Some(Severity::Error), meaning: "an OBJ coordinate outside the world, 16384 m from the origin, or a number outside the fixed-point range" },

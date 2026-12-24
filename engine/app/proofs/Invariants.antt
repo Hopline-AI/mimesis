@@ -5,8 +5,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.app.crate.given use ecs-sparse-SparseSet-is_parametric-goal, run-run_headless-given
-from RattleGenerated.Prelude use ℕ, ◌-◌, ◌≤◌
+from Rattle.app.crate.given use
+    ecs-sparse-SparseSet-is_parametric-goal, input-action-given, input-binds-given, input-impl-InputMap-bit-given,
+    input-impl-InputMapper-update-given, input-is_name-given, input-key-given, input-key_in_any_case-given,
+    input-read_map-given, input-words-given, run-run_headless-given
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use length
 
 -- `SparseSet`'s invariant sees `dense` only through its length, which doesn't depend on how a value is read.
 pub ecs-sparse-SparseSet-is_parametric {𝓁} : ecs-sparse-SparseSet-is_parametric-goal {𝓁}
@@ -18,4 +22,46 @@ abbrev pub run-run_headless {𝓁} : (g : _) → run-run_headless-given {𝓁, _
 run-run_headless _ = record {
   loop-i = λ now. now.i ≤ now.ticks;
   loop-i-measure = λ now. now.ticks - now.i;
+}
+
+abbrev pub input-impl-InputMap-bit {𝓁} : input-impl-InputMap-bit-given {𝓁, _}
+input-impl-InputMap-bit = record { loop-i = λ now. now.i ≤ 32; loop-i-measure = λ now. 32 - now.i; }
+
+abbrev pub input-impl-InputMapper-update {𝓁} : input-impl-InputMapper-update-given {𝓁, _}
+input-impl-InputMapper-update = record { loop-i = λ now. now.i ≤ 32; loop-i-measure = λ now. 32 - now.i; }
+
+abbrev pub input-is_name {𝓁} : input-is_name-given {𝓁, _}
+input-is_name = record { loop-i = λ now. now.i ≤ length now.w.now; loop-i-measure = λ now. length now.w - now.i; }
+
+abbrev pub input-key {𝓁} : input-key-given {𝓁, _}
+input-key = record { loop-k = λ now. now.k ≤ 8; loop-k-measure = λ now. 8 - now.k; }
+
+-- Each word ends past where it starts, so the outer loop moves on.
+abbrev pub input-words {𝓁} : input-words-given {𝓁, _}
+input-words = record {
+  loop-i = λ now. now.i ≤ length now.line.now;
+  loop-i-measure = λ now. length now.line - now.i;
+  loop-i-2 = λ now. (now.start < now.i) × (now.i ≤ length now.line.now);
+  loop-i-2-measure = λ now. length now.line - now.i;
+}
+
+abbrev pub input-binds {𝓁} : input-binds-given {𝓁, _}
+input-binds = record { loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.w.now + 1); }
+
+abbrev pub input-action {𝓁} : input-action-given {𝓁, _}
+input-action = record { loop-i = λ now. now.i ≤ length now.map.old.actions; }
+
+abbrev pub input-read_map {𝓁} : input-read_map-given {𝓁, _}
+input-read_map = record {
+  loop-start = λ now. now.start ≤ length now.source.now + 1;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.source.now);
+  loop-first = λ now. now.first ≤ length now.line.now;
+}
+
+abbrev pub input-key_in_any_case {𝓁} : input-key_in_any_case-given {𝓁, _}
+input-key_in_any_case = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+  loop-i = λ now. (now.i ≤ length now.w.now) × (length now.name.now ≡ length now.w.now);
+  loop-i-measure = λ now. length now.w - now.i;
 }

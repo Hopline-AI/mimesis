@@ -1,10 +1,33 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! What a tick's input is (specs/0005-ecs-scene.md, "Input"): the raw `InputFrame` that replays record, and the
-//! `Actions` that a game's step reads, made from it by an `InputMapper`.
+//! What a tick's input is (specs/0005-ecs-scene.md, "Input"). Between ticks, the app builds one raw `InputFrame`:
+//! keys through a `KeyLatch`, so a tap shorter than a frame is never lost, and the gamepad's axes through
+//! `quantise_stick` and `quantise_trigger`. Replays record those frames. Inside the step, an `InputMapper` turns each
+//! frame into the `Actions` that a game reads, by the gestures of an input map file that `read_map` reads.
 
+use diag::{Diagnostic, Severity};
 use fixed::Fx;
+use std::string::String;
+use std::vec::Vec;
+
+pub const UP: u16 = 1;
+pub const DOWN: u16 = 2;
+pub const LEFT: u16 = 4;
+pub const RIGHT: u16 = 8;
+pub const SPACE: u16 = 16;
+pub const Z: u16 = 32;
+pub const RETURN: u16 = 64;
+pub const ESCAPE: u16 = 128;
+
+/// The keys' names in an input map, in the order of their bits.
+pub const KEYS: [&str; 8] = ["Up", "Down", "Left", "Right", "Space", "Z", "Return", "Escape"];
+
+/// The most actions an input map binds: one bit each in `Actions`.
+pub const MAX_ACTIONS: usize = 32;
+
+/// How far the stick moves (of 32,767) before it steers.
+pub const DEAD_ZONE: i32 = 8000;
 
 /// One tick's raw input: the keys held, as bits, and the first gamepad's axes, already quantised.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +46,112 @@ impl InputFrame {
     pub const NONE: InputFrame = InputFrame { keys: 0, steer: 0, throttle: 0, brake: 0 };
 }
 
+/// The left stick's X (-32,768..32,767) as `steer`: 0 within the dead zone, then in proportion to the rest of the
+/// travel, rounded toward zero, so full deflection either way is 127 or -127.
+#[total]
+pub fn quantise_stick(x: i16) -> i8 {
+    let far = if x < 0 { -(x as i32) } else { x as i32 };
+    let far = if far > 32767 { 32767 } else { far };
+    if far <= DEAD_ZONE {
+        return 0;
+    }
+    let q = (far - DEAD_ZONE) * 127 / (32767 - DEAD_ZONE);
+    let q = if q > 127 { 127 } else { q };
+    if x < 0 { -(q as i8) } else { q as i8 }
+}
+
+/// A trigger (0..32,767; a negative value reads as 0) as 0..255, rounded down.
+#[total]
+pub fn quantise_trigger(v: i16) -> u8 {
+    if v <= 0 {
+        return 0;
+    }
+    let q = v as i32 * 255 / 32767;
+    if q > 255 { 255 } else { q as u8 }
+}
+
+/// The keys of the next `InputFrame`, from the key events since the last. A key that goes down and up again
+/// between two ticks is latched: the next tick sees it held, once.
+#[derive(Drop)]
+pub struct KeyLatch {
+    held: u16,
+    /// Keys that went down since the last tick.
+    latched: u16,
+}
+
+impl KeyLatch {
+    #[total]
+    pub fn new() -> KeyLatch {
+        KeyLatch { held: 0, latched: 0 }
+    }
+
+    #[total]
+    pub fn key_down(&mut self, key: u16) {
+        self.held |= key;
+        self.latched |= key;
+    }
+
+    #[total]
+    pub fn key_up(&mut self, key: u16) {
+        self.held &= !key;
+    }
+
+    /// The next tick's keys: those held now, and those that went down since the last tick.
+    #[total]
+    pub fn take(&mut self) -> u16 {
+        let keys = self.held | self.latched;
+        self.latched = 0;
+        keys
+    }
+}
+
+/// How an action follows its keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    /// Held while the keys are; pressed and released on the ticks that starts and stops.
+    Hold,
+    /// Pressed on the tick the keys go down.
+    Tap,
+    /// Pressed on the tick the keys go down a second time, at most this many ticks (1..255) after the first.
+    DoubleTap(u8),
+}
+
+/// One action of an input map.
+#[derive(Drop)]
+pub struct Binding {
+    /// A name: a letter or `_`, then letters, digits and `_`.
+    pub name: Vec<u8>,
+    pub gesture: Gesture,
+    /// The alternatives (`|`), each a chord (`+`): the keys that must all be held.
+    pub chords: Vec<u16>,
+}
+
+/// An input map: at most `MAX_ACTIONS` actions, action `i` being bit `1 << i` of `Actions`.
+#[derive(Drop)]
+pub struct InputMap {
+    pub actions: Vec<Binding>,
+}
+
+impl InputMap {
+    #[total]
+    pub fn new() -> InputMap {
+        InputMap { actions: Vec::new() }
+    }
+
+    /// The bit of the action called `name`, if the map has one.
+    #[total]
+    pub fn bit(&self, name: &str) -> Option<u32> {
+        let mut i: usize = 0;
+        while i < self.actions.len() && i < MAX_ACTIONS {
+            if self.actions[i].name.as_slice() == name.as_bytes() {
+                return Some(1 << i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 /// What a game's step reads: one bit per action of the input map, and the axes in fixed point.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Actions {
@@ -37,33 +166,396 @@ pub struct Actions {
     pub brake: Fx,
 }
 
+/// Whether some chord has all its keys held.
+#[total]
+fn any_held(chords: &[u16], keys: u16) -> bool {
+    for c in chords {
+        if *c != 0 && keys & *c == *c {
+            return true;
+        }
+    }
+    false
+}
+
 /// Turns each tick's `InputFrame` into `Actions`, inside the step, so gestures are as deterministic as the replay
-/// that the frames come from. A mapper made by `new` binds no action, so it gives the axes alone.
+/// that the frames come from.
 #[derive(Drop)]
-pub struct InputMapper {}
+pub struct InputMapper {
+    map: InputMap,
+    /// The actions whose keys were held last tick.
+    was: u32,
+    /// The double taps waiting for their second tap.
+    armed: u32,
+    /// For each armed double tap, the ticks since its first tap.
+    since: [u16; 32],
+}
 
 impl InputMapper {
+    /// A mapper that binds no action, so it gives the axes alone.
     #[total]
     pub fn new() -> InputMapper {
-        InputMapper {}
+        InputMapper::with_map(InputMap::new())
     }
 
-    /// This tick's actions: `steer / 127`, `throttle / 255` and `brake / 255`, rounded toward zero, with a steer of
-    /// -128 read as -127.
+    #[total]
+    pub fn with_map(map: InputMap) -> InputMapper {
+        InputMapper { map, was: 0, armed: 0, since: [0; 32] }
+    }
+
+    /// This tick's actions. The axes are `steer / 127`, `throttle / 255` and `brake / 255`, rounded toward zero, with
+    /// a steer of -128 read as -127. A held arrow key overrides its axis: Left -1 and Right 1 for steer (both, 0), Up 1
+    /// for throttle and Down 1 for brake.
     #[total]
     pub fn update(&mut self, f: InputFrame) -> Actions
         ensures { (pos 0 -ℤ pos 65536 ≤ℤ result.steer.raw) × (result.steer.raw ≤ℤ pos 65536) }
         ensures { (pos 0 ≤ℤ result.throttle.raw) × (result.throttle.raw ≤ℤ pos 65536) }
         ensures { (pos 0 ≤ℤ result.brake.raw) × (result.brake.raw ≤ℤ pos 65536) }
     {
+        let zero = Fx { raw: 0 };
+        let mut a = Actions { held: 0, pressed: 0, released: 0, steer: zero, throttle: zero, brake: zero };
+        let mut now: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.map.actions.len() && i < MAX_ACTIONS {
+            let bit: u32 = 1 << i;
+            let on = any_held(&self.map.actions[i].chords, f.keys);
+            let rose = on && self.was & bit == 0;
+            match self.map.actions[i].gesture {
+                Gesture::Hold => {
+                    if on {
+                        a.held |= bit;
+                    }
+                    if rose {
+                        a.pressed |= bit;
+                    }
+                    if !on && self.was & bit != 0 {
+                        a.released |= bit;
+                    }
+                }
+                Gesture::Tap => {
+                    if rose {
+                        a.pressed |= bit;
+                    }
+                }
+                Gesture::DoubleTap(window) => {
+                    if self.armed & bit != 0 {
+                        self.since[i] = self.since[i].saturating_add(1);
+                    }
+                    if rose {
+                        if self.armed & bit != 0 && self.since[i] <= window as u16 {
+                            a.pressed |= bit;
+                            self.armed &= !bit;
+                        } else {
+                            self.armed |= bit;
+                            self.since[i] = 0;
+                        }
+                    }
+                }
+            }
+            if on {
+                now |= bit;
+            }
+            i += 1;
+        }
+        self.was = now;
+        let left = f.keys & LEFT != 0;
+        let right = f.keys & RIGHT != 0;
         let steer = if f.steer < -127 { -127 } else { f.steer as i32 };
-        Actions {
-            held: 0,
-            pressed: 0,
-            released: 0,
-            steer: Fx { raw: steer * 65536 / 127 },
-            throttle: Fx { raw: f.throttle as i32 * 65536 / 255 },
-            brake: Fx { raw: f.brake as i32 * 65536 / 255 },
+        a.steer = Fx {
+            raw: if left && right {
+                0
+            } else if left {
+                -65536
+            } else if right {
+                65536
+            } else {
+                steer * 65536 / 127
+            },
+        };
+        a.throttle = Fx { raw: if f.keys & UP != 0 { 65536 } else { f.throttle as i32 * 65536 / 255 } };
+        a.brake = Fx { raw: if f.keys & DOWN != 0 { 65536 } else { f.brake as i32 * 65536 / 255 } };
+        a
+    }
+}
+
+/// The input map's own diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Code {
+    /// INP001
+    Header,
+    /// INP002
+    Syntax,
+    /// INP003
+    Key,
+    /// INP004
+    Twice,
+    /// INP005
+    TooMany,
+    /// INP006
+    Window,
+}
+
+#[total]
+fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> Diagnostic {
+    let code = match code {
+        Code::Header => *b"INP001",
+        Code::Syntax => *b"INP002",
+        Code::Key => *b"INP003",
+        Code::Twice => *b"INP004",
+        Code::TooMany => *b"INP005",
+        Code::Window => *b"INP006",
+    };
+    Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
+}
+
+/// The parts joined, with any byte that isn't printable ASCII shown as `?`, so a message is always UTF-8.
+#[total]
+fn text(parts: &[&[u8]]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        for b in *part {
+            bytes.push(if *b >= 0x20 && *b < 0x7F { *b } else { b'?' });
         }
     }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// A 1-based column.
+#[total]
+fn column(at: usize) -> u32 {
+    if at < 4294967295 { at as u32 + 1 } else { 4294967295 }
+}
+
+/// Whether `c` separates words: a space, or a tab, read as one.
+#[total]
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+/// The line's words, split at spaces, each with where it starts.
+#[total]
+fn words(line: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < line.len() {
+        if is_space(line[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < line.len() && !is_space(line[i]) {
+            i += 1;
+        }
+        out.push((start, &line[start..i]));
+    }
+    out
+}
+
+/// Whether `w` is a name: a letter or `_`, then letters, digits and `_`.
+#[total]
+fn is_name(w: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < w.len() {
+        let c = w[i];
+        let letter = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_';
+        if !letter && !(i > 0 && c >= b'0' && c <= b'9') {
+            return false;
+        }
+        i += 1;
+    }
+    !w.is_empty()
+}
+
+/// The fix for keys joined wrongly.
+const JOIN: &str = "join keys with `+` for a chord and `|` for an alternative, with no spaces or empty keys, \
+                    as `Space|Return` or `Up+Z`";
+
+/// The bit of the key called `w`.
+#[total]
+fn key(w: &[u8]) -> Option<u16> {
+    let mut k: usize = 0;
+    while k < KEYS.len() {
+        if KEYS[k].as_bytes() == w {
+            return Some(1 << k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The key whose name is `w` in other letter case, as `Up` for `up`.
+#[total]
+fn key_in_any_case(w: &[u8]) -> Option<&'static str> {
+    let mut k: usize = 0;
+    while k < KEYS.len() {
+        let name = KEYS[k].as_bytes();
+        if name.len() == w.len() {
+            let mut i: usize = 0;
+            while i < w.len() && name[i].to_ascii_lowercase() == w[i].to_ascii_lowercase() {
+                i += 1;
+            }
+            if i == w.len() {
+                return Some(KEYS[k]);
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The chords of `binds`, which starts at column `at` of line `n`: alternatives split at `|`, chords at `+`.
+fn binds(w: &[u8], at: usize, n: u32) -> Result<Vec<u16>, Diagnostic> {
+    let mut chords = Vec::new();
+    let mut chord: u16 = 0;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= w.len() {
+        let end = i == w.len();
+        if end || w[i] == b'|' || w[i] == b'+' {
+            let name = &w[start..i];
+            if name.is_empty() {
+                let message = text(&[b"`", w, b"` has an empty key"]);
+                let fix = String::from(JOIN);
+                return Err(diagnostic(Code::Syntax, n, column(at.saturating_add(i)), message, fix));
+            }
+            match key(name) {
+                Some(bit) => chord |= bit,
+                None => {
+                    let message = text(&[b"unknown key `", name, b"`"]);
+                    let fix = match key_in_any_case(name) {
+                        Some(k) => text(&[b"keys are written as `", k.as_bytes(), b"`"]),
+                        None => String::from("use Up, Down, Left, Right, Space, Z, Return or Escape"),
+                    };
+                    return Err(diagnostic(Code::Key, n, column(at.saturating_add(start)), message, fix));
+                }
+            }
+            if end || w[i] == b'|' {
+                chords.push(chord);
+                chord = 0;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(chords)
+}
+
+/// A `double_tap` window: `within` and a whole number of ticks, 1 to 255.
+fn window(ws: &[(usize, &[u8])], n: u32) -> Result<u8, Diagnostic> {
+    let fix = String::from("end a double_tap with `within` and its window in ticks, as `within 12`");
+    let (Some((at, w)), Some((nat, num))) = (ws.get(4), ws.get(5)) else {
+        return Err(diagnostic(Code::Syntax, n, 0, String::from("a double_tap needs `within <ticks>`"), fix));
+    };
+    if *w != b"within" {
+        return Err(diagnostic(Code::Syntax, n, column(*at), text(&[b"expected `within`, found `", w, b"`"]), fix));
+    }
+    let mut v: u32 = 0;
+    for c in num.iter() {
+        if *c < b'0' || *c > b'9' {
+            let message = text(&[b"`", num, b"` is not a number of ticks"]);
+            return Err(diagnostic(Code::Syntax, n, column(*nat), message, fix));
+        }
+        v = if v < 1000 { v * 10 + (*c - b'0') as u32 } else { v };
+    }
+    if v < 1 || v > 255 {
+        let message = text(&[b"a double_tap window of ", num, b" ticks is out of range"]);
+        let fix = String::from("give a window of 1 to 255 ticks");
+        return Err(diagnostic(Code::Window, n, column(*nat), message, fix));
+    }
+    Ok(v as u8)
+}
+
+/// One action line, numbered `n`, into `map`.
+fn action(map: &mut InputMap, line: &[u8], n: u32) -> Result<(), Diagnostic> {
+    let ws = words(line);
+    let shape = String::from("write `action <name> <hold|tap|double_tap> <keys>`, as `action throttle hold Up`");
+    let Some((at, first)) = ws.first() else {
+        return Err(diagnostic(Code::Syntax, n, 1, String::from("expected `action`"), shape));
+    };
+    if *first != b"action" {
+        let message = text(&[b"expected `action`, found `", first, b"`"]);
+        return Err(diagnostic(Code::Syntax, n, column(*at), message, shape));
+    }
+    let (Some((nat, name)), Some((gat, gesture)), Some((bat, keys))) = (ws.get(1), ws.get(2), ws.get(3)) else {
+        let message = String::from("an action line is incomplete");
+        return Err(diagnostic(Code::Syntax, n, column(line.len()), message, shape));
+    };
+    if !is_name(name) {
+        let message = text(&[b"`", name, b"` is not a name"]);
+        let fix = String::from("start a name with a letter or `_`, then use letters, digits and `_`");
+        return Err(diagnostic(Code::Syntax, n, column(*nat), message, fix));
+    }
+    let gesture = if *gesture == b"hold" {
+        Gesture::Hold
+    } else if *gesture == b"tap" {
+        Gesture::Tap
+    } else if *gesture == b"double_tap" {
+        Gesture::DoubleTap(window(&ws, n)?)
+    } else {
+        let message = text(&[b"unknown gesture `", gesture, b"`"]);
+        return Err(diagnostic(Code::Syntax, n, column(*gat), message, String::from("use hold, tap or double_tap")));
+    };
+    let chords = binds(keys, *bat, n)?;
+    let used = if let Gesture::DoubleTap(_) = gesture { 6 } else { 4 };
+    if let Some((xat, extra)) = ws.get(used) {
+        let spaced = extra.first() == Some(&b'|') || extra.first() == Some(&b'+') || keys.last() == Some(&b'|')
+            || keys.last() == Some(&b'+');
+        let fix = if spaced { String::from(JOIN) } else { shape };
+        return Err(diagnostic(Code::Syntax, n, column(*xat), text(&[b"unexpected `", extra, b"`"]), fix));
+    }
+    let mut i: usize = 0;
+    while i < map.actions.len() {
+        if map.actions[i].name.as_slice() == *name {
+            let message = text(&[b"action `", name, b"` is given twice"]);
+            return Err(diagnostic(Code::Twice, n, column(*nat), message, String::from("give each action one line")));
+        }
+        i += 1;
+    }
+    if map.actions.len() >= MAX_ACTIONS {
+        let message = text(&[b"action `", name, b"` is one more than the 32 an input map can bind"]);
+        return Err(diagnostic(Code::TooMany, n, column(*nat), message, String::from("bind at most 32 actions")));
+    }
+    map.actions.push(Binding { name: name.to_vec(), gesture, chords });
+    Ok(())
+}
+
+/// Reads an input map file (`mimesis-input 1`), or gives every error in it.
+pub fn read_map(source: &[u8]) -> Result<InputMap, Vec<Diagnostic>> {
+    let mut map = InputMap::new();
+    let mut errors = Vec::new();
+    let mut n: u32 = 0;
+    let mut start: usize = 0;
+    while start < source.len() || (n == 0 && start == 0) {
+        let mut end = start;
+        while end < source.len() && source[end] != b'\n' {
+            end += 1;
+        }
+        let stop = if end > start && source[end - 1] == b'\r' { end - 1 } else { end };
+        let line = &source[start..stop];
+        n = n.saturating_add(1);
+        start = end + 1;
+        if n == 1 {
+            if line != b"mimesis-input 1" {
+                let message = text(&[b"expected `mimesis-input 1`, found `", line, b"`"]);
+                let fix = String::from("start the file with the line `mimesis-input 1`");
+                errors.push(diagnostic(Code::Header, 1, 1, message, fix));
+                return Err(errors);
+            }
+            continue;
+        }
+        let mut first: usize = 0;
+        while first < line.len() && is_space(line[first]) {
+            first += 1;
+        }
+        if first == line.len() || line[first] == b'#' {
+            continue;
+        }
+        if let Err(d) = action(&mut map, line, n) {
+            errors.push(d);
+        }
+    }
+    if errors.is_empty() { Ok(map) } else { Err(errors) }
 }
