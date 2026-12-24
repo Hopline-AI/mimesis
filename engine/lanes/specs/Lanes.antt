@@ -1,0 +1,109 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Hopline Private Limited: from examples/ray_tracer/lanes/specs/Lanes.antt at 3237c14, keeping what
+-- Floats and Flags use (not Vectors or the tables) and adding the same for four lanes, for Quad.
+
+-- A contract sees eight values as a function from a lane's number to what it holds.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+use RattleIeee.Arithmetic as Ieee
+pub from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, binary32, canonical_nan, canonicalize, fin
+from RattleIntegers.Integer use pos
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, map
+from std.Path use ◌≡◌
+
+abbrev pub Lanes : Type 0 → Type 0
+Lanes A = ℕ → A
+
+abbrev pub Flags : Type 0
+Flags = Lanes Bool
+
+abbrev pub Floats : Type 0
+Floats = Lanes Float
+
+-- The number counts modulo 8, so that few laws need a bound.
+unfoldable pub lanes_of : {A : Type 0} (missing : A) → List A → Lanes A
+lanes_of missing list i = get_or list (i % 8) missing
+
+abbrev pub flags_of : List Bool → Flags
+flags_of = lanes_of false
+
+-- The hardware may give a NaN any bits, so all NaNs count as one.
+abbrev pub floats_of : List Float → Floats
+floats_of list = lanes_of canonical_nan (map canonicalize list)
+
+abbrev pub Loads : List Float → (start : ℕ) → Floats → Type 0
+Loads list start it = (i : ℕ) → i < 8 → it i ≡ canonicalize (get_or list (start + i) canonical_nan)
+
+mod _ {A : Type 0} where
+  abbrev pub zip : {B : Type 0} → (A → A → B) → Lanes A → Lanes A → Lanes B
+  zip f a b = λ i. f (a i) (b i)
+
+  abbrev pub select : Flags → Lanes A → Lanes A → Lanes A
+  select flags a b = λ i. cond (flags i) (a i) (b i)
+
+  abbrev pub put : Lanes A → (lane : ℕ) → A → Lanes A
+  put a lane x = λ i. cond (eqb (i % 8) lane) x (a i)
+
+  abbrev pub fold : (A → A → A) → Lanes A → Lanes A
+  fold f a = λ _. f (f (f (a 0) (a 4)) (f (a 2) (a 6))) (f (f (a 1) (a 5)) (f (a 3) (a 7)))
+
+abbrev pub Any : Flags → Type 0
+Any flags = (i : ℕ) × (i < 8) × (flags i ≡ true)
+
+-- ---- Four lanes, for Quad: the same, counting modulo 4.
+
+unfoldable pub lanes_of4 : {A : Type 0} (missing : A) → List A → Lanes A
+lanes_of4 missing list i = get_or list (i % 4) missing
+
+abbrev pub flags_of4 : List Bool → Flags
+flags_of4 = lanes_of4 false
+
+abbrev pub floats_of4 : List Float → Floats
+floats_of4 list = lanes_of4 canonical_nan (map canonicalize list)
+
+abbrev pub Loads4 : List Float → (start : ℕ) → Floats → Type 0
+Loads4 list start it = (i : ℕ) → i < 4 → it i ≡ canonicalize (get_or list (start + i) canonical_nan)
+
+mod _ {A : Type 0} where
+  abbrev pub put4 : Lanes A → (lane : ℕ) → A → Lanes A
+  put4 a lane x = λ i. cond (eqb (i % 4) lane) x (a i)
+
+  abbrev pub fold4 : (A → A → A) → Lanes A → Lanes A
+  fold4 f a = λ _. f (f (a 0) (a 2)) (f (a 1) (a 3))
+
+abbrev pub Any4 : Flags → Type 0
+Any4 flags = (i : ℕ) × (i < 4) × (flags i ≡ true)
+
+-- ---- One lane's floats
+
+abbrev pub nought : Float
+nought = fin false 0 (pos 0)
+
+mod _ (a b : Float) where
+  abbrev pub plus : Float
+  plus = Ieee.add binary32 a b
+
+  abbrev pub minus : Float
+  minus = Ieee.sub binary32 a b
+
+  abbrev pub times : Float
+  times = Ieee.mul binary32 a b
+
+  abbrev pub over : Float
+  over = Ieee.div binary32 a b
+
+  -- If either is a NaN, these give the second.
+  abbrev pub lesser : Float
+  lesser = cond (lt a b) a b
+
+  abbrev pub greater : Float
+  greater = cond (lt b a) a b
+
+-- a * b + c, rounded once.
+abbrev pub fused : (a b c : Floats) → Floats
+fused a b c = λ i. Ieee.mul_add binary32 (a i) (b i) (c i)

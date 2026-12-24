@@ -1,0 +1,42 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Render-side maths in f32x8 and f32x4 lanes (specs/0004-math.md). The crate is named engine_lanes so it can never
+# clash with the ray tracer's `lanes`; //engine/lanes:lanes is an alias for it.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_library(
+    name = "engine_lanes",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+alias(
+    name = "lanes",
+    actual = ":engine_lanes",
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "lane_semantics",
+    size = "small",
+    crate = ":engine_lanes",
+)
+
+# The crate's rule: no plain f32 operator, since lanes carry no NaN goals and scalars do.
+sh_test(
+    name = "no_f32_operators",
+    size = "small",
+    srcs = ["no_f32_operators_test.sh"],
+    data = glob(["src/*.rt"]),
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":lane_semantics",
+        ":no_f32_operators",
+    ],
+)

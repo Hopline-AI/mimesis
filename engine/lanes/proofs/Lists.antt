@@ -1,0 +1,289 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Hopline Private Limited: from examples/ray_tracer/lanes/proofs/Lists.antt at 3237c14, without the
+-- weave and bit lemmas that only the ray tracer's tables and sets use, and with the same lemmas for four lanes.
+
+-- Core says what happens to a vector's list of lanes. These lemmas say it of each lane.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use
+    first_is_set, get_or-select_lanes, get_or-zip_with, get_or-zip_with3, leading_unset-lt,
+    none_set
+from Rattle.core.specs.Numbers.Simd use
+    Picks, any, f32, leading_unset, select_lanes, zip_with3
+from Rattle.engine_lanes.specs.Lanes use
+    Loads, Loads4, flags_of, flags_of4, floats_of, floats_of4, lanes_of, lanes_of4, put, put4, select
+from RattleIeee.Arithmetic use mul_add
+from RattleIeee.Float use Float, binary32, canonical_nan, canonicalize, neg
+from native.Bool use ltb
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right,
+    get_or-eq_default, get_or-map, get_or-map_of_lt, get_or-replicate, get_or-set-ne,
+    get_or-set_same, length, length-append, replicate, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Eight : {A : Type 0} → List A → Type 0
+Eight list = length list ≡ 8
+
+pub any_nan : (x y z : Float)
+    → mul_add binary32 x y z ≡ mul_add binary32 (canonicalize x) (canonicalize y) (canonicalize z)
+any_nan x y z = grind
+
+mod _ where
+  unfolding lanes_of
+
+  pub all_alike : {A : Type 0} (missing x : A) (i : ℕ) → lanes_of missing (replicate 8 x) i ≡ x
+  all_alike _ x _ = get_or-replicate x _ 8 omega
+
+  mod _ {A : Type 0} (missing : A) (a : List A) (eight : Eight a) where
+    pub lanes_get : (i : ℕ) → i < 8 → get_elem? a i ≡ some (lanes_of missing a i)
+    lanes_get i inside = grind_qf (get_elem?-eq-get_or a missing {n = i})
+
+    pub lanes_set :
+        (lane : ℕ) (x : A) → lanes_of missing (set a lane x) ≡ put (lanes_of missing a) lane x
+    lanes_set lane x = fun_ext λ i. grind (get_or-set-ne, get_or-set_same)
+
+    pub lanes_select : (flags : List Bool) (b : List A)
+        → Eight flags × Eight b
+        → lanes_of missing (select_lanes flags a b)
+          ≡ select (flags_of flags) (lanes_of missing a) (lanes_of missing b)
+    lanes_select flags b same =
+        fun_ext λ i. get_or-select_lanes flags a b (i % 8) missing omega omega omega
+
+  -- ---- Flags
+
+  pub flags_map :
+      (f : Bool → Bool) (a : List Bool) → Eight a → flags_of (map f a) ≡ λ i. f (flags_of a i)
+  flags_map f a eight = fun_ext λ i. get_or-map_of_lt a _ _ _ f omega
+
+  pub flags_zip : (f : Bool → Bool → Bool) (a b : List Bool)
+      → Eight a × Eight b
+      → flags_of (zip_with f a b) ≡ λ i. f (flags_of a i) (flags_of b i)
+  flags_zip f a b eight = fun_ext λ i. get_or-zip_with f a b _ _ _ _ omega omega
+
+  pub flags_any : (a : List Bool) (found : Bool)
+      → found ≡ any a
+      → Eight a
+      → cond found ((i : ℕ) × i < 8 × (flags_of a i ≡ true)) ((i : ℕ) → flags_of a i ≡ false)
+  flags_any a false none _ = λ i. none_set a _ (sym none)
+  flags_any a true found eight =
+      let inside = leading_unset-lt a (sym found) in
+      (leading_unset a, omega, grind (first_is_set a (sym found)))
+
+  -- ---- Floats. An operation must not depend on a NaN's bits.
+
+  lane : (a : List Float) (i : ℕ) → floats_of a i ≡ canonicalize (get_or a (i % 8) canonical_nan)
+  lane a i = get_or-map a canonical_nan (i % 8) canonicalize
+
+  pub floats_map : (f : Float → Float) (a : List Float)
+      → Eight a × ((x : Float) → f x ≡ f (canonicalize x))
+      → lanes_of canonical_nan (map f a) ≡ λ i. f (floats_of a i)
+  floats_map f a (eight, agrees) =
+      fun_ext λ i. rw (lane a i) (get_or-map_of_lt a canonical_nan _ (i % 8) f omega ∙ agrees _)
+
+  pub floats_neg : (a : List Float)
+      → Eight a
+      → floats_of (map f32.neg a) ≡ λ i. canonicalize (neg (floats_of a i))
+  floats_neg a eight = fun_ext λ i.
+      rw (lane (map f32.neg a) i, lane a i,
+          get_or-map_of_lt a canonical_nan canonical_nan (i % 8) f32.neg omega)
+        grind
+
+  pub floats_zip : {A : Type 0} (missing : A) (f : Float → Float → A) (a b : List Float)
+      → Eight a × Eight b × ((x y : Float) → f x y ≡ f (canonicalize x) (canonicalize y))
+      → lanes_of missing (zip_with f a b) ≡ λ i. f (floats_of a i) (floats_of b i)
+  floats_zip _ f a b (eight_a, eight_b, agrees) = fun_ext λ i.
+      rw (lane a i, lane b i)
+        (get_or-zip_with f a b (i % 8) canonical_nan canonical_nan _ omega omega ∙ agrees _ _)
+
+  pub floats_zip3 : (f : Float → Float → Float → Float) (a b c : List Float)
+      → Eight a × Eight b × Eight c
+      → ((x y z : Float) → f x y z ≡ f (canonicalize x) (canonicalize y) (canonicalize z))
+      → lanes_of canonical_nan (zip_with3 f a b c) ≡ λ i.
+          f (floats_of a i) (floats_of b i) (floats_of c i)
+  floats_zip3 f a b c eight agrees = fun_ext λ i.
+      rw (lane a i, lane b i, lane c i)
+        (get_or-zip_with3 f a b c (i % 8) canonical_nan omega omega omega ∙ agrees _ _ _)
+
+  pub floats_select : (flags : List Bool) (a b : List Float)
+      → Eight flags × Eight a × Eight b
+      → floats_of (select_lanes flags a b) ≡ λ i.
+          cond (flags_of flags i) (floats_of a i) (floats_of b i)
+  floats_select flags a b eight =
+      fun_ext
+        λ i. grind (lane, get_or-select_lanes flags a b (i % 8) canonical_nan omega omega omega)
+
+  pub floats_get : (a : List Float) (i : ℕ) (x : Float)
+      → Eight a × (i < 8)
+      → get_elem? a i ≡ some x
+      → canonicalize x ≡ floats_of a i
+  floats_get a i x inside found = grind_qf (lane a i, lanes_get canonical_nan a inside.0 i)
+
+  pub floats_set : (a : List Float) (k : ℕ) (x : Float)
+      → Eight a
+      → floats_of (set a k x) ≡ put (floats_of a) k (canonicalize x)
+  floats_set a k x eight = fun_ext λ i. grind (lane, get_or-set-ne, get_or-set_same)
+
+  pub floats_pick : (a b c : List Float) (index : ℕ → ℕ)
+      → Picks 8 c (a ++ b) index
+      → (i : ℕ)
+      → let k = index (i % 8) in
+        Eight a × Eight b × Eight c × (k < 16)
+        → floats_of c i ≡ cond (ltb k 8) (floats_of a k) (floats_of b k)
+  floats_pick a b c index picks i eight =
+      let k = index (i % 8) in
+      grind (picks (i % 8), lane, get_elem?-eq-get_or c canonical_nan,
+        get_elem?-eq-get_or (a ++ b) canonical_nan, length-append a b,
+        get_or-append a b canonical_nan k, get_or-append_right a b canonical_nan k)
+
+  pub floats_rotate : (a c : List Float) (by : ℕ)
+      → Picks 8 c (a ++ a) (λ i. by % 8 + i)
+      → Eight a × Eight c
+      → floats_of c ≡ λ i. floats_of a (by + i)
+  floats_rotate a c by picks eight =
+      fun_ext λ i. grind_qf (floats_pick a a c (λ i. by % 8 + i) picks i omega)
+
+
+abbrev pub Four : {A : Type 0} → List A → Type 0
+Four list = length list ≡ 4
+
+mod _ where
+  unfolding lanes_of4
+
+  pub all_alike4 : {A : Type 0} (missing x : A) (i : ℕ) → lanes_of4 missing (replicate 4 x) i ≡ x
+  all_alike4 _ x _ = get_or-replicate x _ 4 omega
+
+  mod _ {A : Type 0} (missing : A) (a : List A) (eight : Four a) where
+    pub lanes_get4 : (i : ℕ) → i < 4 → get_elem? a i ≡ some (lanes_of4 missing a i)
+    lanes_get4 i inside = grind_qf (get_elem?-eq-get_or a missing {n = i})
+
+    pub lanes_set4 :
+        (lane : ℕ) (x : A) → lanes_of4 missing (set a lane x) ≡ put4 (lanes_of4 missing a) lane x
+    lanes_set4 lane x = fun_ext λ i. grind (get_or-set-ne, get_or-set_same)
+
+    pub lanes_select4 : (flags : List Bool) (b : List A)
+        → Four flags × Four b
+        → lanes_of4 missing (select_lanes flags a b)
+          ≡ select (flags_of4 flags) (lanes_of4 missing a) (lanes_of4 missing b)
+    lanes_select4 flags b same =
+        fun_ext λ i. get_or-select_lanes flags a b (i % 4) missing omega omega omega
+
+  -- ---- Flags of four lanes
+
+  pub flags_map4 :
+      (f : Bool → Bool) (a : List Bool) → Four a → flags_of4 (map f a) ≡ λ i. f (flags_of4 a i)
+  flags_map4 f a eight = fun_ext λ i. get_or-map_of_lt a _ _ _ f omega
+
+  pub flags_zip4 : (f : Bool → Bool → Bool) (a b : List Bool)
+      → Four a × Four b
+      → flags_of4 (zip_with f a b) ≡ λ i. f (flags_of4 a i) (flags_of4 b i)
+  flags_zip4 f a b eight = fun_ext λ i. get_or-zip_with f a b _ _ _ _ omega omega
+
+  pub flags_any4 : (a : List Bool) (found : Bool)
+      → found ≡ any a
+      → Four a
+      → cond found ((i : ℕ) × i < 4 × (flags_of4 a i ≡ true)) ((i : ℕ) → flags_of4 a i ≡ false)
+  flags_any4 a false none _ = λ i. none_set a _ (sym none)
+  flags_any4 a true found eight =
+      let inside = leading_unset-lt a (sym found) in
+      (leading_unset a, omega, grind (first_is_set a (sym found)))
+
+  -- ---- Four floats
+
+  lane4 : (a : List Float) (i : ℕ) → floats_of4 a i ≡ canonicalize (get_or a (i % 4) canonical_nan)
+  lane4 a i = get_or-map a canonical_nan (i % 4) canonicalize
+
+  pub floats_map4 : (f : Float → Float) (a : List Float)
+      → Four a × ((x : Float) → f x ≡ f (canonicalize x))
+      → lanes_of4 canonical_nan (map f a) ≡ λ i. f (floats_of4 a i)
+  floats_map4 f a (eight, agrees) =
+      fun_ext λ i. rw (lane4 a i) (get_or-map_of_lt a canonical_nan _ (i % 4) f omega ∙ agrees _)
+
+  pub floats_neg4 : (a : List Float)
+      → Four a
+      → floats_of4 (map f32.neg a) ≡ λ i. canonicalize (neg (floats_of4 a i))
+  floats_neg4 a eight = fun_ext λ i.
+      rw (lane4 (map f32.neg a) i, lane4 a i,
+          get_or-map_of_lt a canonical_nan canonical_nan (i % 4) f32.neg omega)
+        grind
+
+  pub floats_zip4 : {A : Type 0} (missing : A) (f : Float → Float → A) (a b : List Float)
+      → Four a × Four b × ((x y : Float) → f x y ≡ f (canonicalize x) (canonicalize y))
+      → lanes_of4 missing (zip_with f a b) ≡ λ i. f (floats_of4 a i) (floats_of4 b i)
+  floats_zip4 _ f a b (eight_a, eight_b, agrees) = fun_ext λ i.
+      rw (lane4 a i, lane4 b i)
+        (get_or-zip_with f a b (i % 4) canonical_nan canonical_nan _ omega omega ∙ agrees _ _)
+
+  pub floats_zip3_4 : (f : Float → Float → Float → Float) (a b c : List Float)
+      → Four a × Four b × Four c
+      → ((x y z : Float) → f x y z ≡ f (canonicalize x) (canonicalize y) (canonicalize z))
+      → lanes_of4 canonical_nan (zip_with3 f a b c) ≡ λ i.
+          f (floats_of4 a i) (floats_of4 b i) (floats_of4 c i)
+  floats_zip3_4 f a b c eight agrees = fun_ext λ i.
+      rw (lane4 a i, lane4 b i, lane4 c i)
+        (get_or-zip_with3 f a b c (i % 4) canonical_nan omega omega omega ∙ agrees _ _ _)
+
+  pub floats_select4 : (flags : List Bool) (a b : List Float)
+      → Four flags × Four a × Four b
+      → floats_of4 (select_lanes flags a b) ≡ λ i.
+          cond (flags_of4 flags i) (floats_of4 a i) (floats_of4 b i)
+  floats_select4 flags a b eight =
+      fun_ext
+        λ i. grind (lane4, get_or-select_lanes flags a b (i % 4) canonical_nan omega omega omega)
+
+  pub floats_get4 : (a : List Float) (i : ℕ) (x : Float)
+      → Four a × (i < 4)
+      → get_elem? a i ≡ some x
+      → canonicalize x ≡ floats_of4 a i
+  floats_get4 a i x inside found = grind_qf (lane4 a i, lanes_get4 canonical_nan a inside.0 i)
+
+  pub floats_set4 : (a : List Float) (k : ℕ) (x : Float)
+      → Four a
+      → floats_of4 (set a k x) ≡ put4 (floats_of4 a) k (canonicalize x)
+  floats_set4 a k x eight = fun_ext λ i. grind (lane4, get_or-set-ne, get_or-set_same)
+
+  pub floats_pick4 : (a b c : List Float) (index : ℕ → ℕ)
+      → Picks 4 c (a ++ b) index
+      → (i : ℕ)
+      → let k = index (i % 4) in
+        Four a × Four b × Four c × (k < 8)
+        → floats_of4 c i ≡ cond (ltb k 4) (floats_of4 a k) (floats_of4 b k)
+  floats_pick4 a b c index picks i eight =
+      let k = index (i % 4) in
+      grind (picks (i % 4), lane4, get_elem?-eq-get_or c canonical_nan,
+        get_elem?-eq-get_or (a ++ b) canonical_nan, length-append a b,
+        get_or-append a b canonical_nan k, get_or-append_right a b canonical_nan k)
+
+  pub floats_rotate4 : (a c : List Float) (by : ℕ)
+      → Picks 4 c (a ++ a) (λ i. by % 4 + i)
+      → Four a × Four c
+      → floats_of4 c ≡ λ i. floats_of4 a (by + i)
+  floats_rotate4 a c by picks eight =
+      fun_ext λ i. grind_qf (floats_pick4 a a c (λ i. by % 4 + i) picks i omega)
+
+sliced : (list : List Float) (start count i : ℕ)
+    → i < count
+    → get_or (map canonicalize (take count (drop start list))) i canonical_nan
+      ≡ canonicalize (get_or list (start + i) canonical_nan)
+sliced _ _ zero _ _never = absurd omega
+sliced [] zero _ _ _ = refl
+sliced [] (suc _) _ _ _ = refl
+sliced (_ ∷ _) zero _ zero _ = refl
+sliced (_ ∷ rest) zero (suc count) (suc i) _inside = grind_qf (sliced rest 0 count i omega)
+sliced (_ ∷ rest) (suc start) count i inside =
+    let next : suc start + i ≡ suc (start + i) = omega in rw next (sliced rest start count i inside)
+
+pub floats_load :
+    (list : List Float) (start : ℕ) → Loads list start (floats_of (take 8 (drop start list)))
+unfolding lanes_of
+floats_load list start i inside =
+    let same : i % 8 ≡ i = omega in rw same (sliced list start 8 i inside)
+
+pub floats_load4 :
+    (list : List Float) (start : ℕ) → Loads4 list start (floats_of4 (take 4 (drop start list)))
+unfolding lanes_of4
+floats_load4 list start i inside =
+    let same : i % 4 ≡ i = omega in rw same (sliced list start 4 i inside)
