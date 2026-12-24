@@ -1,0 +1,43 @@
+-- Copyright 2026 maraca contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌%◌, ◌^◌
+from Rattle.sha256.crate.given {𝓁} use
+    digest-given, to_hex_bytes-given, from_hex_bytes-given, impl-Sha256-update-given
+from Rattle.sha256.specs use sha256_loop_fuel, sha256_spec, to_hex_acc, from_hex_acc
+from native.List use length
+from std.List use []
+from std.Path use ◌≡◌
+
+abbrev pub digest : digest-given
+digest = record {
+  loop-rest = λ now.
+      sha256_loop_fuel (length now.rest.now) now.h now.rest.now (length now.args.data.now % 2 ^ 64)
+        ≡ sha256_spec now.args.data.now;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub impl-Sha256-update : impl-Sha256-update-given
+impl-Sha256-update = record {
+  loop-i = λ _. ⊤;
+  loop-rest = λ _. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+  loop-i-2 = λ _. ⊤;
+}
+
+abbrev pub to_hex_bytes : to_hex_bytes-given
+to_hex_bytes = record {
+  loop-rest = λ now.
+      (to_hex_acc now.out now.rest.now ≡ to_hex_acc [] now.args.bytes.now)
+      × (length now.out + 2 * length now.rest.now ≡ 2 * length now.args.bytes.now);
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub from_hex_bytes : from_hex_bytes-given
+from_hex_bytes = record {
+  loop-rest = λ now.
+      from_hex_acc now.out now.rest.now ≡ from_hex_acc [] now.args.bs.now;
+  loop-rest-measure = λ now. length now.rest;
+}

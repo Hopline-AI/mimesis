@@ -1,0 +1,154 @@
+-- Copyright 2026 maraca contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌, bit_and
+from Rattle.core.specs.Lemmas.Text.Utf8 use utf8_empty, utf8_encode, utf8_append
+from Rattle.core.specs.Text.Utf8 use IsUtf8, encode
+from Rattle.sha256.crate.needs {𝓁} use
+    compress_words-returns-goal,
+    pad_byte-returns-goal,
+    finalize_rem-returns-goal,
+    digest-loop-rest-preserved-goal,
+    digest-returns-goal,
+    to_hex_bytes-loop-rest-preserved-goal, to_hex_bytes-returns-goal,
+    to_hex-returns-goal,
+    from_hex_bytes-loop-rest-preserved-goal, from_hex_bytes-returns-goal,
+    from_hex_bytes-returns-in_err-hi-goal, from_hex_bytes-returns-in_err-lo-goal,
+    from_hex_bytes-returns-then-not-is_empty-goal
+from Rattle.sha256.specs use
+    sha256_compress_words_spec, sha256_compress_spec, sha256_pad_byte,
+    sha256_finalize_rem, sha256_loop_fuel,
+    to_hex_acc, from_hex_acc, hex_digit
+from native.List use drop, length, take
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, subst, ◌≡◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---------------------------------------------------------------------------
+-- Fuel irrelevance for sha256_loop_fuel when length rem ≤ fuel
+-- ---------------------------------------------------------------------------
+
+length_drop : (n : ℕ) → (xs : List ℕ) → length (drop n xs) ≡ length xs - n
+length_drop zero xs = omega
+length_drop (suc n) [] = omega
+length_drop (suc n) (_ ∷ xs) = omega (length_drop n xs)
+
+sha256_loop_fuel_irrel : (f1 f2 : ℕ) → (h rem : List ℕ) → (tot : ℕ)
+  → length rem ≤ f1
+  → length rem ≤ f2
+  → sha256_loop_fuel f1 h rem tot ≡ sha256_loop_fuel f2 h rem tot
+unfolding sha256_loop_fuel
+sha256_loop_fuel_irrel zero zero _ _ _ _ _ = refl
+sha256_loop_fuel_irrel zero (suc _) _ [] _ _ _ = refl
+sha256_loop_fuel_irrel zero (suc _) _ (_ ∷ _) _ h1 _ = absurd (omega h1)
+sha256_loop_fuel_irrel (suc _) zero _ [] _ _ _ = refl
+sha256_loop_fuel_irrel (suc _) zero _ (_ ∷ _) _ _ h2 = absurd (omega h2)
+sha256_loop_fuel_irrel (suc f1) (suc f2) h rem tot h1 h2 =
+  let hlen = length_drop 64 rem in
+  let ih = sha256_loop_fuel_irrel f1 f2 (sha256_compress_spec h (take 64 rem)) (drop 64 rem) tot (omega (h1, hlen)) (omega (h2, hlen)) in
+  grind (default_tactic, ih)
+
+-- ---------------------------------------------------------------------------
+-- Compress, pad, finalize, digest
+-- ---------------------------------------------------------------------------
+
+pub compress_words-returns : compress_words-returns-goal
+unfolding sha256_compress_words_spec
+compress_words-returns known = grind default_tactic
+
+pub pad_byte-returns : pad_byte-returns-goal
+unfolding sha256_pad_byte
+pad_byte-returns known = grind default_tactic
+
+pub finalize_rem-returns : finalize_rem-returns-goal
+unfolding sha256_finalize_rem
+finalize_rem-returns known = grind default_tactic
+
+pub digest-loop-rest-preserved : digest-loop-rest-preserved-goal
+unfolding sha256_loop_fuel
+digest-loop-rest-preserved known =
+  let hlen = length_drop 64 known.loop-rest.rest.now in
+  let hir = sha256_loop_fuel_irrel
+        (length (drop 64 known.loop-rest.rest.now))
+        (length known.loop-rest.rest.now - 1)
+        (sha256_compress_spec known.loop-rest.h (take 64 known.loop-rest.rest.now))
+        (drop 64 known.loop-rest.rest.now)
+        (length known.args.data.now % 2 ^ 64)
+        (omega)
+        (omega hlen) in
+  grind (default_tactic, hir)
+
+sha256_loop_lt64 : (f : ℕ) → (h rem : List ℕ) → (tot : ℕ)
+  → length rem < 64
+  → sha256_loop_fuel f h rem tot ≡ sha256_finalize_rem h rem tot
+unfolding sha256_loop_fuel
+sha256_loop_lt64 zero _ _ _ _ = refl
+sha256_loop_lt64 (suc _) h rem tot hlt = grind (default_tactic, hlt)
+
+pub digest-returns : digest-returns-goal
+digest-returns known =
+  let hlt = sha256_loop_lt64
+        (length known.loop-rest.rest.now)
+        known.loop-rest.h
+        known.loop-rest.rest.now
+        (length known.args.data.now % 2 ^ 64)
+        (omega) in
+  grind (default_tactic, hlt)
+
+-- ---------------------------------------------------------------------------
+-- Hex codec & UTF-8 proof for to_hex
+-- ---------------------------------------------------------------------------
+
+ascii_encode : (c : ℕ) → c < 128 → encode c ≡ c ∷ []
+ascii_encode c hc = grind (default_tactic, hc)
+
+hex_digit_is_utf8 : (n : ℕ) → IsUtf8 (hex_digit n ∷ [])
+hex_digit_is_utf8 n =
+  let hlt : hex_digit n < 128 = grind default_tactic in
+  let hsc = utf8_encode (hex_digit n) (grind (default_tactic, hlt)) in
+  subst IsUtf8 (ascii_encode (hex_digit n) hlt) hsc
+
+to_hex_acc_is_utf8 : (acc bs : List ℕ) → IsUtf8 acc → IsUtf8 (to_hex_acc acc bs)
+unfolding to_hex_acc
+to_hex_acc_is_utf8 acc [] hacc = hacc
+to_hex_acc_is_utf8 acc (b ∷ rest) hacc =
+  to_hex_acc_is_utf8
+    ((acc ++ (hex_digit (b / 16) ∷ [])) ++ (hex_digit (bit_and b 15) ∷ []))
+    rest
+    (utf8_append (utf8_append hacc (hex_digit_is_utf8 (b / 16))) (hex_digit_is_utf8 (bit_and b 15)))
+
+pub to_hex-returns : to_hex-returns-goal
+to_hex-returns known =
+  let hu = to_hex_acc_is_utf8 [] known.args.bytes.now utf8_empty in
+  grind (default_tactic, hu)
+
+pub to_hex_bytes-loop-rest-preserved : to_hex_bytes-loop-rest-preserved-goal
+unfolding to_hex_acc
+to_hex_bytes-loop-rest-preserved known = grind default_tactic
+
+pub to_hex_bytes-returns : to_hex_bytes-returns-goal
+unfolding to_hex_acc
+to_hex_bytes-returns known = grind default_tactic
+
+pub from_hex_bytes-loop-rest-preserved : from_hex_bytes-loop-rest-preserved-goal
+unfolding from_hex_acc
+from_hex_bytes-loop-rest-preserved known = grind default_tactic
+
+pub from_hex_bytes-returns-in_err-hi : from_hex_bytes-returns-in_err-hi-goal
+unfolding from_hex_acc
+from_hex_bytes-returns-in_err-hi known = grind default_tactic
+
+pub from_hex_bytes-returns-in_err-lo : from_hex_bytes-returns-in_err-lo-goal
+unfolding from_hex_acc
+from_hex_bytes-returns-in_err-lo known = grind default_tactic
+
+pub from_hex_bytes-returns-then-not-is_empty : from_hex_bytes-returns-then-not-is_empty-goal
+unfolding from_hex_acc
+from_hex_bytes-returns-then-not-is_empty known = grind default_tactic
+
+pub from_hex_bytes-returns : from_hex_bytes-returns-goal
+unfolding from_hex_acc
+from_hex_bytes-returns known = grind default_tactic

@@ -1,0 +1,26 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.asset_pack.crate.needs use blob-all_below-returns-goal, blob-submeshes_inside-returns-goal
+from Rattle.asset_pack.specs use AllBelow, SubmeshesInside
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+
+pub ruleset default_tactic = (with_elements)
+
+-- At the end of a scan every item was below the end, so the scan's invariant covers the whole list.
+pub blob-all_below-returns {𝓁} : blob-all_below-returns-goal {𝓁}
+unfolding AllBelow
+blob-all_below-returns known _ j v found =
+  let below : j < known.loop-i.i = omega only (at_bound _ j found, known.len.ensures.value, known.loop-i-test.is) in
+  known.loop-i.invariant j below v found
+
+pub blob-submeshes_inside-returns {𝓁} : blob-submeshes_inside-returns-goal {𝓁}
+unfolding SubmeshesInside
+blob-submeshes_inside-returns known _ j s found =
+  let below : j < known.loop-i.i = omega only (at_bound _ j found, known.len.ensures.value, known.loop-i-test.is) in
+  known.loop-i.invariant j below s found

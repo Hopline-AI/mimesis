@@ -1,0 +1,295 @@
+-- Copyright 2026 maraca contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Complete end-to-end mathematical FIPS 180-4 SHA-256 & lowercase hex
+-- specification in AnTT. Every single public function in `src/lib.rt`
+-- carries a machine-checked `ensures` contract tying its compiled output
+-- bit-for-bit to these definitions.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_right
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 a b = (a + b) % 2 ^ 32
+
+abbrev pub not32 : ℕ → ℕ
+not32 x = (2 ^ 32 - 1) - x
+
+abbrev pub idx : List ℕ → ℕ → ℕ
+idx xs i = elim (get_elem? xs i) [ | none ↦ 0 | some v ↦ v ]
+
+-- FIPS 180-4 Section 4.2.2 round constants K[0..64]
+abbrev pub k_table : List ℕ
+k_table =
+  0x428a2f98 ∷ 0x71374491 ∷ 0xb5c0fbcf ∷ 0xe9b5dba5 ∷
+  0x3956c25b ∷ 0x59f111f1 ∷ 0x923f82a4 ∷ 0xab1c5ed5 ∷
+  0xd807aa98 ∷ 0x12835b01 ∷ 0x243185be ∷ 0x550c7dc3 ∷
+  0x72be5d74 ∷ 0x80deb1fe ∷ 0x9bdc06a7 ∷ 0xc19bf174 ∷
+  0xe49b69c1 ∷ 0xefbe4786 ∷ 0x0fc19dc6 ∷ 0x240ca1cc ∷
+  0x2de92c6f ∷ 0x4a7484aa ∷ 0x5cb0a9dc ∷ 0x76f988da ∷
+  0x983e5152 ∷ 0xa831c66d ∷ 0xb00327c8 ∷ 0xbf597fc7 ∷
+  0xc6e00bf3 ∷ 0xd5a79147 ∷ 0x06ca6351 ∷ 0x14292967 ∷
+  0x27b70a85 ∷ 0x2e1b2138 ∷ 0x4d2c6dfc ∷ 0x53380d13 ∷
+  0x650a7354 ∷ 0x766a0abb ∷ 0x81c2c92e ∷ 0x92722c85 ∷
+  0xa2bfe8a1 ∷ 0xa81a664b ∷ 0xc24b8b70 ∷ 0xc76c51a3 ∷
+  0xd192e819 ∷ 0xd6990624 ∷ 0xf40e3585 ∷ 0x106aa070 ∷
+  0x19a4c116 ∷ 0x1e376c08 ∷ 0x2748774c ∷ 0x34b0bcb5 ∷
+  0x391c0cb3 ∷ 0x4ed8aa4a ∷ 0x5b9cca4f ∷ 0x682e6ff3 ∷
+  0x748f82ee ∷ 0x78a5636f ∷ 0x84c87814 ∷ 0x8cc70208 ∷
+  0x90befffa ∷ 0xa4506ceb ∷ 0xbef9a3f7 ∷ 0xc67178f2 ∷ []
+
+abbrev pub k_spec : ℕ → ℕ
+k_spec i = get_or k_table i 0
+
+-- FIPS 180-4 Section 4.1.2 logical functions
+abbrev pub ch : ℕ → ℕ → ℕ → ℕ
+ch x y z = bit_xor (bit_and x y) (bit_and (not32 x) z)
+
+abbrev pub maj : ℕ → ℕ → ℕ → ℕ
+maj x y z = bit_xor (bit_xor (bit_and x y) (bit_and x z)) (bit_and y z)
+
+abbrev pub big_sigma0 : ℕ → ℕ
+big_sigma0 x =
+  bit_xor (bit_xor (rotate_right 32 x 2) (rotate_right 32 x 13)) (rotate_right 32 x 22)
+
+abbrev pub big_sigma1 : ℕ → ℕ
+big_sigma1 x =
+  bit_xor (bit_xor (rotate_right 32 x 6) (rotate_right 32 x 11)) (rotate_right 32 x 25)
+
+abbrev pub small_sigma0 : ℕ → ℕ
+small_sigma0 x =
+  bit_xor (bit_xor (rotate_right 32 x 7) (rotate_right 32 x 18)) (x / 2 ^ 3)
+
+abbrev pub small_sigma1 : ℕ → ℕ
+small_sigma1 x =
+  bit_xor (bit_xor (rotate_right 32 x 17) (rotate_right 32 x 19)) (x / 2 ^ 10)
+
+-- FIPS 180-4 Section 6.2.2 message schedule recurrence
+abbrev pub schedule_word : ℕ → ℕ → ℕ → ℕ → ℕ
+schedule_word w16 w15 w7 w2 =
+  add32 (add32 (add32 w16 (small_sigma0 w15)) w7) (small_sigma1 w2)
+
+-- FIPS 180-4 Section 6.2.2 single compression round state transition
+abbrev pub compress_round : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+compress_round a b c d e f g h ki wi =
+  let t1 = add32 (add32 (add32 (add32 h (big_sigma1 e)) (ch e f g)) ki) wi in
+  let t2 = add32 (big_sigma0 a) (maj a b c) in
+  add32 t1 t2 ∷ a ∷ b ∷ c ∷ add32 d t1 ∷ e ∷ f ∷ g ∷ []
+
+-- FIPS 180-4 Section 6.2.2 block feed-forward addition H^(i) = H^(i-1) + working_vars (mod 2^32)
+abbrev pub feed_forward : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+feed_forward h0 h1 h2 h3 h4 h5 h6 h7 a b c d e f g hh =
+  add32 h0 a ∷ add32 h1 b ∷ add32 h2 c ∷ add32 h3 d ∷
+  add32 h4 e ∷ add32 h5 f ∷ add32 h6 g ∷ add32 h7 hh ∷ []
+
+-- Big-endian 32-bit word assembly
+abbrev pub be_u32 : ℕ → ℕ → ℕ → ℕ → ℕ
+be_u32 b0 b1 b2 b3 = b0 * 2 ^ 24 + b1 * 2 ^ 16 + b2 * 2 ^ 8 + b3
+
+abbrev pub be_u32_at : List ℕ → ℕ → ℕ
+be_u32_at bs off = be_u32 (idx bs off) (idx bs (off + 1)) (idx bs (off + 2)) (idx bs (off + 3))
+
+-- Big-endian 4-byte serialization of a 32-bit word
+abbrev pub word_be_bytes : ℕ → List ℕ
+word_be_bytes w =
+  (w / 2 ^ 24) % 256 ∷ (w / 2 ^ 16) % 256 ∷ (w / 2 ^ 8) % 256 ∷ w % 256 ∷ []
+
+-- Big-endian 32-byte serialization of 8 SHA-256 state words
+abbrev pub words8_be_bytes : List ℕ → List ℕ
+words8_be_bytes (h0 ∷ h1 ∷ h2 ∷ h3 ∷ h4 ∷ h5 ∷ h6 ∷ h7 ∷ []) =
+  word_be_bytes h0 ++ word_be_bytes h1 ++ word_be_bytes h2 ++ word_be_bytes h3 ++
+  word_be_bytes h4 ++ word_be_bytes h5 ++ word_be_bytes h6 ++ word_be_bytes h7
+words8_be_bytes _ = []
+
+-- FIPS 180-4 Section 5.3.3 initial hash values H^(0)
+abbrev pub iv256 : List ℕ
+iv256 =
+  0x6a09e667 ∷ 0xbb67ae85 ∷ 0x3c6ef372 ∷ 0xa54ff53a ∷
+  0x510e527f ∷ 0x9b05688c ∷ 0x1f83d9ab ∷ 0x5be0cd19 ∷ []
+
+-- ===========================================================================
+-- End-to-end FIPS 180-4 compression, padding, and full message digest specs
+-- ===========================================================================
+
+abbrev pub load4_spec : List ℕ → ℕ → List ℕ
+load4_spec blk off =
+  be_u32_at blk off ∷ be_u32_at blk (off + 4) ∷ be_u32_at blk (off + 8) ∷ be_u32_at blk (off + 12) ∷ []
+
+abbrev pub sched4_spec : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+sched4_spec x0 x1 x2 x3 =
+  let w0 = schedule_word (idx x0 0) (idx x0 1) (idx x2 1) (idx x3 2) in
+  let w1 = schedule_word (idx x0 1) (idx x0 2) (idx x2 2) (idx x3 3) in
+  let w2 = schedule_word (idx x0 2) (idx x0 3) (idx x2 3) w0 in
+  let w3 = schedule_word (idx x0 3) (idx x1 0) (idx x3 0) w1 in
+  w0 ∷ w1 ∷ w2 ∷ w3 ∷ []
+
+abbrev pub round4_spec : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+round4_spec st w k0 k1 k2 k3 =
+  let s1 = compress_round (idx st 0) (idx st 1) (idx st 2) (idx st 3) (idx st 4) (idx st 5) (idx st 6) (idx st 7) k0 (idx w 0) in
+  let s2 = compress_round (idx s1 0) (idx s1 1) (idx s1 2) (idx s1 3) (idx s1 4) (idx s1 5) (idx s1 6) (idx s1 7) k1 (idx w 1) in
+  let s3 = compress_round (idx s2 0) (idx s2 1) (idx s2 2) (idx s2 3) (idx s2 4) (idx s2 5) (idx s2 6) (idx s2 7) k2 (idx w 2) in
+  compress_round (idx s3 0) (idx s3 1) (idx s3 2) (idx s3 3) (idx s3 4) (idx s3 5) (idx s3 6) (idx s3 7) k3 (idx w 3)
+
+unfoldable pub sha256_compress_words_spec : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+sha256_compress_words_spec h x0 x1 x2 x3 =
+  -- Rounds 0..16
+  let s1  = round4_spec h   x0 0x428a2f98 0x71374491 0xb5c0fbcf 0xe9b5dba5 in
+  let x0' = sched4_spec x0 x1 x2 x3 in
+  let s2  = round4_spec s1  x1 0x3956c25b 0x59f111f1 0x923f82a4 0xab1c5ed5 in
+  let x1' = sched4_spec x1 x2 x3 x0' in
+  let s3  = round4_spec s2  x2 0xd807aa98 0x12835b01 0x243185be 0x550c7dc3 in
+  let x2' = sched4_spec x2 x3 x0' x1' in
+  let s4  = round4_spec s3  x3 0x72be5d74 0x80deb1fe 0x9bdc06a7 0xc19bf174 in
+  let x3' = sched4_spec x3 x0' x1' x2' in
+  -- Rounds 16..32
+  let s5  = round4_spec s4  x0' 0xe49b69c1 0xefbe4786 0x0fc19dc6 0x240ca1cc in
+  let x0'' = sched4_spec x0' x1' x2' x3' in
+  let s6  = round4_spec s5  x1' 0x2de92c6f 0x4a7484aa 0x5cb0a9dc 0x76f988da in
+  let x1'' = sched4_spec x1' x2' x3' x0'' in
+  let s7  = round4_spec s6  x2' 0x983e5152 0xa831c66d 0xb00327c8 0xbf597fc7 in
+  let x2'' = sched4_spec x2' x3' x0'' x1'' in
+  let s8  = round4_spec s7  x3' 0xc6e00bf3 0xd5a79147 0x06ca6351 0x14292967 in
+  let x3'' = sched4_spec x3' x0'' x1'' x2'' in
+  -- Rounds 32..48
+  let s9  = round4_spec s8  x0'' 0x27b70a85 0x2e1b2138 0x4d2c6dfc 0x53380d13 in
+  let x0''' = sched4_spec x0'' x1'' x2'' x3'' in
+  let s10 = round4_spec s9  x1'' 0x650a7354 0x766a0abb 0x81c2c92e 0x92722c85 in
+  let x1''' = sched4_spec x1'' x2'' x3'' x0''' in
+  let s11 = round4_spec s10 x2'' 0xa2bfe8a1 0xa81a664b 0xc24b8b70 0xc76c51a3 in
+  let x2''' = sched4_spec x2'' x3'' x0''' x1''' in
+  let s12 = round4_spec s11 x3'' 0xd192e819 0xd6990624 0xf40e3585 0x106aa070 in
+  let x3''' = sched4_spec x3'' x0''' x1''' x2''' in
+  -- Rounds 48..64
+  let s13 = round4_spec s12 x0''' 0x19a4c116 0x1e376c08 0x2748774c 0x34b0bcb5 in
+  let s14 = round4_spec s13 x1''' 0x391c0cb3 0x4ed8aa4a 0x5b9cca4f 0x682e6ff3 in
+  let s15 = round4_spec s14 x2''' 0x748f82ee 0x78a5636f 0x84c87814 0x8cc70208 in
+  let s16 = round4_spec s15 x3''' 0x90befffa 0xa4506ceb 0xbef9a3f7 0xc67178f2 in
+  feed_forward
+    (idx h 0) (idx h 1) (idx h 2) (idx h 3) (idx h 4) (idx h 5) (idx h 6) (idx h 7)
+    (idx s16 0) (idx s16 1) (idx s16 2) (idx s16 3) (idx s16 4) (idx s16 5) (idx s16 6) (idx s16 7)
+
+abbrev pub sha256_compress_spec : List ℕ → List ℕ → List ℕ
+sha256_compress_spec h blk =
+  sha256_compress_words_spec h (load4_spec blk 0) (load4_spec blk 16) (load4_spec blk 32) (load4_spec blk 48)
+
+-- FIPS 180-4 Section 5.1.1 padding byte at position `pos` (0..128)
+unfoldable pub sha256_pad_byte : List ℕ → ℕ → ℕ → ℕ → ℕ
+sha256_pad_byte rem bit_len len_pos pos =
+  cond (ltb pos (length rem)) (idx rem pos)
+    (cond (eqb pos (length rem)) 128
+      (cond (ltb pos len_pos) 0
+        (cond (ltb pos (len_pos + 8))
+          ((bit_len / 2 ^ (8 * (7 - (pos - len_pos)))) % 256)
+          0)))
+
+abbrev pub sha256_pad_u32 : List ℕ → ℕ → ℕ → ℕ → ℕ
+sha256_pad_u32 rem bit_len len_pos off =
+  be_u32
+    (sha256_pad_byte rem bit_len len_pos off)
+    (sha256_pad_byte rem bit_len len_pos (off + 1))
+    (sha256_pad_byte rem bit_len len_pos (off + 2))
+    (sha256_pad_byte rem bit_len len_pos (off + 3))
+
+abbrev pub sha256_pad_load4 : List ℕ → ℕ → ℕ → ℕ → List ℕ
+sha256_pad_load4 rem bit_len len_pos off =
+  sha256_pad_u32 rem bit_len len_pos off ∷
+  sha256_pad_u32 rem bit_len len_pos (off + 4) ∷
+  sha256_pad_u32 rem bit_len len_pos (off + 8) ∷
+  sha256_pad_u32 rem bit_len len_pos (off + 12) ∷ []
+
+abbrev pub sha256_compress_pad_spec : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
+sha256_compress_pad_spec h rem bit_len len_pos base =
+  sha256_compress_words_spec h
+    (sha256_pad_load4 rem bit_len len_pos base)
+    (sha256_pad_load4 rem bit_len len_pos (base + 16))
+    (sha256_pad_load4 rem bit_len len_pos (base + 32))
+    (sha256_pad_load4 rem bit_len len_pos (base + 48))
+
+unfoldable pub sha256_finalize_rem : List ℕ → List ℕ → ℕ → List ℕ
+sha256_finalize_rem h rem total_bytes =
+  let bit_len = (total_bytes * 8) % 2 ^ 64 in
+  cond (ltb (length rem) 56)
+    (words8_be_bytes (sha256_compress_pad_spec h rem bit_len 56 0))
+    (words8_be_bytes (sha256_compress_pad_spec
+      (sha256_compress_pad_spec h rem bit_len 120 0)
+      rem bit_len 120 64))
+
+unfoldable pub sha256_loop_fuel : ℕ → List ℕ → List ℕ → ℕ → List ℕ
+sha256_loop_fuel zero h rem total_bytes = sha256_finalize_rem h rem total_bytes
+sha256_loop_fuel (suc fuel) h rem total_bytes =
+  cond (ltb (length rem) 64)
+    (sha256_finalize_rem h rem total_bytes)
+    (sha256_loop_fuel fuel (sha256_compress_spec h (take 64 rem)) (drop 64 rem) total_bytes)
+
+-- Complete end-to-end FIPS 180-4 SHA-256 specification on arbitrary byte messages.
+abbrev pub sha256_spec : List ℕ → List ℕ
+sha256_spec msg = sha256_loop_fuel (length msg) iv256 msg (length msg % 2 ^ 64)
+
+-- Streaming finalization specification for `Sha256::finalize` given arbitrary state fields.
+abbrev pub min_nat : ℕ → ℕ → ℕ
+min_nat a b = cond (ltb a b) a b
+
+abbrev pub sha256_finalize_spec : List ℕ → List ℕ → ℕ → ℕ → List ℕ
+sha256_finalize_spec h buf buflen total_len =
+  sha256_finalize_rem h (take (min_nat (min_nat buflen 63) (length buf)) buf) total_len
+
+-- ===========================================================================
+-- Hexadecimal codec specifications
+-- ===========================================================================
+
+-- Lowercase ASCII hexadecimal encoding of a nibble (0..15)
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit n =
+  let v = bit_and n 15 in
+  cond (ltb v 10) (48 + v) (97 + (v - 10))
+
+abbrev pub IsLowerHexByte : ℕ → Type 0
+IsLowerHexByte b = ((48 ≤ b) × (b ≤ 57)) ⊎ ((97 ≤ b) × (b ≤ 102))
+
+-- Full byte-slice lowercase hex encoding specification (accumulator form)
+unfoldable pub to_hex_acc : List ℕ → List ℕ → List ℕ
+to_hex_acc acc [] = acc
+to_hex_acc acc (b ∷ rest) =
+  to_hex_acc ((acc ++ (hex_digit (b / 16) ∷ [])) ++ (hex_digit (bit_and b 15) ∷ [])) rest
+
+abbrev pub to_hex_bytes_spec : List ℕ → List ℕ
+to_hex_bytes_spec bs = to_hex_acc [] bs
+
+-- ASCII hex character decoding (upper or lower case)
+abbrev pub hex_value : ℕ → Option ℕ
+hex_value b =
+  cond (ltb b 48) none
+    (cond (ltb b 58) (some (b - 48))
+      (cond (ltb b 65) none
+        (cond (ltb b 71) (some (b - 65 + 10))
+          (cond (ltb b 97) none
+            (cond (ltb b 103) (some (b - 97 + 10)) none)))))
+
+-- Full byte-slice hex decoding specification (accumulator form)
+unfoldable pub from_hex_acc : List ℕ → List ℕ → Option (List ℕ)
+from_hex_acc acc [] = some acc
+from_hex_acc acc (_ ∷ []) = none
+from_hex_acc acc (b0 ∷ b1 ∷ rest) =
+  elim (hex_value b0) [
+    | none ↦ none
+    | some hi ↦ elim (hex_value b1) [
+      | none ↦ none
+      | some lo ↦ from_hex_acc (acc ++ ((hi * 16 + lo) ∷ [])) rest
+    ]
+  ]
+
+abbrev pub from_hex_bytes_spec : List ℕ → Option (List ℕ)
+from_hex_bytes_spec bs = from_hex_acc [] bs
+
+abbrev pub Sha256DigestLen : ℕ → Type 0
+Sha256DigestLen len = (len ≡ 32)
+
+abbrev pub Sha256BlockLen : ℕ → Type 0
+Sha256BlockLen len = (len ≡ 64)

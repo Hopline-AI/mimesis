@@ -1,0 +1,30 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- The invariants a decoded mesh keeps (specs/0009-assets-schema.md, "engine/assets").
+
+from RattleGenerated.Prelude use List, Some, length, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from Rattle.asset_pack.types use MeshData, Submesh
+
+-- Every item is below `n`: every index names a vertex.
+abbrev pub AllBelow : ℕ → List ℕ → Type 0
+AllBelow n xs = (j : ℕ) → (v : ℕ) → get_elem? xs j ≡ Some v → v < n
+
+-- An attribute array is empty or as long as the positions.
+abbrev pub SameOrEmpty : ℕ → ℕ → Type 0
+SameOrEmpty k n = (k ≡ 0) ⊎ (k ≡ n)
+
+-- Every submesh's range lies inside the indices, and its material is one of the mesh's.
+abbrev pub SubmeshesInside : ℕ → ℕ → List Submesh → Type 0
+SubmeshesInside indices materials subs =
+    (j : ℕ) → (s : Submesh) → get_elem? subs j ≡ Some s → (s.first_index + s.index_count ≤ indices) × (s.material < materials)
+
+abbrev pub MeshOk : MeshData → Type 0
+MeshOk m =
+    AllBelow (length m.positions) m.indices
+      × SameOrEmpty (length m.normals) (length m.positions)
+      × SameOrEmpty (length m.uvs) (length m.positions)
+      × SameOrEmpty (length m.colors) (length m.positions)
+      × SubmeshesInside (length m.indices) (length m.materials) m.submeshes
+      × (length m.positions ≤ 65535)

@@ -1,0 +1,27 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Some
+from native.List use get_elem?
+from Rattle.asset_pack.crate.given use blob-all_below-given, blob-submeshes_inside-given
+from Rattle.asset_pack.types use Submesh
+from std.Path use ◌≡◌
+
+-- The indices scanned so far all name a vertex.
+abbrev pub blob-all_below {𝓁} : blob-all_below-given {𝓁, _}
+blob-all_below = record {
+  loop-i = λ now.
+      (j : ℕ) → j < now.i → (v : ℕ) → get_elem? now.xs.now j ≡ Some v → v < now.n;
+}
+
+-- The submeshes scanned so far all lie inside.
+abbrev pub blob-submeshes_inside {𝓁} : blob-submeshes_inside-given {𝓁, _}
+blob-submeshes_inside = record {
+  loop-i = λ now.
+      (j : ℕ) → j < now.i → (s : Submesh) → get_elem? now.subs.now j ≡ Some s
+          → (s.first_index + s.index_count ≤ now.indices) × (s.material < now.materials);
+}
