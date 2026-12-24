@@ -1,0 +1,21 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.app.crate.given use ecs-sparse-SparseSet-is_parametric-goal, run-run_headless-given
+from RattleGenerated.Prelude use ℕ, ◌-◌, ◌≤◌
+
+-- `SparseSet`'s invariant sees `dense` only through its length, which doesn't depend on how a value is read.
+pub ecs-sparse-SparseSet-is_parametric {𝓁} : ecs-sparse-SparseSet-is_parametric-goal {𝓁}
+ecs-sparse-SparseSet-is_parametric _ _ _ _ _ =
+  ( λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } }
+  , λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } } )
+
+abbrev pub run-run_headless {𝓁} : (g : _) → run-run_headless-given {𝓁, _} g
+run-run_headless _ = record {
+  loop-i = λ now. now.i ≤ now.ticks;
+  loop-i-measure = λ now. now.ticks - now.i;
+}

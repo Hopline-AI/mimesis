@@ -1,0 +1,47 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Fixed 60 Hz stepping (specs/0005-ecs-scene.md, "Stepper").
+
+use fixed::Fx;
+
+/// A tick's length, rounded up: ticks alternate 16,666,667, 16,666,666 and 16,666,667 ns, so 60 of them are 1 s.
+pub const TICK_NS: u64 = 16_666_667;
+
+/// The most ticks one `advance` gives. Time beyond them is dropped: input is recorded per tick, not per frame.
+pub const MAX_STEPS: u32 = 5;
+
+/// Three ticks in nanoseconds, which is one tick in thirds of a nanosecond.
+const TICK3: u64 = 50_000_000;
+
+/// The time not yet stepped, in thirds of a nanosecond, so a tick is exactly 50,000,000 of them.
+#[derive(Drop)]
+pub struct Stepper {
+    acc: u64,
+    ghost short: { acc < 50000000 },
+}
+
+impl Stepper {
+    /// Starting a third of a nanosecond in makes each tick end at the nearest nanosecond: the first after
+    /// 16,666,667 ns, the second after 33,333,333 and the third after 50,000,000.
+    #[total]
+    pub fn new() -> Stepper {
+        Stepper { acc: 1 }
+    }
+
+    /// Adds `elapsed_ns` and gives how many ticks are due, at most `MAX_STEPS`, and how far into the next tick the
+    /// time left is, in [0, 1), for interpolating what is drawn.
+    #[total]
+    pub fn advance(&mut self, elapsed_ns: u64) -> (u32, Fx)
+        ensures { result.0 ≤ 5 }
+        ensures { (pos 0 ≤ℤ result.1.raw) × (result.1.raw <ℤ pos 65536) }
+    {
+        // 3 × elapsed_ns thirds is three ticks per whole TICK3 nanoseconds, plus three thirds per nanosecond left.
+        let groups = elapsed_ns / TICK3;
+        let total = self.acc + 3 * (elapsed_ns % TICK3);
+        self.acc = total % TICK3;
+        let ticks = if groups >= 2 { MAX_STEPS } else { (3 * groups + total / TICK3) as u32 };
+        let alpha = (self.acc * 65536 / TICK3) as i32;
+        (if ticks > MAX_STEPS { MAX_STEPS } else { ticks }, Fx { raw: alpha })
+    }
+}
