@@ -1,0 +1,552 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Sound effects as text recipes (`.sfx`, specs/0007-render-audio.md, "Audio"), so a game's effects stay original
+//! text files. `parse_sfx` reads a recipe, one `key value...` line each:
+//!
+//! ```text
+//! wave square          # square, saw, noise or sine
+//! freq 220 -> 80       # Hz, swept linearly over the sound; one number holds it
+//! attack 0.01          # seconds of rise, then of full level, then of fall
+//! sustain 0.05
+//! decay 0.3
+//! vibrato 6 0.1        # Hz, and depth as a share of the frequency
+//! seed 3               # the noise's xorshift seed
+//! ```
+//!
+//! and `render` plays it at 48 kHz with fixed-point oscillators, the same samples on every machine.
+
+use diag::{Change, Diagnostic, Edit, Severity};
+use fixed::{Angle, Fx};
+use textio::{Lexer, TextErr};
+
+use crate::Sound;
+
+/// The rate `render` plays at, in frames per second.
+pub const RATE: u32 = 48000;
+
+#[derive(Clone, Copy)]
+pub enum Wave {
+    Square,
+    Saw,
+    Noise,
+    Sine,
+}
+
+/// A parsed recipe. Frequencies are in Hz and times in seconds.
+#[derive(Clone, Copy)]
+pub struct Recipe {
+    pub wave: Wave,
+    pub freq_from: Fx,
+    pub freq_to: Fx,
+    pub attack: Fx,
+    pub sustain: Fx,
+    pub decay: Fx,
+    pub vibrato_rate: Fx,
+    pub vibrato_depth: Fx,
+    pub seed: u32,
+}
+
+const KEYS: [&[u8]; 7] = [b"wave", b"freq", b"attack", b"sustain", b"decay", b"vibrato", b"seed"];
+const WAVES: [&[u8]; 4] = [b"square", b"saw", b"noise", b"sine"];
+
+#[derive(Clone, Copy)]
+enum Code {
+    Unknown,
+    Syntax,
+    Range,
+    Twice,
+    Missing,
+}
+
+#[total]
+fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> Diagnostic {
+    let code = match code {
+        Code::Unknown => *b"AUD001",
+        Code::Syntax => *b"AUD002",
+        Code::Range => *b"AUD003",
+        Code::Twice => *b"AUD004",
+        Code::Missing => *b"AUD005",
+    };
+    Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
+}
+
+/// The parts joined, with any byte that isn't printable ASCII shown as `?`, so a message is always UTF-8.
+#[total]
+fn text(parts: &[&[u8]]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        for b in *part {
+            bytes.push(if *b >= 0x20 && *b < 0x7F { *b } else { b'?' });
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// A 1-based column or line number from a 0-based position.
+#[total]
+fn one_based(at: usize) -> u32 {
+    if at < 4294967295 { (at + 1) as u32 } else { 4294967295 }
+}
+
+/// Where each token of `line` starts and ends: runs of bytes between spaces and tabs, up to a token that starts with
+/// `#`, which comments out the rest of the line.
+#[total]
+fn tokens(line: &[u8]) -> Vec<(usize, usize)> {
+    let mut toks = Vec::new();
+    let mut start = 0;
+    let mut in_token = false;
+    for i in 0..line.len() {
+        let c = line[i];
+        if c == b' ' || c == b'\t' {
+            if in_token {
+                toks.push((start, i));
+                in_token = false;
+            }
+        } else if !in_token {
+            if c == b'#' {
+                return toks;
+            }
+            start = i;
+            in_token = true;
+        }
+    }
+    if in_token {
+        toks.push((start, line.len()));
+    }
+    toks
+}
+
+/// The whole token as a decimal (`unsigned` false) or an unsigned integer, as textio reads them.
+#[total]
+fn number(token: &[u8], unsigned: bool) -> Result<i64, TextErr> {
+    let mut lexer = Lexer::new(token);
+    let Some(mut line) = lexer.next_line() else {
+        return Err(TextErr::Number);
+    };
+    let n = if unsigned {
+        match line.uint_u64() {
+            Ok(v) => {
+                if v > 4294967295 {
+                    return Err(TextErr::Range);
+                }
+                v as i64
+            }
+            Err(e) => return Err(e.err),
+        }
+    } else {
+        match line.fx() {
+            Ok(x) => x.raw as i64,
+            Err(e) => return Err(e.err),
+        }
+    };
+    match line.end() {
+        Ok(()) => Ok(n),
+        Err(e) => Err(e.err),
+    }
+}
+
+/// The edit distance between `a` and `b`: insertions, deletions and substitutions.
+#[total]
+fn distance(a: &[u8], b: &[u8]) -> usize {
+    let mut row: Vec<usize> = Vec::new();
+    for j in 0..b.len() + 1 {
+        row.push(j);
+    }
+    for i in 0..a.len() {
+        let mut diagonal = match row.get(0) {
+            Some(v) => *v,
+            None => 0,
+        };
+        if let Some(first) = row.get_mut(0) {
+            *first = i + 1;
+        }
+        for j in 0..b.len() {
+            let up = match row.get(j + 1) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let left = match row.get(j) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let cost = if a[i] == b[j] { 0 } else { 1 };
+            let mut best = diagonal.saturating_add(cost);
+            if up.saturating_add(1) < best {
+                best = up.saturating_add(1);
+            }
+            if left.saturating_add(1) < best {
+                best = left.saturating_add(1);
+            }
+            diagonal = up;
+            if let Some(cell) = row.get_mut(j + 1) {
+                *cell = best;
+            }
+        }
+    }
+    match row.get(b.len()) {
+        Some(v) => *v,
+        None => 0,
+    }
+}
+
+/// The word in `words` nearest `word`, the first of equals.
+#[total]
+fn nearest<'a>(word: &[u8], words: &[&'a [u8]]) -> &'a [u8] {
+    let mut best: &'a [u8] = b"";
+    let mut best_distance = usize::MAX;
+    for k in 0..words.len() {
+        let d = distance(word, words[k]);
+        if d < best_distance {
+            best = words[k];
+            best_distance = d;
+        }
+    }
+    best
+}
+
+/// One line's tokens, and how many have been read.
+#[derive(Drop)]
+struct Line<'a> {
+    text: &'a [u8],
+    toks: Vec<(usize, usize)>,
+    next: usize,
+    number: u32,
+}
+
+impl<'a> Line<'a> {
+    /// The next token and where it starts.
+    #[total]
+    fn peek(&self) -> Option<(&'a [u8], usize)> {
+        let (start, end) = match self.toks.get(self.next) {
+            Some(span) => *span,
+            None => return None,
+        };
+        match self.text.get(start..end) {
+            Some(text) => Some((text, start)),
+            None => None,
+        }
+    }
+
+    #[total]
+    fn error(&self, code: Code, at: usize, message: String, fix: String) -> Diagnostic {
+        diagnostic(code, self.number, one_based(at), message, fix)
+    }
+
+    /// AUD002 at the next token, or at the end of the line: `what` was expected.
+    #[total]
+    fn expected(&self, what: &[u8]) -> Diagnostic {
+        match self.peek() {
+            Some((tok, at)) => self.error(
+                Code::Syntax,
+                at,
+                text(&[b"expected ", what, b", found `", tok, b"`"]),
+                text(&[b"write ", what, b" here"]),
+            ),
+            None => self.error(Code::Syntax, self.text.len(), text(&[b"expected ", what]), text(&[b"add ", what])),
+        }
+    }
+
+    /// `word` at `at` is none of `words`: `code`, with the nearest as the fix and as an edit of the line.
+    #[total]
+    fn unknown(&self, code: Code, word: &[u8], at: usize, words: &[&[u8]], what: &[u8]) -> Diagnostic {
+        let suggestion = nearest(word, words);
+        let mut d = self.error(
+            code,
+            at,
+            text(&[b"unknown ", what, b" `", word, b"`"]),
+            text(&[b"did you mean `", suggestion, b"`?"]),
+        );
+        let mut fixed_line = Vec::new();
+        if let (Some(head), Some(tail)) = (self.text.get(..at), self.text.get(at.saturating_add(word.len())..)) {
+            fixed_line.extend_from_slice(head);
+            fixed_line.extend_from_slice(suggestion);
+            fixed_line.extend_from_slice(tail);
+            if let Ok(replacement) = String::from_utf8(fixed_line) {
+                d.edits.push(Edit { file: String::new(), line: self.number, change: Change::Replace(replacement) });
+            }
+        }
+        d
+    }
+
+    /// A decimal in `lo..=hi`, in raw `Fx` units; `what` names it and `limits` says what is allowed.
+    #[total]
+    fn fx(&mut self, lo: i32, hi: i32, what: &[u8], limits: &[u8]) -> Result<Fx, Diagnostic> {
+        let Some((tok, at)) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        let raw = match number(tok, false) {
+            Ok(raw) => raw,
+            Err(TextErr::Range) => lo as i64 - 1,
+            Err(_) => return Err(self.expected(what)),
+        };
+        if raw < lo as i64 || raw > hi as i64 {
+            return Err(self.error(
+                Code::Range,
+                at,
+                text(&[what, b" `", tok, b"` is outside ", limits]),
+                text(&[b"use ", limits]),
+            ));
+        }
+        self.next = self.next.saturating_add(1);
+        Ok(Fx { raw: raw as i32 })
+    }
+
+    #[total]
+    fn end(&self) -> Result<(), Diagnostic> {
+        match self.peek() {
+            Some(_) => Err(self.expected(b"the end of the line")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `n` seconds in raw `Fx` units: 65,536 to a second.
+const SECOND: i32 = 65536;
+
+/// The values on a line after its key, `KEYS[key]`, into `r`.
+#[total]
+fn values(line: &mut Line, key: usize, r: &mut Recipe) -> Result<(), Diagnostic> {
+    match key {
+        0 => {
+            let Some((word, at)) = line.peek() else {
+                return Err(line.expected(b"square, saw, noise or sine"));
+            };
+            r.wave = if word == b"square" {
+                Wave::Square
+            } else if word == b"saw" {
+                Wave::Saw
+            } else if word == b"noise" {
+                Wave::Noise
+            } else if word == b"sine" {
+                Wave::Sine
+            } else {
+                return Err(line.unknown(Code::Syntax, word, at, &WAVES, b"wave"));
+            };
+            line.next = line.next.saturating_add(1);
+        }
+        1 => {
+            let limits: &[u8] = b"20..20000 Hz";
+            r.freq_from = line.fx(20 * SECOND, 20000 * SECOND, b"the frequency", limits)?;
+            r.freq_to = r.freq_from;
+            if let Some((tok, _)) = line.peek() {
+                if tok == b"->" {
+                    line.next = line.next.saturating_add(1);
+                    r.freq_to = line.fx(20 * SECOND, 20000 * SECOND, b"the final frequency", limits)?;
+                }
+            }
+        }
+        2 => r.attack = line.fx(0, 10 * SECOND, b"the attack", b"0..10 s")?,
+        3 => r.sustain = line.fx(0, 10 * SECOND, b"the sustain", b"0..10 s")?,
+        4 => r.decay = line.fx(0, 10 * SECOND, b"the decay", b"0..10 s")?,
+        5 => {
+            r.vibrato_rate = line.fx(0, 100 * SECOND, b"the vibrato rate", b"0..100 Hz")?;
+            r.vibrato_depth = line.fx(0, SECOND, b"the vibrato depth", b"0..1")?;
+        }
+        _ => {
+            let Some((tok, at)) = line.peek() else {
+                return Err(line.expected(b"a seed"));
+            };
+            r.seed = match number(tok, true) {
+                Ok(n) => {
+                    if n < 0 || n > 4294967295 {
+                        return Err(line.expected(b"a seed"));
+                    }
+                    n as u32
+                }
+                Err(TextErr::Range) => {
+                    return Err(line.error(
+                        Code::Range,
+                        at,
+                        text(&[b"the seed `", tok, b"` is above 4294967295"]),
+                        text(&[b"use a seed of at most 4294967295"]),
+                    ));
+                }
+                Err(_) => return Err(line.expected(b"a seed")),
+            };
+            line.next = line.next.saturating_add(1);
+        }
+    }
+    line.end()
+}
+
+/// How many frames `secs` seconds last at `RATE`, rounded down.
+#[total]
+fn frames(secs: Fx) -> u64
+    ensures { result ≤ 1572864000 }
+{
+    if secs.raw < 0 {
+        return 0;
+    }
+    (secs.raw as u64) * (RATE as u64) / 65536
+}
+
+/// Reads a `.sfx` recipe. On `Err`, every problem found, one per line at most, then what the recipe lacks.
+#[total]
+pub fn parse_sfx(text_bytes: &[u8]) -> Result<Recipe, Vec<Diagnostic>> {
+    let mut r = Recipe {
+        wave: Wave::Square,
+        freq_from: Fx { raw: 0 },
+        freq_to: Fx { raw: 0 },
+        attack: Fx { raw: 0 },
+        sustain: Fx { raw: 0 },
+        decay: Fx { raw: 0 },
+        vibrato_rate: Fx { raw: 0 },
+        vibrato_depth: Fx { raw: 0 },
+        seed: 0,
+    };
+    let mut seen = [false; 7];
+    let mut diags = Vec::new();
+    let mut number: u32 = 0;
+    let mut start = 0;
+    for i in 0..text_bytes.len() + 1 {
+        if i < text_bytes.len() && text_bytes[i] != b'\n' {
+            continue;
+        }
+        let raw = match text_bytes.get(start..i) {
+            Some(raw) => raw,
+            None => &text_bytes[..0],
+        };
+        start = i + 1;
+        number = number.saturating_add(1);
+        let bytes = match raw.split_last() {
+            Some((last, rest)) if *last == b'\r' => rest,
+            _ => raw,
+        };
+        let toks = tokens(bytes);
+        let mut line = Line { text: bytes, toks, next: 0, number };
+        let Some((word, at)) = line.peek() else {
+            continue;
+        };
+        let mut key = KEYS.len();
+        for k in 0..KEYS.len() {
+            if word == KEYS[k] {
+                key = k;
+            }
+        }
+        if key == KEYS.len() {
+            diags.push(line.unknown(Code::Unknown, word, at, &KEYS, b"key"));
+            continue;
+        }
+        line.next = 1;
+        if let Some(s) = seen.get_mut(key) {
+            if *s {
+                diags.push(line.error(
+                    Code::Twice,
+                    at,
+                    text(&[b"a second `", word, b"` line"]),
+                    text(&[b"keep one `", word, b"` line"]),
+                ));
+                continue;
+            }
+            *s = true;
+        }
+        if let Err(d) = values(&mut line, key, &mut r) {
+            diags.push(d);
+        }
+    }
+    let must: [(usize, &[u8]); 2] = [(0, b"wave"), (1, b"freq")];
+    for (k, name) in must {
+        let given = match seen.get(k) {
+            Some(s) => *s,
+            None => false,
+        };
+        if !given {
+            diags.push(diagnostic(
+                Code::Missing,
+                1,
+                1,
+                text(&[b"the recipe has no `", name, b"` line"]),
+                text(&[b"add a `", name, b"` line"]),
+            ));
+        }
+    }
+    if diags.len() == 0 && frames(r.attack) + frames(r.sustain) + frames(r.decay) == 0 {
+        diags.push(diagnostic(
+            Code::Missing,
+            1,
+            1,
+            text(&[b"the sound lasts no time: attack, sustain and decay make less than one frame"]),
+            text(&[b"give it an attack, sustain or decay"]),
+        ));
+    }
+    if diags.len() == 0 { Ok(r) } else { Err(diags) }
+}
+
+/// Marsaglia's xorshift32: the next state, never 0 after a state that isn't.
+#[total]
+fn xorshift(x: u32) -> u32 {
+    let x = x ^ (x << 13);
+    let x = x ^ (x >> 17);
+    x ^ (x << 5)
+}
+
+/// The recipe's sound: mono, at `RATE`. `parse_sfx` keeps every value in range, so this is total for any recipe it
+/// returns, and clamps the values of one it didn't.
+#[total]
+pub fn render(r: &Recipe) -> Sound {
+    let attack = frames(r.attack);
+    let sustain = frames(r.sustain);
+    let decay = frames(r.decay);
+    let total = attack + sustain + decay;
+    let lo = 20 * SECOND as i64;
+    let hi = 20000 * SECOND as i64;
+    let f0 = (r.freq_from.raw as i64).clamp(lo, hi);
+    let f1 = (r.freq_to.raw as i64).clamp(lo, hi);
+    let depth = (r.vibrato_depth.raw as i64).clamp(0, SECOND as i64);
+    let rate = (r.vibrato_rate.raw as i64).clamp(0, 100 * SECOND as i64);
+    // One turn of a phase is 2^32: a frequency of f/65536 Hz steps f · 65536 / RATE a frame.
+    let vibrato_step = (rate * 65536 / RATE as i64) as u32;
+    let mut phase: u32 = 0;
+    let mut vibrato: u32 = 0;
+    let mut noise = xorshift(if r.seed == 0 { 2463534242 } else { r.seed });
+    let mut frames_out: Vec<i16> = Vec::new();
+    for n in 0..total {
+        // The sweep, then the vibrato, in raw Hz, at most twice the highest frequency.
+        let mut f = f0.saturating_add((f1 - f0).saturating_mul(n as i64) / (total as i64)).clamp(lo, hi);
+        if depth > 0 {
+            let s = Angle { bam: (vibrato / 65536) as u16 }.sin().raw as i64;
+            f = f.saturating_mul(65536 + depth.saturating_mul(s) / 65536) / 65536;
+            vibrato = vibrato.wrapping_add(vibrato_step);
+        }
+        let step = (f.clamp(0, 2 * hi) * 65536 / RATE as i64) as u32;
+        let sample: i64 = match r.wave {
+            Wave::Square => {
+                if phase < 2147483648 { 32767 } else { -32767 }
+            }
+            Wave::Saw => (phase / 65536) as i64 - 32768,
+            Wave::Noise => (noise / 65536) as i64 - 32768,
+            Wave::Sine => {
+                let s = Angle { bam: (phase / 65536) as u16 }.sin().raw as i64 / 2;
+                if s > 32767 { 32767 } else { s }
+            }
+        };
+        let next = phase.wrapping_add(step);
+        if next < phase {
+            noise = xorshift(noise);
+        }
+        phase = next;
+        let level: u64 = if n < attack {
+            n * 65536 / attack
+        } else if n < attack + sustain {
+            65536
+        } else {
+            (total - n) * 65536 / decay
+        };
+        let out = (sample.saturating_mul(level.min(65536) as i64) / 65536).clamp(-32768, 32767);
+        frames_out.push(out as i16);
+    }
+    Sound { rate: RATE, channels: 1, frames: frames_out }
+}
+
+/// A recipe's sound, or why the recipe is wrong.
+#[total]
+pub fn synth(text_bytes: &[u8]) -> Result<Sound, Vec<Diagnostic>> {
+    match parse_sfx(text_bytes) {
+        Ok(r) => Ok(render(&r)),
+        Err(diags) => Err(diags),
+    }
+}

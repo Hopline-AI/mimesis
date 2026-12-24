@@ -1,0 +1,6 @@
+# A bell: a sine with a slow vibrato and a long fade.
+wave sine
+freq 880
+attack 0.01
+decay 1.5
+vibrato 6 0.01

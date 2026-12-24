@@ -1,0 +1,194 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Recipes rendered to fixed hashes, and what the parser says about bad ones.
+
+use diag::{Change, Diagnostic};
+use fixed::Hasher;
+
+use crate::{Sound, Wave, parse_sfx, render, synth};
+
+/// FNV-1a 64 of the samples, little-endian.
+fn hash(s: &Sound) -> u64 {
+    let mut h = Hasher::new();
+    for x in s.frames.iter() {
+        h.write_bytes(&x.to_le_bytes());
+    }
+    h.finish()
+}
+
+fn sound(text: &str) -> Sound {
+    match synth(text.as_bytes()) {
+        Ok(s) => s,
+        Err(_) => Sound { rate: 0, channels: 0, frames: Vec::new() },
+    }
+}
+
+fn diags(text: &[u8]) -> Vec<Diagnostic> {
+    match parse_sfx(text) {
+        Ok(_) => Vec::new(),
+        Err(ds) => ds,
+    }
+}
+
+/// The only diagnostic's code, line and column.
+fn only(text: &[u8]) -> ([u8; 6], u32, u32) {
+    let ds = diags(text);
+    if ds.len() != 1 {
+        return (*b"------", 0, 0);
+    }
+    match ds.get(0) {
+        Some(d) => (d.code, d.line, d.col),
+        None => (*b"------", 0, 0),
+    }
+}
+
+/// How often the samples change sign.
+fn crossings(s: &Sound) -> usize {
+    let mut n: usize = 0;
+    let mut last = 0;
+    for x in s.frames.iter() {
+        if (*x < 0) != (last < 0) {
+            n = n.wrapping_add(1);
+        }
+        last = *x;
+    }
+    n
+}
+
+#[test]
+fn renders_the_fixtures_to_their_hashes() {
+    // The hashes come from an independent model of the same arithmetic, and the zero crossings match each recipe's
+    // pitch: the bell's 880 Hz for 1.51 s crosses about 2 · 880 · 1.51 times.
+    let coin = sound(include_str!("sfx/coin.sfx"));
+    assert!(coin.rate == 48000 && coin.channels == 1 && coin.frames.len() == 11518);
+    assert!(hash(&coin) == 0xeb904b5cb5e04036);
+    let laser = sound(include_str!("sfx/laser.sfx"));
+    assert!(laser.frames.len() == 9694 && hash(&laser) == 0x72af52da585835c9);
+    let explosion = sound(include_str!("sfx/explosion.sfx"));
+    assert!(explosion.frames.len() == 33840 && hash(&explosion) == 0x7495af0a2b9c1e98);
+    let bell = sound(include_str!("sfx/bell.sfx"));
+    assert!(bell.frames.len() == 72479 && hash(&bell) == 0x9d4da874e72faba1);
+    assert!(crossings(&bell) == 2658 && crossings(&coin) == 554);
+}
+
+#[test]
+fn reads_the_spec_example() {
+    let r = match parse_sfx(b"wave square\nfreq 220 -> 80\nattack 0.01\nsustain 0.05\ndecay 0.3\nvibrato 6 0.1\nseed 3\n") {
+        Ok(r) => r,
+        Err(_) => panic!(),
+    };
+    let square = match r.wave {
+        Wave::Square => true,
+        _ => false,
+    };
+    assert!(square && r.freq_from.raw == 220 * 65536 && r.freq_to.raw == 80 * 65536);
+    // 0.01 s is 655.36 units of 2^-16, rounded to 655; 0.05 to 3277; 0.1 to 6554.
+    assert!(r.attack.raw == 655 && r.sustain.raw == 3277 && r.decay.raw == 19661);
+    assert!(r.vibrato_rate.raw == 6 * 65536 && r.vibrato_depth.raw == 6554 && r.seed == 3);
+    // 655 · 48000 / 65536 = 479 frames of attack, 2400 of sustain and 14400 of decay.
+    assert!(render(&r).frames.len() == 479 + 2400 + 14400);
+}
+
+#[test]
+fn shapes_the_level() {
+    // A square wave rises from silence, holds full scale and falls back towards it.
+    let s = sound("wave square\nfreq 1000\nattack 0.01\nsustain 0.01\ndecay 0.01\n");
+    let (Some(first), Some(held), Some(last)) = (s.frames.get(0), s.frames.get(700), s.frames.last()) else {
+        panic!();
+    };
+    assert!(*first == 0 && (*held == 32767 || *held == -32767));
+    assert!(*last > -200 && *last < 200);
+    let mut peak: i16 = 0;
+    for x in s.frames.iter() {
+        if *x > peak {
+            peak = *x;
+        }
+    }
+    assert!(peak == 32767);
+}
+
+#[test]
+fn holds_the_pitch() {
+    // One second of 1 kHz crosses zero 2,000 times, give or take the ends.
+    let sine = sound("wave sine\nfreq 1000\nsustain 1\n");
+    assert!(sine.frames.len() == 48000);
+    let n = crossings(&sine);
+    assert!(n >= 1998 && n <= 2001);
+    let saw = sound("wave saw\nfreq 100\nsustain 1\n");
+    let n = crossings(&saw);
+    assert!(n >= 198 && n <= 201);
+}
+
+#[test]
+fn seeds_the_noise() {
+    let a = sound("wave noise\nfreq 500\nsustain 0.1\nseed 1\n");
+    let b = sound("wave noise\nfreq 500\nsustain 0.1\nseed 1\n");
+    let c = sound("wave noise\nfreq 500\nsustain 0.1\nseed 2\n");
+    assert!(a.frames.len() == 4800 && hash(&a) == hash(&b) && hash(&a) != hash(&c));
+    // Seed 0 is a seed too: xorshift starts from Marsaglia's 2463534242 instead.
+    let zero = sound("wave noise\nfreq 500\nsustain 0.1\nseed 0\n");
+    assert!(zero.frames.len() == 4800 && hash(&zero) != hash(&a));
+    let marsaglia = sound("wave noise\nfreq 500\nsustain 0.1\nseed 2463534242\n");
+    assert!(hash(&zero) == hash(&marsaglia));
+}
+
+#[test]
+fn takes_values_at_their_limits() {
+    assert!(diags(b"wave noise\nfreq 20 -> 20000\nattack 0\nsustain 0\ndecay 10\nvibrato 100 1\nseed 4294967295\n").len() == 0);
+    assert!(diags(b"wave sine\nfreq 440\nattack 10\nsustain 10\n").len() == 0);
+    assert!(only(b"wave sine\nfreq 440\nattack 10.00002\n") == (*b"AUD003", 3, 8));
+    assert!(only(b"wave sine\nfreq 440\ndecay 10.00002\n") == (*b"AUD003", 3, 7));
+    assert!(only(b"wave sine\nfreq 440\nsustain 1\nvibrato 100.00002 0\n") == (*b"AUD003", 4, 9));
+    assert!(only(b"wave sine\nfreq 19.99999\nsustain 1\n") == (*b"AUD003", 2, 6));
+}
+
+#[test]
+fn an_unknown_key_is_aud001_where_it_is() {
+    assert!(only(b"wave sine\nfreq 440\n  sustian 0.1\n") == (*b"AUD001", 3, 3));
+    let ds = diags(b"wave sine\nfreq 440\n  sustian 0.1\n");
+    match ds.get(0) {
+        Some(d) => {
+            assert!(d.fix.as_bytes() == b"did you mean `sustain`?");
+            match d.edits.get(0) {
+                Some(edit) => match &edit.change {
+                    Change::Replace(s) => assert!(s.as_bytes() == b"  sustain 0.1" && edit.line == 3),
+                    Change::Insert(_) => panic!(),
+                },
+                None => panic!(),
+            }
+        }
+        None => panic!(),
+    }
+}
+
+#[test]
+fn reports_each_code_where_it_is() {
+    assert!(only(b"wave sqaure\nfreq 440\nsustain 1\n") == (*b"AUD002", 1, 6));
+    assert!(only(b"wave sine\nfreq 440 to 80\nsustain 1\n") == (*b"AUD002", 2, 10));
+    assert!(only(b"wave sine\nfreq loud\nsustain 1\n") == (*b"AUD002", 2, 6));
+    assert!(only(b"wave sine\nfreq 440\nsustain 1 2\n") == (*b"AUD002", 3, 11));
+    assert!(only(b"wave sine\nfreq 440\nvibrato 6\nsustain 1\n") == (*b"AUD002", 3, 10));
+    assert!(only(b"wave sine\nfreq 10\nsustain 1\n") == (*b"AUD003", 2, 6));
+    assert!(only(b"wave sine\nfreq 440 -> 20001\nsustain 1\n") == (*b"AUD003", 2, 13));
+    assert!(only(b"wave sine\nfreq 440\nsustain 10.5\n") == (*b"AUD003", 3, 9));
+    assert!(only(b"wave sine\nfreq 440\nsustain -1\n") == (*b"AUD003", 3, 9));
+    assert!(only(b"wave sine\nfreq 440\nsustain 1\nvibrato 6 1.5\n") == (*b"AUD003", 4, 11));
+    assert!(only(b"wave sine\nfreq 99999\nsustain 1\n") == (*b"AUD003", 2, 6));
+    assert!(only(b"wave noise\nfreq 440\nsustain 1\nseed 4294967296\n") == (*b"AUD003", 4, 6));
+    assert!(only(b"wave sine\nfreq 440\nsustain 1\nfreq 220\n") == (*b"AUD004", 4, 1));
+    assert!(only(b"wave sine\nsustain 1\n") == (*b"AUD005", 1, 1));
+    assert!(only(b"freq 440\nsustain 1\n") == (*b"AUD005", 1, 1));
+    assert!(only(b"wave sine\nfreq 440\n") == (*b"AUD005", 1, 1));
+    assert!(only(b"wave sine\nfreq 440\ndecay 0.00001\n") == (*b"AUD005", 1, 1));
+}
+
+#[test]
+fn reports_every_bad_line() {
+    let ds = diags(b"# notes\r\nwave sin\r\nfreq 440\r\nlevel 3\r\nsustain 1 # a second\r\n\r\n");
+    assert!(ds.len() == 2);
+    let (Some(a), Some(b)) = (ds.get(0), ds.get(1)) else {
+        panic!();
+    };
+    assert!(a.line == 2 && b.line == 4 && b.code == *b"AUD001");
+}

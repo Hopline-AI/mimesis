@@ -12,6 +12,11 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 
 | Code | Severity | Meaning |
 |---|---|---|
+| <a id="aud001"></a>AUD001 | error | unknown key in a sound recipe |
+| <a id="aud002"></a>AUD002 | error | sound recipe syntax error |
+| <a id="aud003"></a>AUD003 | error | sound recipe value out of range |
+| <a id="aud004"></a>AUD004 | error | sound recipe key given twice |
+| <a id="aud005"></a>AUD005 | error | sound recipe incomplete or silent |
 | <a id="bud001"></a>BUD001 | error | budget exceeded |
 | <a id="bud002"></a>BUD002 | warning | budget unmeasured; an error when the budget is required |
 | <a id="bud003"></a>BUD003 | info | within budget |

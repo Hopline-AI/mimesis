@@ -1,0 +1,7 @@
+# A laser: a falling saw with a wobble.
+wave saw
+freq 1200 -> 200
+attack 0.002
+sustain 0.05
+decay 0.15
+vibrato 30 0.2

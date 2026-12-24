@@ -1,3 +1,8 @@
+AUD001 error unknown key in a sound recipe
+AUD002 error sound recipe syntax error
+AUD003 error sound recipe value out of range
+AUD004 error sound recipe key given twice
+AUD005 error sound recipe incomplete or silent
 BUD001 error budget exceeded
 BUD002 warning budget unmeasured; an error when the budget is required
 BUD003 info within budget
