@@ -36,6 +36,10 @@ else
   fi
   echo "no Rattle toolchain found: skipped Rattle build (docs/BUILDING-RATTLE.md)"
 fi
+
+echo "== generated files"
+scripts/check-gen.sh
+
 echo "== budgets"
 if [[ -f bench/budgets.toml ]]; then
   bench/measure-gate.sh
