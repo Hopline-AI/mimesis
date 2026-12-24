@@ -1,0 +1,2 @@
+6.0
+raylib PLATFORM_DESKTOP (GLFW, OpenGL 3.3) as a static library, RAYLIB_BUILD_MODE=RELEASE CUSTOM_CFLAGS=-O2; port cc -std=c99 -O2
