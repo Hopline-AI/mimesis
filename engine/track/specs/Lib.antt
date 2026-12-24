@@ -1,0 +1,11 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- What the track queries promise (specs/0009-assets-schema.md, "Sampling"). A raw value is an integer: an `Fx` with
+-- raw value `x` stands for `x / 65536`.
+
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌, ◌≤ℤ◌
+
+-- A component within WORLD_HALF, 16,384 m, of the origin: engine/fixed's `InWorldPart`, `|x| ≤ 2^30`.
+abbrev pub InWorldPart : ℤ → Type 0
+InWorldPart x = (pos 0 -ℤ pos 1073741824) ≤ℤ x × x ≤ℤ pos 1073741824

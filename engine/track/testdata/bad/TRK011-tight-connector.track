@@ -1,0 +1,9 @@
+mimesis-track 1
+track "Bad"
+start 0 0 0 heading 0
+segment straight 750
+segment curve right radius 25 angle 180
+segment straight 750
+close auto
+checkpoint at 500
+checkpoint at 1000

@@ -1,0 +1,224 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The geometric checks on a sampled track (specs/0009-assets-schema.md, "Validation"): TRK010, TRK012, TRK013,
+//! TRK020 and TRK021. TRK004 and TRK011 come from `build`'s `close auto`. A diagnostic here has no line; its message
+//! says where along the track, in metres of `s`.
+
+use diag::{Diagnostic, Severity};
+use fixed::Fx;
+
+use crate::def::{Span, TrackDef};
+use crate::sample::{Track, clamp, metres};
+
+/// 12 % grade, raw.
+const MAX_GRADE: i64 = 7864;
+
+/// The geometric codes.
+#[derive(Clone, Copy)]
+pub(crate) enum Geo {
+    Close,
+    Range,
+    Cross,
+    Radius,
+    Grade,
+    Length,
+    Outside,
+    Checkpoints,
+}
+
+#[total]
+pub(crate) fn error(code: Geo, parts: &[&[u8]]) -> Diagnostic {
+    let code = match code {
+        Geo::Close => *b"TRK004",
+        Geo::Range => *b"TRK006",
+        Geo::Cross => *b"TRK010",
+        Geo::Radius => *b"TRK011",
+        Geo::Grade => *b"TRK012",
+        Geo::Length => *b"TRK013",
+        Geo::Outside => *b"TRK020",
+        Geo::Checkpoints => *b"TRK021",
+    };
+    let mut bytes = Vec::new();
+    for part in parts {
+        bytes.extend_from_slice(part);
+    }
+    let message = match String::from_utf8(bytes) {
+        Ok(m) => m,
+        Err(_) => String::new(),
+    };
+    Diagnostic { code, severity: Severity::Error, file: String::new(), line: 0, col: 0, message, fix: String::new(), edits: Vec::new() }
+}
+
+/// TRK013: the length outside 1.5 to 6 km.
+#[total]
+fn length(t: &Track, out: &mut Vec<Diagnostic>) {
+    let l = t.length.raw as i64;
+    if l < 1500 * 65536 || l > 6000 * 65536 {
+        out.push(error(Geo::Length, &[b"the track is ", metres(l).as_slice(), b" m long; it must be 1500 to 6000 m"]));
+    }
+}
+
+/// TRK012: the first metre steeper than 12 %.
+#[total]
+fn grade(t: &Track, out: &mut Vec<Diagnostic>) {
+    for i in 0..t.samples.len() {
+        let g = t.samples[i].grade.raw as i64;
+        if g > MAX_GRADE || g < -MAX_GRADE {
+            let at = (i as i64).saturating_mul(65536);
+            out.push(error(Geo::Grade, &[b"the grade at s = ", metres(at).as_slice(), b" m is above 12 %"]));
+            return;
+        }
+    }
+}
+
+/// TRK010: samples every 2 m closer than `width + 2` m that are more than twice that apart along the track (the
+/// shorter way round on a loop). The first pair found is reported.
+#[total]
+fn crossing(t: &Track, out: &mut Vec<Diagnostic>) {
+    let n = t.samples.len();
+    let half = match t.samples.get(0) {
+        Some(s) => s.half_width.raw as i64,
+        None => return,
+    };
+    // width + 2 m, raw, and its square.
+    let near = 2 * clamp(half, 0, 1073741824) + 131072;
+    let near_sq = near.saturating_mul(near);
+    // Samples are a metre apart, so an along-track gap of `apart` samples is `apart` metres.
+    let apart = 2 * near / 65536;
+    let laps = t.length.raw as i64 / 65536;
+    for a in 0..n / 2 {
+        let i = 2 * a;
+        let Some(p) = t.samples.get(i) else {
+            continue;
+        };
+        for b in a + 1..n / 2 {
+            let j = 2 * b;
+            let mut gap = (b - a) as i64 * 2;
+            if t.looped && laps.saturating_sub(gap) < gap {
+                gap = laps.saturating_sub(gap);
+            }
+            if gap <= apart {
+                continue;
+            }
+            let Some(q) = t.samples.get(j) else {
+                continue;
+            };
+            let dx = clamp(q.pos.x.raw as i64 - p.pos.x.raw as i64, -2147483648, 2147483648);
+            let dz = clamp(q.pos.z.raw as i64 - p.pos.z.raw as i64, -2147483648, 2147483648);
+            if dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz)) < near_sq {
+                let si = (i as i64).saturating_mul(65536);
+                let sj = (j as i64).saturating_mul(65536);
+                out.push(error(
+                    Geo::Cross,
+                    &[b"the track at s = ", metres(si).as_slice(), b" m comes within the road's width of itself at s = ", metres(sj).as_slice(), b" m"],
+                ));
+                return;
+            }
+        }
+    }
+}
+
+/// Whether `x` (raw) is on a track `l` long.
+#[total]
+fn on(x: Fx, l: i64) -> bool {
+    x.raw >= 0 && x.raw as i64 <= l
+}
+
+/// The first end of a range that is off the track, if any.
+#[total]
+fn off(s: Span, l: i64) -> Option<Fx> {
+    if !on(s.from, l) {
+        return Some(s.from);
+    }
+    match s.to {
+        Some(to) if !on(to, l) => Some(to),
+        _ => None,
+    }
+}
+
+#[total]
+fn outside(what: &[u8], at: Fx, l: i64) -> Diagnostic {
+    error(
+        Geo::Outside,
+        &[what, b" at ", metres(at.raw as i64).as_slice(), b" m is outside the track (0 to ", metres(l).as_slice(), b" m)"],
+    )
+}
+
+/// TRK020: features, ranges, checkpoints and triggers off the track.
+#[total]
+fn placement(def: &TrackDef, t: &Track, out: &mut Vec<Diagnostic>) {
+    let l = t.length.raw as i64;
+    for f in def.features.iter() {
+        if let Some(at) = f.at {
+            if !on(at, l) {
+                out.push(outside(b"a feature", at, l));
+            }
+        }
+        if let Some(s) = f.span {
+            if let Some(end) = off(s, l) {
+                out.push(outside(b"a feature's range", end, l));
+            }
+        }
+    }
+    for s in def.surfaces.iter() {
+        if let Some(end) = off(s.span, l) {
+            out.push(outside(b"a surface's range", end, l));
+        }
+    }
+    for b in def.barriers.iter() {
+        if let Some(s) = b.span {
+            if let Some(end) = off(s, l) {
+                out.push(outside(b"a barrier's range", end, l));
+            }
+        }
+    }
+    for x in def.traffic.iter() {
+        if let Some(s) = x.span {
+            if let Some(end) = off(s, l) {
+                out.push(outside(b"a traffic range", end, l));
+            }
+        }
+    }
+    for c in t.checkpoints.iter() {
+        if !on(*c, l) {
+            out.push(outside(b"a checkpoint", *c, l));
+        }
+    }
+    for x in def.triggers.iter() {
+        if let Some(end) = off(x.span, l) {
+            out.push(outside(b"a trigger's range", end, l));
+        }
+    }
+}
+
+/// TRK021: checkpoints that don't increase, or fewer than two on a loop.
+#[total]
+fn checkpoints(t: &Track, out: &mut Vec<Diagnostic>) {
+    for k in 1..t.checkpoints.len() {
+        let (a, b) = (t.checkpoints[k - 1], t.checkpoints[k]);
+        if b.raw <= a.raw {
+            out.push(error(
+                Geo::Checkpoints,
+                &[b"checkpoint ", metres(b.raw as i64).as_slice(), b" m does not come after ", metres(a.raw as i64).as_slice(), b" m"],
+            ));
+            return;
+        }
+    }
+    if t.looped && t.checkpoints.len() < 2 {
+        out.push(error(Geo::Checkpoints, &[b"a loop needs at least 2 checkpoints"]));
+    }
+}
+
+/// Every geometric problem with a sampled track, in this order: length, grade, crossings, placement, checkpoints.
+#[total]
+pub fn validate(def: &TrackDef, t: &Track) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    length(t, &mut out);
+    grade(t, &mut out);
+    crossing(t, &mut out);
+    placement(def, t, &mut out);
+    checkpoints(t, &mut out);
+    out
+}
+

@@ -1,0 +1,941 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The sampled track (specs/0009-assets-schema.md, "Sampling"). `build` integrates the centreline of a `TrackDef`
+//! in 1/8 m sub-steps, closes a loop, and keeps one `Sample` per metre of `s`; the queries interpolate between them.
+//! Everything is fixed point and deterministic.
+
+use diag::Diagnostic;
+use fixed::{Angle, Fx, Vec3, isqrt_u64};
+use textio::write_fx;
+
+use crate::def::{Barrier, Feature, FeatureKind, Segment, Side, Span, Surface, TrackDef, Trigger};
+use crate::validate::{Geo, error, validate};
+
+/// Sub-steps per metre.
+const SUB: i64 = 8;
+/// One sub-step, in raw `Fx` units.
+const STEP: i64 = 8192;
+/// One turn of heading: binary angle with 16 extra fraction bits.
+const TURN: i64 = 4294967296;
+/// The world's half-size, 16,384 m, in raw `Fx` units.
+const WORLD: i64 = 1073741824;
+/// The longest track `build` samples, in metres (TRK013's upper limit).
+pub const MAX_LENGTH_M: i64 = 6000;
+/// The longest connector `close auto` may append, in metres.
+const MAX_CONNECTOR_M: i64 = 400;
+/// Points per connector when it is measured and sampled.
+const CONNECTOR_POINTS: i64 = 4096;
+
+/// The road at one metre of `s`.
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub pos: Vec3,
+    /// The horizontal direction of travel, a unit vector; the slope is `grade`.
+    pub tangent: Vec3,
+    /// Across the road to the right, a unit vector tilted by `bank`.
+    pub right: Vec3,
+    /// 1/m, + for a right turn.
+    pub curvature: Fx,
+    /// The roll of the road surface, + with the right side lower.
+    pub bank: Angle,
+    /// Rise over run.
+    pub grade: Fx,
+    pub half_width: Fx,
+    pub shoulder: Fx,
+    pub surface: Surface,
+    pub barrier_l: Barrier,
+    pub barrier_r: Barrier,
+    /// Bit `k` is set where a feature of the `k`-th kind in `FeatureKind`'s order covers this metre.
+    pub zone: u16,
+}
+
+/// `sample_at`'s answer: position, directions, curvature and grade interpolated, the rest from the sample before.
+#[derive(Clone, Copy)]
+pub struct SampleLerp {
+    pub pos: Vec3,
+    pub tangent: Vec3,
+    pub right: Vec3,
+    pub curvature: Fx,
+    pub bank: Angle,
+    pub grade: Fx,
+    pub half_width: Fx,
+    pub shoulder: Fx,
+    pub surface: Surface,
+    pub barrier_l: Barrier,
+    pub barrier_r: Barrier,
+    pub zone: u16,
+}
+
+#[derive(Clone, Copy)]
+pub struct StartPose {
+    pub pos: Vec3,
+    pub heading: Angle,
+}
+
+/// Traffic over `from..to`: expected cars per 100 m per lane, and the share of them oncoming.
+#[derive(Clone, Copy)]
+pub struct TrafficSpan {
+    pub from: Fx,
+    pub to: Fx,
+    pub density: Fx,
+    pub oncoming: Fx,
+}
+
+#[derive(Drop)]
+pub struct Track {
+    /// One per metre from `s = 0`. On a loop, `s = length` is `s = 0` again and has no sample of its own.
+    pub samples: Vec<Sample>,
+    pub length: Fx,
+    pub looped: bool,
+    pub laps: u8,
+    pub checkpoints: Vec<Fx>,
+    pub start: StartPose,
+    pub lanes_fwd: u8,
+    pub lanes_onc: u8,
+    pub traffic: Vec<TrafficSpan>,
+    pub triggers: Vec<Trigger>,
+}
+
+/// The centreline at one metre while it is integrated: `x` and `z` in Q32.32, `y` raw, `h` a heading in `TURN`s.
+#[derive(Clone, Copy)]
+pub(crate) struct Pose {
+    pub(crate) x: i64,
+    pub(crate) y: i64,
+    pub(crate) z: i64,
+    pub(crate) h: i64,
+    /// Degrees, raw, + with the right side lower.
+    pub(crate) bank: i64,
+    pub(crate) grade: i64,
+    pub(crate) curvature: i64,
+}
+
+/// The integration so far: a pose for every metre passed, and where the centreline is now.
+#[derive(Drop)]
+pub(crate) struct Walk {
+    pub(crate) poses: Vec<Pose>,
+    pub(crate) x: i64,
+    pub(crate) y: i64,
+    pub(crate) z: i64,
+    pub(crate) h: i64,
+    /// Sub-steps taken.
+    pub(crate) steps: i64,
+    /// The sub-step at which each segment after the first starts.
+    pub(crate) starts: Vec<i64>,
+}
+
+#[total]
+pub(crate) fn clamp(v: i64, lo: i64, hi: i64) -> i64
+    requires { lo ≤ℤ hi }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// `v` as a raw `Fx`, saturated.
+#[total]
+fn fx(v: i64) -> Fx {
+    if v < -2147483648 {
+        Fx { raw: -2147483648 }
+    } else if v > 2147483647 {
+        Fx { raw: 2147483647 }
+    } else {
+        Fx { raw: v as i32 }
+    }
+}
+
+/// `v` as a raw `Fx` held inside the world.
+#[total]
+fn world(v: i64) -> Fx
+    ensures { specs.InWorldPart result.raw }
+{
+    if v < -1073741824 {
+        Fx { raw: -1073741824 }
+    } else if v > 1073741824 {
+        Fx { raw: 1073741824 }
+    } else {
+        Fx { raw: v as i32 }
+    }
+}
+
+/// A Q32.32 coordinate as a raw `Fx`, rounded.
+#[total]
+fn q16(v: i64) -> i64 {
+    v.saturating_add(32768) >> 16
+}
+
+/// The binary angle of a heading in `TURN`s.
+#[total]
+fn bam(h: i64) -> Angle {
+    let b = h.rem_euclid(TURN) / 65536;
+    if b < 0 || b > 65535 { Angle { bam: 0 } } else { Angle { bam: b as u16 } }
+}
+
+/// A heading in degrees, raw, as `TURN`s.
+#[total]
+fn heading_of(deg: Fx) -> i64 {
+    (deg.raw as i64 * 65536 / 360).rem_euclid(TURN)
+}
+
+/// `a + (b − a)·f` for a fraction `f` of 65,536.
+#[total]
+fn mix(a: i64, b: i64, f: i64) -> i64 {
+    let f = clamp(f, 0, 65536);
+    let a = clamp(a, -2147483648, 2147483647);
+    let b = clamp(b, -2147483648, 2147483647);
+    a + ((b - a).saturating_mul(f) >> 16)
+}
+
+/// The sub-steps in `length` metres, raw, rounded: at least one.
+#[total]
+fn steps_of(length: i64) -> i64 {
+    let n = length.saturating_add(4096) / STEP;
+    if n < 1 { 1 } else { n }
+}
+
+/// A curve's arc length, raw: `radius · angle · π/180`.
+#[total]
+fn arc_length(radius: Fx, angle: Fx) -> i64 {
+    // π/180 in units of 2^-24.
+    let product = (radius.raw as i64 * angle.raw as i64) >> 16;
+    product.saturating_mul(292803) >> 24
+}
+
+/// A segment's length, raw.
+#[total]
+fn length_of(s: Segment) -> i64 {
+    match s {
+        Segment::Straight { length } => length.raw as i64,
+        Segment::Curve { right: _, radius, angle, bank: _ } => arc_length(radius, angle),
+        Segment::Hill { rise: _, length } => length.raw as i64,
+    }
+}
+
+/// `3t² − 2t³` for `t = k/n`, as a fraction of 65,536.
+#[total]
+fn smoothstep(k: i64, n: i64) -> i64 {
+    if n < 1 {
+        return 65536;
+    }
+    let t = clamp(clamp(k, 0, n).saturating_mul(65536) / n, 0, 65536);
+    let t2 = clamp(t.saturating_mul(t) >> 16, 0, 65536);
+    let t3 = clamp(t2.saturating_mul(t) >> 16, 0, 65536);
+    3 * t2 - 2 * t3
+}
+
+/// How a segment's sub-steps turn, climb and bank.
+#[derive(Clone, Copy)]
+struct Run {
+    /// Sub-steps.
+    n: i64,
+    /// The heading change over the run, in `TURN`s, + to the right.
+    turn: i64,
+    /// Raw metres.
+    rise: i64,
+    /// Raw degrees at the middle, + with the right side lower.
+    bank: i64,
+    /// Raw 1/m.
+    curvature: i64,
+}
+
+impl Walk {
+    #[total]
+    fn new(def: &TrackDef) -> Walk {
+        Walk {
+            poses: Vec::new(),
+            x: def.start.x.raw as i64 * 65536,
+            y: def.start.y.raw as i64,
+            z: def.start.z.raw as i64 * 65536,
+            h: heading_of(def.start.heading),
+            steps: 0,
+            starts: Vec::new(),
+        }
+    }
+
+    /// Integrates one segment: the heading at sub-step `k` is exact (`h0 + turn·k/n`), so arcs don't drift.
+    #[total]
+    fn run(&mut self, r: Run) {
+        let h0 = clamp(self.h, 0, TURN);
+        let y0 = clamp(self.y, -TURN, TURN);
+        let n = clamp(r.n, 1, MAX_LENGTH_M * SUB);
+        let turn = clamp(r.turn, -TURN, TURN);
+        let rise = clamp(r.rise, -2147483648, 2147483647);
+        let bank = clamp(r.bank, -2147483648, 2147483647);
+        // The bank ramps in and out over min(20 m, half the curve).
+        let ramp = if n / 2 < 20 * SUB { n / 2 } else { 20 * SUB };
+        for k in 0..n {
+            if self.steps % SUB == 0 {
+                let edge = if k < n - k { k } else { n - k };
+                let b = if ramp < 1 || edge >= ramp { bank } else { bank.saturating_mul(edge) / ramp };
+                // dy/ds = rise · 6t(1 − t) / length, with t(1 − t) as a fraction of 65,536.
+                let t1 = clamp(k.saturating_mul(n - k) / n, 0, n).saturating_mul(65536) / n;
+                let grade = rise.saturating_mul(6).saturating_mul(t1) / n.saturating_mul(STEP);
+                self.poses.push(Pose { x: self.x, y: self.y, z: self.z, h: self.h, bank: b, grade, curvature: r.curvature });
+            }
+            // The middle of the sub-step sets its direction.
+            let mid = bam(h0.saturating_add(turn.saturating_mul(2 * k + 1) / (2 * n)));
+            self.x = self.x.saturating_add(mid.sin().raw as i64 * STEP);
+            self.z = self.z.saturating_sub(mid.cos().raw as i64 * STEP);
+            self.y = y0.saturating_add(rise.saturating_mul(smoothstep(k + 1, n)) >> 16);
+            self.h = h0.saturating_add(turn.saturating_mul(k + 1) / n).rem_euclid(TURN);
+            self.steps = self.steps.saturating_add(1);
+        }
+    }
+
+    #[total]
+    fn segment(&mut self, s: Segment) {
+        let n = steps_of(length_of(s));
+        let r = match s {
+            Segment::Straight { length: _ } => Run { n, turn: 0, rise: 0, bank: 0, curvature: 0 },
+            Segment::Curve { right, radius, angle, bank } => {
+                let sign: i64 = if right { 1 } else { -1 };
+                let r = if radius.raw < 1 { 1 } else { radius.raw as i64 };
+                Run {
+                    n,
+                    turn: sign * (angle.raw as i64 * 65536 / 360),
+                    rise: 0,
+                    bank: sign * bank.raw as i64,
+                    curvature: sign * (4294967296 / r),
+                }
+            }
+            Segment::Hill { rise, length: _ } => Run { n, turn: 0, rise: rise.raw as i64, bank: 0, curvature: 0 },
+        };
+        self.run(r);
+    }
+}
+
+/// `x` metres, raw, as text.
+#[total]
+pub(crate) fn metres(x: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_fx(&mut out, fx(x));
+    out
+}
+
+/// The segments' total length, or TRK013 if it is beyond `MAX_LENGTH_M`, so nothing longer is integrated.
+#[total]
+fn total_steps(def: &TrackDef) -> Result<i64, Diagnostic> {
+    let mut total: i64 = 0;
+    for s in def.segments.iter() {
+        total = total.saturating_add(steps_of(length_of(*s)));
+    }
+    if total > MAX_LENGTH_M * SUB {
+        return Err(error(Geo::Length, &[b"the track is ", metres(total.saturating_mul(STEP)).as_slice(), b" m long; the most is 6000 m"]));
+    }
+    Ok(total)
+}
+
+/// Integrates every segment: the poses, and the end of the centreline.
+#[total]
+pub(crate) fn walk(def: &TrackDef) -> Result<Walk, Diagnostic> {
+    total_steps(def)?;
+    let mut w = Walk::new(def);
+    for k in 0..def.segments.len() {
+        if k > 0 {
+            let at = w.steps;
+            w.starts.push(at);
+        }
+        w.segment(def.segments[k]);
+    }
+    Ok(w)
+}
+
+/// The gap from the end of the centreline back to the start: its length, raw, and the heading change, in `TURN`s.
+#[total]
+pub(crate) fn closure(w: &Walk, def: &TrackDef) -> (i64, i64) {
+    let dx = clamp(q16(w.x).saturating_sub(def.start.x.raw as i64), -2147483648, 2147483648);
+    let dy = clamp(w.y.saturating_sub(def.start.y.raw as i64), -2147483648, 2147483648);
+    let dz = clamp(q16(w.z).saturating_sub(def.start.z.raw as i64), -2147483648, 2147483648);
+    let sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)).saturating_add(dz.saturating_mul(dz));
+    let gap = isqrt_u64(if sq < 0 { 0 } else { sq as u64 });
+    let gap = if gap > 9223372036854775807 { 9223372036854775807 } else { gap as i64 };
+    let dh = (clamp(heading_of(def.start.heading), 0, TURN) - clamp(w.h, 0, TURN) + TURN / 2).rem_euclid(TURN) - TURN / 2;
+    (gap, dh)
+}
+
+/// Blends the last 20 m onto the start so the loop meets itself.
+#[total]
+fn blend(w: &mut Walk, def: &TrackDef, dh: i64) {
+    let ex = clamp((def.start.x.raw as i64 * 65536).saturating_sub(w.x), -TURN * 65536, TURN * 65536) / 65536;
+    let ey = clamp((def.start.y.raw as i64).saturating_sub(w.y), -TURN, TURN);
+    let ez = clamp((def.start.z.raw as i64 * 65536).saturating_sub(w.z), -TURN * 65536, TURN * 65536) / 65536;
+    let dh = clamp(dh, -TURN, TURN);
+    let from = w.steps.saturating_sub(20 * SUB);
+    for i in 0..w.poses.len() {
+        let at = (i as i64).saturating_mul(SUB);
+        if at > from {
+            let f = clamp(at.saturating_sub(from).saturating_mul(65536) / (20 * SUB), 0, 65536);
+            if let Some(p) = w.poses.get_mut(i) {
+                p.x = p.x.saturating_add(ex * f);
+                p.y = p.y.saturating_add(ey * f >> 16);
+                p.z = p.z.saturating_add(ez * f);
+                p.h = clamp(p.h, 0, TURN).saturating_add(dh.saturating_mul(f) >> 16).rem_euclid(TURN);
+            }
+        }
+    }
+}
+
+/// A point on the connector and its direction, raw, at `u` of `CONNECTOR_POINTS`.
+#[total]
+fn hermite(p0: [i64; 3], m0: [i64; 3], p1: [i64; 3], m1: [i64; 3], u: i64) -> ([i64; 3], [i64; 3]) {
+    let n = CONNECTOR_POINTS;
+    let u = clamp(u, 0, n);
+    // The basis functions as fractions of 2^24: h00 = 2u³ − 3u² + 1, h10 = u³ − 2u² + u, h01 = 3u² − 2u³, h11 = u³ − u².
+    let t = clamp(u * 16777216 / n, 0, 16777216);
+    let t2 = clamp(t * (t >> 8) >> 16, 0, 16777216);
+    let t3 = clamp(t2 * (t >> 8) >> 16, 0, 16777216);
+    let h00 = 2 * t3 - 3 * t2 + 16777216;
+    let h10 = t3 - 2 * t2 + t;
+    let h01 = 3 * t2 - 2 * t3;
+    let h11 = t3 - t2;
+    // And their derivatives: 6u² − 6u, 3u² − 4u + 1, 6u − 6u², 3u² − 2u.
+    let d00 = 6 * t2 - 6 * t;
+    let d10 = 3 * t2 - 4 * t + 16777216;
+    let d01 = 6 * t - 6 * t2;
+    let d11 = 3 * t2 - 2 * t;
+    let mut p = [0i64; 3];
+    let mut d = [0i64; 3];
+    for i in 0..3 {
+        let a = clamp(p0[i], -WORLD * 4, WORLD * 4);
+        let b = clamp(m0[i], -WORLD * 4, WORLD * 4);
+        let c = clamp(p1[i], -WORLD * 4, WORLD * 4);
+        let e = clamp(m1[i], -WORLD * 4, WORLD * 4);
+        p[i] = a.saturating_mul(h00).saturating_add(b.saturating_mul(h10)).saturating_add(c.saturating_mul(h01)).saturating_add(e.saturating_mul(h11)) >> 24;
+        d[i] = a.saturating_mul(d00).saturating_add(b.saturating_mul(d10)).saturating_add(c.saturating_mul(d01)).saturating_add(e.saturating_mul(d11)) >> 24;
+    }
+    (p, d)
+}
+
+/// The heading of a direction `(dx, dz)` in `TURN`s.
+#[total]
+fn heading_toward(dx: i64, dz: i64) -> i64 {
+    // atan2 measures from +x counter-clockwise; a heading measures from −z clockwise, which is atan2(dx, −dz).
+    let dx = clamp(dx, -4611686018427387904, 4611686018427387904);
+    let dz = clamp(dz, -4611686018427387904, 4611686018427387904);
+    let ax = if dx < 0 { -dx } else { dx };
+    let az = if dz < 0 { -dz } else { dz };
+    let m = if ax > az { ax } else { az };
+    let scale = if m > 1073741824 { m / 1073741824 + 1 } else { 1 };
+    let a = Angle::atan2(fx(dx / scale), fx(-dz / scale));
+    a.bam as i64 * 65536
+}
+
+/// Appends a cubic Hermite connector from the end back to the start, sampled every metre. TRK004 if it is longer
+/// than 400 m or turns tighter than radius 25 m; then TRK011 too.
+#[total]
+fn connect(w: &mut Walk, def: &TrackDef, gap: i64) -> Result<i64, Vec<Diagnostic>> {
+    let p0 = [q16(w.x), w.y, q16(w.z)];
+    let p1 = [def.start.x.raw as i64, def.start.y.raw as i64, def.start.z.raw as i64];
+    // Tangents of half the gap, along the end and start headings.
+    let m = clamp(gap / 2, 0, WORLD);
+    let (s0, c0) = bam(w.h).sin_cos();
+    let (s1, c1) = bam(heading_of(def.start.heading)).sin_cos();
+    let m0 = [(s0.raw as i64).saturating_mul(m) >> 16, 0, (c0.raw as i64).saturating_mul(m).saturating_neg() >> 16];
+    let m1 = [(s1.raw as i64).saturating_mul(m) >> 16, 0, (c1.raw as i64).saturating_mul(m).saturating_neg() >> 16];
+    // Measure it first.
+    let mut length: i64 = 0;
+    let mut last = p0;
+    for u in 1..CONNECTOR_POINTS + 1 {
+        let (p, _) = hermite(p0, m0, p1, m1, u);
+        length = length.saturating_add(distance(last, p));
+        last = p;
+    }
+    if length > MAX_CONNECTOR_M * 65536 {
+        let mut out = Vec::new();
+        out.push(error(Geo::Close, &[b"close auto needs a ", metres(length).as_slice(), b" m connector; the most is 400 m"]));
+        return Err(out);
+    }
+    // Then sample it: a pose at every whole metre of s it passes.
+    let base = w.steps.saturating_mul(STEP);
+    let mut walked: i64 = 0;
+    let mut last = p0;
+    let mut tightest: i64 = 0;
+    let mut tightest_at: i64 = base;
+    let mut previous: Option<(i64, i64)> = None;
+    for u in 0..CONNECTOR_POINTS + 1 {
+        let (p, d) = hermite(p0, m0, p1, m1, u);
+        walked = walked.saturating_add(distance(last, p));
+        last = p;
+        let s = base.saturating_add(walked);
+        let next = (w.poses.len() as i64).saturating_mul(65536);
+        if s >= next && s < base.saturating_add(length) {
+            let h = heading_toward(d[0], d[2]);
+            let mut curvature = 0;
+            if let Some((ph, ps)) = previous {
+                let turn = (clamp(h, 0, TURN) - clamp(ph, 0, TURN) + TURN / 2).rem_euclid(TURN) - TURN / 2;
+                let run = clamp(s.saturating_sub(ps), 1, TURN);
+                // raw 1/m = turn · 2π / run.
+                curvature = clamp(clamp(turn, -TURN, TURN) * 411775 / 65536 / run, -TURN, TURN);
+                let size = if curvature < 0 { -curvature } else { curvature };
+                if size > tightest {
+                    tightest = size;
+                    tightest_at = s;
+                }
+            }
+            previous = Some((h, s));
+            w.poses.push(Pose { x: p[0].saturating_mul(65536), y: p[1], z: p[2].saturating_mul(65536), h, bank: 0, grade: 0, curvature });
+        }
+    }
+    // 1/25 m is 2,621 raw.
+    if tightest > 2621 {
+        let radius = 4294967296 / clamp(tightest, 1, TURN);
+        let mut out = Vec::new();
+        out.push(error(Geo::Close, &[b"close auto's connector turns at radius ", metres(radius).as_slice(), b" m; the least is 25 m"]));
+        out.push(error(Geo::Radius, &[b"radius ", metres(radius).as_slice(), b" m at s = ", metres(tightest_at).as_slice(), b" m is below 25 m"]));
+        return Err(out);
+    }
+    Ok(base.saturating_add(length))
+}
+
+/// The straight-line distance between two raw points.
+#[total]
+fn distance(a: [i64; 3], b: [i64; 3]) -> i64 {
+    let mut sq: i64 = 0;
+    for i in 0..3 {
+        let d = clamp(b[i].saturating_sub(a[i]), -2147483648, 2147483648);
+        sq = sq.saturating_add(d * d);
+    }
+    let r = isqrt_u64(if sq < 0 { 0 } else { sq as u64 });
+    if r > 9223372036854775807 { 9223372036854775807 } else { r as i64 }
+}
+
+/// Whether `s` (raw) is within `span` on a track `length` long.
+#[total]
+pub(crate) fn within(span: Span, s: i64, length: i64) -> bool {
+    let to = match span.to {
+        Some(to) => to.raw as i64,
+        None => length,
+    };
+    span.from.raw as i64 <= s && s <= to
+}
+
+/// Whether a feature covers `s`: its range, else half a metre around its point, else the whole track.
+#[total]
+fn covers(f: &Feature, s: i64, length: i64) -> bool {
+    match (f.span, f.at) {
+        (Some(span), _) => within(span, s, length),
+        (None, Some(at)) => {
+            let off = clamp(s.saturating_sub(at.raw as i64), -TURN, TURN);
+            -32768 <= off && off <= 32768
+        }
+        (None, None) => true,
+    }
+}
+
+#[total]
+fn kind_bit(k: FeatureKind) -> u16 {
+    match k {
+        FeatureKind::Tunnel => 1,
+        FeatureKind::Bridge => 2,
+        FeatureKind::Lighthouse => 4,
+        FeatureKind::Lamps => 8,
+        FeatureKind::Palms => 16,
+        FeatureKind::Rocks => 32,
+        FeatureKind::Cliffs => 64,
+        FeatureKind::Sea => 128,
+        FeatureKind::Town => 256,
+        FeatureKind::Signs => 512,
+        FeatureKind::Harbour => 1024,
+    }
+}
+
+#[total]
+fn set_side(side: Side, b: Barrier, l: &mut Barrier, r: &mut Barrier) {
+    match side {
+        Side::Left => *l = b,
+        Side::Right => *r = b,
+        Side::Both => {
+            *l = b;
+            *r = b;
+        }
+    }
+}
+
+/// The surface, barriers and zone at `s`: the defaults, then features' barriers, then `surface` and `barrier`
+/// statements, the later winning. Barrier statements come after features in canonical order, so they win.
+#[total]
+fn dressing(def: &TrackDef, s: i64, length: i64) -> (Surface, Barrier, Barrier, u16) {
+    let mut surface = Surface::Asphalt;
+    let mut l = Barrier::Guardrail;
+    let mut r = Barrier::Guardrail;
+    let mut zone: u16 = 0;
+    for f in def.features.iter() {
+        if covers(f, s, length) {
+            zone |= kind_bit(f.kind);
+            let side = match f.side {
+                Some(side) => side,
+                None => Side::Both,
+            };
+            match f.kind {
+                FeatureKind::Cliffs => set_side(side, Barrier::Wall, &mut l, &mut r),
+                FeatureKind::Sea => set_side(side, Barrier::Sea, &mut l, &mut r),
+                FeatureKind::Tunnel => set_side(Side::Both, Barrier::Wall, &mut l, &mut r),
+                _ => {}
+            }
+        }
+    }
+    for b in def.barriers.iter() {
+        let applies = match b.span {
+            Some(span) => within(span, s, length),
+            None => true,
+        };
+        if applies {
+            set_side(b.side, b.barrier, &mut l, &mut r);
+        }
+    }
+    for x in def.surfaces.iter() {
+        if within(x.span, s, length) {
+            surface = x.surface;
+        }
+    }
+    (surface, l, r, zone)
+}
+
+/// A pose as a sample.
+#[total]
+fn sample_of(p: Pose, def: &TrackDef, s: i64, length: i64) -> Sample {
+    let (sin, cos) = bam(p.h).sin_cos();
+    let (bs, bc) = Angle::from_deg(fx(p.bank)).sin_cos();
+    let (surface, barrier_l, barrier_r, zone) = dressing(def, s, length);
+    Sample {
+        pos: Vec3 { x: world(q16(p.x)), y: world(p.y), z: world(q16(p.z)) },
+        tangent: Vec3 { x: sin, y: Fx { raw: 0 }, z: Fx { raw: neg_unit(cos.raw) } },
+        right: Vec3 {
+            x: fx(cos.raw as i64 * bc.raw as i64 >> 16),
+            y: Fx { raw: neg_unit(bs.raw) },
+            z: fx(sin.raw as i64 * bc.raw as i64 >> 16),
+        },
+        curvature: fx(p.curvature),
+        bank: Angle::from_deg(fx(p.bank)),
+        grade: fx(p.grade),
+        half_width: Fx { raw: def.width.raw / 2 },
+        shoulder: def.shoulder,
+        surface,
+        barrier_l,
+        barrier_r,
+        zone,
+    }
+}
+
+/// `−v` for a unit value, held to `±65536`.
+#[total]
+fn neg_unit(v: i32) -> i32 {
+    if v < -65536 { 65536 } else if v > 65536 { -65536 } else { -v }
+}
+
+/// Whether every pose is inside the world.
+#[total]
+fn inside(poses: &Vec<Pose>) -> Option<i64> {
+    for i in 0..poses.len() {
+        let p = poses[i];
+        let out = |v: i64| v < -WORLD || v > WORLD;
+        if out(q16(p.x)) || out(p.y) || out(q16(p.z)) {
+            return Some((i as i64).saturating_mul(65536));
+        }
+    }
+    None
+}
+
+/// Checkpoints: the statements' if any; else every segment start at least 200 m after the one before.
+#[total]
+fn checkpoints(def: &TrackDef, starts: &Vec<i64>) -> Vec<Fx> {
+    let mut out = Vec::new();
+    if def.checkpoints.len() > 0 {
+        for c in def.checkpoints.iter() {
+            out.push(*c);
+        }
+        return out;
+    }
+    let mut last: i64 = 0;
+    for k in 0..starts.len() {
+        let s = starts[k].saturating_mul(STEP);
+        if s.saturating_sub(last) >= 200 * 65536 {
+            out.push(fx(s));
+            last = s;
+        }
+    }
+    out
+}
+
+/// Traffic spans: `oncoming` defaults to the share of oncoming lanes.
+#[total]
+fn traffic(def: &TrackDef, length: i64) -> Vec<TrafficSpan> {
+    let total = def.lanes_fwd as i64 + def.lanes_onc as i64;
+    let share = if total < 1 { 0 } else { def.lanes_onc as i64 * 65536 / total };
+    let mut out = Vec::new();
+    for t in def.traffic.iter() {
+        let (from, to) = match t.span {
+            Some(span) => (span.from, match span.to {
+                Some(to) => to,
+                None => fx(length),
+            }),
+            None => (Fx { raw: 0 }, fx(length)),
+        };
+        let oncoming = match t.oncoming {
+            Some(o) => o,
+            None => fx(share),
+        };
+        out.push(TrafficSpan { from, to, density: t.density, oncoming });
+    }
+    out
+}
+
+/// Samples a track and checks it. On `Err`, every geometric problem found.
+#[total]
+pub fn build(def: &TrackDef) -> Result<Track, Vec<Diagnostic>> {
+    let mut w = match walk(def) {
+        Ok(w) => w,
+        Err(d) => {
+            let mut out = Vec::new();
+            out.push(d);
+            return Err(out);
+        }
+    };
+    let mut length = w.steps.saturating_mul(STEP);
+    if def.close {
+        let (gap, dh) = closure(&w, def);
+        // Within 0.5 m and 1°: blend; otherwise a connector.
+        if gap <= 32768 && -TURN / 360 <= dh && dh <= TURN / 360 {
+            blend(&mut w, def, dh);
+        } else {
+            length = connect(&mut w, def, gap)?;
+        }
+    } else if w.steps % SUB == 0 {
+        // A point-to-point track keeps its last metre.
+        let end = Pose { x: w.x, y: w.y, z: w.z, h: w.h, bank: 0, grade: 0, curvature: 0 };
+        w.poses.push(end);
+    }
+    if let Some(at) = inside(&w.poses) {
+        let mut out = Vec::new();
+        out.push(error(Geo::Range, &[b"the track leaves the world (16384 m from the origin) at s = ", metres(at).as_slice(), b" m"]));
+        return Err(out);
+    }
+    let mut samples = Vec::new();
+    for i in 0..w.poses.len() {
+        let s = (i as i64).saturating_mul(65536);
+        samples.push(sample_of(w.poses[i], def, s, length));
+    }
+    let mut triggers = Vec::new();
+    for t in def.triggers.iter() {
+        triggers.push(*t);
+    }
+    let track = Track {
+        samples,
+        length: fx(length),
+        looped: def.close,
+        laps: def.laps,
+        checkpoints: checkpoints(def, &w.starts),
+        start: StartPose {
+            pos: Vec3 { x: world(def.start.x.raw as i64), y: world(def.start.y.raw as i64), z: world(def.start.z.raw as i64) },
+            heading: bam(heading_of(def.start.heading)),
+        },
+        lanes_fwd: def.lanes_fwd,
+        lanes_onc: def.lanes_onc,
+        traffic: traffic(def, length),
+        triggers,
+    };
+    let problems = validate(def, &track);
+    if problems.len() > 0 { Err(problems) } else { Ok(track) }
+}
+
+#[total]
+fn in_world(v: Vec3) -> Vec3
+    ensures { specs.InWorldPart result.x.raw × specs.InWorldPart result.y.raw × specs.InWorldPart result.z.raw }
+{
+    Vec3 { x: world(v.x.raw as i64), y: world(v.y.raw as i64), z: world(v.z.raw as i64) }
+}
+
+#[total]
+fn lerp3(a: Vec3, b: Vec3, f: i64) -> Vec3 {
+    Vec3 {
+        x: fx(mix(a.x.raw as i64, b.x.raw as i64, f)),
+        y: fx(mix(a.y.raw as i64, b.y.raw as i64, f)),
+        z: fx(mix(a.z.raw as i64, b.z.raw as i64, f)),
+    }
+}
+
+impl Track {
+    /// The sample at or before `s` (raw, wrapped on a loop and clamped otherwise), the one after it, and how far
+    /// between them `s` is, as a fraction of 65,536.
+    #[total]
+    fn locate(&self, s: Fx) -> Option<(Sample, Sample, i64)> {
+        let n = self.samples.len() as i64;
+        let length = self.length.raw as i64;
+        if n < 1 {
+            return None;
+        }
+        let w = if self.looped && length > 0 {
+            clamp((s.raw as i64).rem_euclid(length), 0, length)
+        } else {
+            clamp(s.raw as i64, 0, clamp(n - 1, 0, 1099511627776) * 65536)
+        };
+        let i = clamp(w / 65536, 0, n - 1);
+        let base = i.saturating_mul(65536);
+        let a = match self.samples.get(i as usize) {
+            Some(a) => *a,
+            None => return None,
+        };
+        let (b, span) = match self.samples.get(i as usize + 1) {
+            Some(b) => (*b, 65536),
+            None => {
+                if self.looped {
+                    // The last metre of a loop runs on to the first sample, over what is left of the length.
+                    match self.samples.get(0) {
+                        Some(b) => (*b, clamp(length.saturating_sub(base), 1, TURN)),
+                        None => (a, 65536),
+                    }
+                } else {
+                    (a, 65536)
+                }
+            }
+        };
+        let span = clamp(span, 1, TURN);
+        Some((a, b, clamp(clamp(w.saturating_sub(base), 0, 4294967296) * 65536 / span, 0, 65536)))
+    }
+
+    /// The road at `s`, interpolated.
+    #[total]
+    pub fn sample_at(&self, s: Fx) -> SampleLerp
+        ensures { specs.InWorldPart result.pos.x.raw × specs.InWorldPart result.pos.y.raw × specs.InWorldPart result.pos.z.raw }
+    {
+        let Some((a, b, f)) = self.locate(s) else {
+            let zero = Fx { raw: 0 };
+            let origin = in_world(Vec3 { x: zero, y: zero, z: zero });
+            return SampleLerp {
+                pos: origin,
+                tangent: Vec3 { x: zero, y: zero, z: Fx { raw: -65536 } },
+                right: Vec3 { x: Fx { raw: 65536 }, y: zero, z: zero },
+                curvature: zero,
+                bank: Angle { bam: 0 },
+                grade: zero,
+                half_width: zero,
+                shoulder: zero,
+                surface: Surface::Asphalt,
+                barrier_l: Barrier::Guardrail,
+                barrier_r: Barrier::Guardrail,
+                zone: 0,
+            };
+        };
+        SampleLerp {
+            pos: in_world(lerp3(a.pos, b.pos, f)),
+            tangent: lerp3(a.tangent, b.tangent, f),
+            right: lerp3(a.right, b.right, f),
+            curvature: fx(mix(a.curvature.raw as i64, b.curvature.raw as i64, f)),
+            bank: a.bank,
+            grade: fx(mix(a.grade.raw as i64, b.grade.raw as i64, f)),
+            half_width: a.half_width,
+            shoulder: a.shoulder,
+            surface: a.surface,
+            barrier_l: a.barrier_l,
+            barrier_r: a.barrier_r,
+            zone: a.zone,
+        }
+    }
+
+    /// The point `d` metres right of the centreline at `s`, `h` metres up, held inside the world.
+    #[total]
+    pub fn to_world(&self, s: Fx, d: Fx, h: Fx) -> Vec3
+        ensures { specs.InWorldPart result.x.raw × specs.InWorldPart result.y.raw × specs.InWorldPart result.z.raw }
+    {
+        let p = self.sample_at(s);
+        let d = d.raw as i64;
+        let rx = clamp(p.right.x.raw as i64, -65536, 65536);
+        let ry = clamp(p.right.y.raw as i64, -65536, 65536);
+        let rz = clamp(p.right.z.raw as i64, -65536, 65536);
+        in_world(Vec3 {
+            x: fx((p.pos.x.raw as i64).saturating_add(rx.saturating_mul(d) >> 16)),
+            y: fx((p.pos.y.raw as i64).saturating_add(ry.saturating_mul(d) >> 16).saturating_add(h.raw as i64)),
+            z: fx((p.pos.z.raw as i64).saturating_add(rz.saturating_mul(d) >> 16)),
+        })
+    }
+
+    /// The height of the road surface `d` metres right of the centreline at `s`.
+    #[total]
+    pub fn surface_height(&self, s: Fx, d: Fx) -> Fx
+        ensures { specs.InWorldPart result.raw }
+    {
+        self.to_world(s, d, Fx { raw: 0 }).y
+    }
+
+    /// The nearest sample to `p` within 16 of `hint`, the lower index winning ties, and `p`'s `s` and `d` from it.
+    #[total]
+    pub fn project(&self, p: Vec3, hint: u32) -> (Fx, Fx, u32) {
+        let n = self.samples.len() as i64;
+        if n < 1 {
+            return (Fx { raw: 0 }, Fx { raw: 0 }, 0);
+        }
+        let mut best: i64 = -1;
+        let mut best_sq: i64 = 0;
+        for k in 0..33 {
+            let raw = hint as i64 - 16 + k;
+            let i = if self.looped { raw.rem_euclid(n) } else { clamp(raw, 0, n - 1) };
+            let Some(q) = self.samples.get(clamp(i, 0, n - 1) as usize) else {
+                continue;
+            };
+            let dx = clamp(p.x.raw as i64 - q.pos.x.raw as i64, -2147483648, 2147483648);
+            let dz = clamp(p.z.raw as i64 - q.pos.z.raw as i64, -2147483648, 2147483648);
+            let sq = dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz));
+            if best < 0 || sq < best_sq || (sq == best_sq && i < best) {
+                best = i;
+                best_sq = sq;
+            }
+        }
+        let i = clamp(best, 0, n - 1);
+        let Some(q) = self.samples.get(i as usize) else {
+            return (Fx { raw: 0 }, Fx { raw: 0 }, 0);
+        };
+        let dx = clamp(p.x.raw as i64 - q.pos.x.raw as i64, -4294967296, 4294967296);
+        let dz = clamp(p.z.raw as i64 - q.pos.z.raw as i64, -4294967296, 4294967296);
+        let tx = clamp(q.tangent.x.raw as i64, -65536, 65536);
+        let tz = clamp(q.tangent.z.raw as i64, -65536, 65536);
+        // Along the tangent, and along the horizontal right, which is (−tz, tx).
+        let along = dx.saturating_mul(tx).saturating_add(dz.saturating_mul(tz)) >> 16;
+        let across = dz.saturating_mul(tx).saturating_sub(dx.saturating_mul(tz)) >> 16;
+        let length = self.length.raw as i64;
+        let s = i.saturating_mul(65536).saturating_add(along);
+        let s = if self.looped && length > 0 { s.rem_euclid(length) } else { clamp(s, 0, if length < 0 { 0 } else { length }) };
+        (fx(s), fx(across), clamp(i, 0, 4294967295) as u32)
+    }
+
+    /// `b − a` along the track: on a loop, the shorter way round.
+    #[total]
+    pub fn wrap_delta(&self, a: Fx, b: Fx) -> Fx {
+        let diff = b.raw as i64 - a.raw as i64;
+        let length = self.length.raw as i64;
+        if self.looped && length > 0 {
+            fx((diff + length / 2).rem_euclid(length) - length / 2)
+        } else {
+            fx(diff)
+        }
+    }
+
+    /// The centre of a lane, as `d`. Lanes with the race are 0, 1, 2 from the left of their side of the road, which
+    /// is the right; oncoming lanes are −1, −2 from the middle out. A lane that doesn't exist is the nearest that does.
+    #[total]
+    pub fn lane_center(&self, lane: i8) -> Fx {
+        let half = match self.samples.get(0) {
+            Some(s) => s.half_width.raw as i64,
+            None => 0,
+        };
+        let fwd = self.lanes_fwd as i64;
+        let onc = self.lanes_onc as i64;
+        let total = if fwd + onc < 1 { 1 } else { fwd + onc };
+        let half = clamp(half, 0, 1073741824);
+        let width = 2 * half / clamp(total, 1, 512);
+        let index = if lane >= 0 {
+            onc + clamp(lane as i64, 0, if fwd < 1 { 0 } else { fwd - 1 })
+        } else if onc < 1 {
+            0
+        } else {
+            onc - clamp(-(lane as i64), 1, onc)
+        };
+        fx(-half + width.saturating_mul(clamp(index, 0, 512)) + width / 2)
+    }
+}
+

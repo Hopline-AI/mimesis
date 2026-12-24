@@ -3,12 +3,16 @@
 
 //! Track files (specs/0009-assets-schema.md, "Track file"): `parse` reads one into a `TrackDef`, collecting every
 //! syntax-level diagnostic, and `write` prints a `TrackDef` as canonical text, which `parse` reads back unchanged.
+//! `build` samples a `TrackDef` into a `Track`, one `Sample` per metre, and checks its geometry; the `Track`'s
+//! queries read it.
 
 #![targets("x86_64-linux")]
 
 mod def;
 mod lex;
 mod parse;
+mod sample;
+mod validate;
 mod write;
 
 pub use def::{
@@ -16,7 +20,11 @@ pub use def::{
     Segment, Side, Span, Start, Surface, SurfaceSpan, TrackDef, Traffic, Trigger, TriggerKind,
 };
 pub use parse::parse;
+pub use sample::{MAX_LENGTH_M, Sample, SampleLerp, StartPose, Track, TrafficSpan, build};
+pub use validate::validate;
 pub use write::write;
 
+#[cfg(test)]
+mod sample_tests;
 #[cfg(test)]
 mod tests;

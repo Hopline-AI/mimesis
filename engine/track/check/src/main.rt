@@ -1,13 +1,22 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Reads a `.track` file on stdin. Exits 0 after printing its canonical text, 1 after printing its diagnostics as
-//! JSON lines, and 3 on an IO error.
+//! Reads a `.track` file on stdin, parses it and samples it. Exits 0 after printing its canonical text, 1 after
+//! printing its diagnostics as JSON lines, and 3 on an IO error.
 
 use std::io::{self, Read, Write};
 
-// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls, `parse`, `write`
-// and `write_json`, are proved.
+/// The diagnostics as JSON lines.
+fn lines(diags: &Vec<diag::Diagnostic>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for d in diags.iter() {
+        diag::write_json(d, &mut out);
+    }
+    out
+}
+
+// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls, `parse`, `build`,
+// `write` and `write_json`, are proved.
 #[unconfined]
 fn main() -> u8 {
     let mut text = Vec::new();
@@ -15,14 +24,11 @@ fn main() -> u8 {
         return 3;
     }
     let (out, code) = match track::parse(text.as_slice()) {
-        Ok(def) => (track::write(&def), 0),
-        Err(diags) => {
-            let mut out = Vec::new();
-            for d in diags.iter() {
-                diag::write_json(d, &mut out);
-            }
-            (out, 1)
-        }
+        Ok(def) => match track::build(&def) {
+            Ok(_) => (track::write(&def), 0),
+            Err(diags) => (lines(&diags), 1),
+        },
+        Err(diags) => (lines(&diags), 1),
     };
     if io::stdout().write_all(out.as_slice()).is_err() {
         return 3;
