@@ -10,7 +10,11 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 rattle_library(
     name = "engine_lanes",
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "@rattle//library/std",
+    ],
 )
 
 alias(

@@ -1,0 +1,171 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Column-major 4×4 matrices over column vectors, in the SDL_GPU convention: right-handed, depth 0 to 1, NDC y up
+//! (specs/0004-math.md). Scalars are lanes of a `Quad`, so no plain float operator appears; constants sit in arrays
+//! of their own.
+
+use crate::convert::quad_from_fx;
+use crate::{Floats, Quad, Vec3x8};
+
+#[derive(Clone, Copy)]
+pub struct Mat4 {
+    pub cols: [Quad; 4],
+}
+
+/// The sum of lanes 0 to 2, in every lane.
+#[inline(always)]
+fn sum3(v: Quad) -> Quad {
+    v.spread(0) + v.spread(1) + v.spread(2)
+}
+
+/// Lanes 0 to 2 scaled to unit length.
+#[inline(always)]
+fn normalize3(v: Quad) -> Quad {
+    v / sum3(v * v).sqrt()
+}
+
+/// The cross product of lanes 0 to 2; lane 3 is 0 when theirs are finite.
+#[inline(always)]
+fn cross3(a: Quad, b: Quad) -> Quad {
+    let a_yzx = Quad::from_array([a.get(1), a.get(2), a.get(0), a.get(3)]);
+    let a_zxy = Quad::from_array([a.get(2), a.get(0), a.get(1), a.get(3)]);
+    let b_yzx = Quad::from_array([b.get(1), b.get(2), b.get(0), b.get(3)]);
+    let b_zxy = Quad::from_array([b.get(2), b.get(0), b.get(1), b.get(3)]);
+    a_yzx * b_zxy - a_zxy * b_yzx
+}
+
+/// Lanes 0 to 2 of `v`, then `w`.
+#[inline(always)]
+fn point(v: [f32; 3], w: f32) -> Quad {
+    Quad::from_array([v[0], v[1], v[2], w])
+}
+
+impl Mat4 {
+    #[inline(always)]
+    pub fn identity() -> Mat4 {
+        Mat4 {
+            cols: [
+                Quad::from_array([1.0, 0.0, 0.0, 0.0]),
+                Quad::from_array([0.0, 1.0, 0.0, 0.0]),
+                Quad::from_array([0.0, 0.0, 1.0, 0.0]),
+                Quad::from_array([0.0, 0.0, 0.0, 1.0]),
+            ],
+        }
+    }
+
+    /// `self · o`: column j is `self` applied to column j of `o`.
+    #[inline(always)]
+    pub fn mul(&self, o: &Mat4) -> Mat4 {
+        let mut cols = self.cols;
+        for j in 0..4 {
+            let c = o.cols[j];
+            let sum = self.cols[0] * c.spread(0);
+            let sum = self.cols[1].mul_add(c.spread(1), sum);
+            let sum = self.cols[2].mul_add(c.spread(2), sum);
+            cols[j] = self.cols[3].mul_add(c.spread(3), sum);
+        }
+        Mat4 { cols }
+    }
+
+    /// A fixed-point matrix, column for column.
+    #[inline(always)]
+    pub fn from_fixed(m: &fixed_geom::Mat4) -> Mat4 {
+        Mat4 {
+            cols: [
+                quad_from_fx(m.cols[0]),
+                quad_from_fx(m.cols[1]),
+                quad_from_fx(m.cols[2]),
+                quad_from_fx(m.cols[3]),
+            ],
+        }
+    }
+
+    /// The perspective projection. `cot_half_fovy` comes from fixed-point trigonometry, so none is done here.
+    #[inline(always)]
+    pub fn perspective(cot_half_fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+        // Lanes: cot / aspect, far / (near - far), near · far / (near - far), and 0 / 1.
+        let numerator = Quad::from_array([cot_half_fovy, far, far, 0.0]);
+        let factor = Quad::from_array([1.0, 1.0, near, 0.0]);
+        let minuend = Quad::from_array([aspect, near, near, 1.0]);
+        let subtrahend = Quad::from_array([0.0, far, far, 0.0]);
+        let q = numerator * factor / (minuend - subtrahend);
+        Mat4 {
+            cols: [
+                Quad::from_array([q.get(0), 0.0, 0.0, 0.0]),
+                Quad::from_array([0.0, cot_half_fovy, 0.0, 0.0]),
+                Quad::from_array([0.0, 0.0, q.get(1), -1.0]),
+                Quad::from_array([0.0, 0.0, q.get(2), 0.0]),
+            ],
+        }
+    }
+
+    /// The orthographic projection of the box from (left, bottom, -near) to (right, top, -far).
+    #[inline(always)]
+    pub fn orthographic(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+        let lo = Quad::from_array([left, bottom, near, 0.0]);
+        let hi = Quad::from_array([right, top, far, 0.0]);
+        let ones = Quad::all(1.0);
+        let inverse = ones / (lo - hi);
+        // 2 / (right - left), 2 / (top - bottom), 1 / (near - far).
+        let signs = Quad::from_array([-2.0, -2.0, 1.0, 0.0]);
+        let scale = signs * inverse;
+        // (left + right) / (left - right), (bottom + top) / (bottom - top), near / (near - far).
+        let ends = Quad::from_array([right, top, 0.0, 0.0]);
+        let offset = (lo + ends) * inverse;
+        Mat4 {
+            cols: [
+                Quad::from_array([scale.get(0), 0.0, 0.0, 0.0]),
+                Quad::from_array([0.0, scale.get(1), 0.0, 0.0]),
+                Quad::from_array([0.0, 0.0, scale.get(2), 0.0]),
+                Quad::from_array([offset.get(0), offset.get(1), offset.get(2), 1.0]),
+            ],
+        }
+    }
+
+    /// The view from `eye` towards `target`, with `up` roughly up.
+    #[inline(always)]
+    pub fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
+        let e = point(eye, 0.0);
+        let aim = point(target, 0.0);
+        let forward = normalize3(aim - e);
+        let side = normalize3(cross3(forward, point(up, 0.0)));
+        let above = cross3(side, forward);
+        let back = -forward;
+        let (ds, da, db) = (sum3(side * e), sum3(above * e), sum3(back * e));
+        let moved = -Quad::from_array([ds.get(0), da.get(0), db.get(0), -1.0]);
+        Mat4 {
+            cols: [
+                Quad::from_array([side.get(0), above.get(0), back.get(0), 0.0]),
+                Quad::from_array([side.get(1), above.get(1), back.get(1), 0.0]),
+                Quad::from_array([side.get(2), above.get(2), back.get(2), 0.0]),
+                moved,
+            ],
+        }
+    }
+
+    /// Eight points `(x, y, z, 1)` to clip space: clip x, y and z, and w.
+    #[inline(always)]
+    pub fn transform_points(&self, p: &Vec3x8) -> (Vec3x8, Floats) {
+        let mut rows = [p.x; 4];
+        for row in 0..4 {
+            let sum = Floats::all(self.cols[3].get(row));
+            let sum = p.x.mul_add(Floats::all(self.cols[0].get(row)), sum);
+            let sum = p.y.mul_add(Floats::all(self.cols[1].get(row)), sum);
+            rows[row] = p.z.mul_add(Floats::all(self.cols[2].get(row)), sum);
+        }
+        (Vec3x8 { x: rows[0], y: rows[1], z: rows[2] }, rows[3])
+    }
+
+    /// The sixteen entries, column by column, as a GPU uniform takes them.
+    #[inline(always)]
+    pub fn to_array(&self) -> [f32; 16] {
+        let mut out = [self.cols[0].get(0); 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                out[4 * col + row] = self.cols[col].get(row);
+            }
+        }
+        out
+    }
+}

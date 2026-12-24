@@ -3,9 +3,12 @@
 
 // Lane semantics on random data. Expected values are worked out on integers alone, so these tests keep the crate's
 // rule too: floats are compared by their bits, ordered by `key`, and the arithmetic cases use small integers whose
-// float results are exact.
+// float results are exact. Matrices are checked against f64 results from tests/gen_ref.py, in lanes.
 
-use crate::{Flags, Floats, Quad, QuadFlags};
+use crate::{Flags, Floats, Mat4, Quad, QuadFlags, Vec3x8, floats_from_fx};
+use fixed::{Fx, Vec4};
+
+mod mat_ref;
 
 /// xorshift32.
 #[derive(Drop)]
@@ -313,5 +316,272 @@ fn quad_arithmetic_on_exact_integers() {
             assert!(bits(quotient.get(i)) == bits(float_of(ai)));
             assert!(bits((-y).get(i)) == bits(float_of(bi)) ^ 0x8000_0000);
         }
+    }
+}
+
+// ---- Vec3x8
+
+/// A nonzero integer from -100 to 100, so that no product is a signed zero.
+#[partial]
+fn nonzero(draw: &mut Draw) -> i8 {
+    let n = draw.small();
+    if n == 0 { 1 } else { n }
+}
+
+/// The bits of an integer's float, for one that fits an `i16`, as every sum here does; else a NaN's, which no lane
+/// here holds, so the comparison fails.
+#[partial]
+fn exact(n: i64) -> u32 {
+    if n < -32768 || n > 32767 { 0x7fc0_0000 } else { bits(float_of(n as i16)) }
+}
+
+#[test]
+#[partial]
+fn vec3x8_load_and_store() {
+    let mut draw = Draw { state: 9 };
+    for _ in 0..ROUNDS {
+        let mut lists = [[f32::from_bits(0); 16]; 3];
+        for axis in 0..3 {
+            for i in 0..16 {
+                lists[axis][i] = draw.float();
+            }
+        }
+        let start = draw.below(9);
+        let v = Vec3x8::load(&lists[0], &lists[1], &lists[2], start);
+        let at = draw.below(9);
+        let (mut xs, mut ys, mut zs) = ([f32::from_bits(0); 16], [f32::from_bits(0); 16], [f32::from_bits(0); 16]);
+        v.store(&mut xs, &mut ys, &mut zs, at);
+        for i in 0..16 {
+            let stored = at <= i && i < at + 8;
+            let from = if stored { start + i - at } else { 0 };
+            let want = |axis: usize| if stored { bits(lists[axis][from]) } else { 0 };
+            assert!(bits(xs[i]) == want(0) && bits(ys[i]) == want(1) && bits(zs[i]) == want(2));
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn vec3x8_arithmetic() {
+    let mut draw = Draw { state: 10 };
+    for _ in 0..ROUNDS {
+        // u's axes, then w's.
+        let mut ints = [[0i8; 8]; 6];
+        let mut floats = [[f32::from_bits(0); 8]; 6];
+        for k in 0..6 {
+            for i in 0..8 {
+                ints[k][i] = nonzero(&mut draw);
+                floats[k][i] = float_of(ints[k][i] as i16);
+            }
+        }
+        let u = Vec3x8 {
+            x: Floats::from_array(floats[0]),
+            y: Floats::from_array(floats[1]),
+            z: Floats::from_array(floats[2]),
+        };
+        let w = Vec3x8 {
+            x: Floats::from_array(floats[3]),
+            y: Floats::from_array(floats[4]),
+            z: Floats::from_array(floats[5]),
+        };
+        let flags = u.x.below(w.x);
+        let (sum, difference, crossed, dotted) = (u + w, u - w, u.cross(w), u.dot(w));
+        let (scaled, fused, picked) = (u.scale(w.x), u.mul_add(w.x, w), Vec3x8::select(flags, u, w));
+        for i in 0..8 {
+            let (ux, uy, uz) = (ints[0][i] as i32, ints[1][i] as i32, ints[2][i] as i32);
+            let (wx, wy, wz) = (ints[3][i] as i32, ints[4][i] as i32, ints[5][i] as i32);
+            // A product of two `i8` fits an `i32`; sums and differences of products are taken in `i64`.
+            let (yz, zy, zx, xz, xy, yx) = (uy * wz, uz * wy, uz * wx, ux * wz, ux * wy, uy * wx);
+            let (xx, yy, zz) = (ux * wx, uy * wy, uz * wz);
+            assert!(bits(sum.x.get(i)) == exact((ux + wx) as i64) && bits(sum.z.get(i)) == exact((uz + wz) as i64));
+            assert!(bits(difference.y.get(i)) == exact((uy - wy) as i64));
+            assert!(bits(crossed.x.get(i)) == exact(yz as i64 - zy as i64));
+            assert!(bits(crossed.y.get(i)) == exact(zx as i64 - xz as i64));
+            assert!(bits(crossed.z.get(i)) == exact(xy as i64 - yx as i64));
+            assert!(bits(dotted.get(i)) == exact(xx as i64 + yy as i64 + zz as i64));
+            assert!(bits(scaled.y.get(i)) == exact(yx as i64));
+            assert!(bits(fused.z.get(i)) == exact(zx as i64 + wz as i64));
+            let pick = if ux < wx { [ux, uy, uz] } else { [wx, wy, wz] };
+            assert!(bits(picked.x.get(i)) == exact(pick[0] as i64) && bits(picked.z.get(i)) == exact(pick[2] as i64));
+        }
+    }
+}
+
+// ---- Mat4, against f64 results (tests/gen_ref.py)
+
+/// The relative error allowed: every entry within this times the reference's largest.
+const TOLERANCE: f32 = 0.00001;
+
+/// Entry `at + k` of a reference table as a float, or past its end a NaN, which fails every comparison.
+#[partial]
+fn ref_float(table: &[u32], at: usize, k: usize) -> f32 {
+    match table.get(at.saturating_add(k)) {
+        Some(b) => f32::from_bits(*b),
+        None => f32::from_bits(0x7fc0_0000),
+    }
+}
+
+#[partial]
+fn ref_quad(table: &[u32], at: usize) -> Quad {
+    let entry = |k: usize| ref_float(table, at, k);
+    Quad::from_array([entry(0), entry(1), entry(2), entry(3)])
+}
+
+#[partial]
+fn ref_floats(table: &[u32], at: usize) -> Floats {
+    let mut list = [f32::from_bits(0); 8];
+    for i in 0..8 {
+        list[i] = ref_float(table, at, i);
+    }
+    Floats::from_array(list)
+}
+
+#[partial]
+fn ref_mat(table: &[u32], at: usize) -> Mat4 {
+    Mat4 {
+        cols: [
+            ref_quad(table, at),
+            ref_quad(table, at.saturating_add(4)),
+            ref_quad(table, at.saturating_add(8)),
+            ref_quad(table, at.saturating_add(12)),
+        ],
+    }
+}
+
+#[partial]
+fn ref_point(table: &[u32], at: usize) -> [f32; 3] {
+    [ref_float(table, at, 0), ref_float(table, at, 1), ref_float(table, at, 2)]
+}
+
+/// Within `TOLERANCE`, normwise. A NaN fails, since it is never below the bound.
+#[partial]
+fn close(got: &Mat4, want: &Mat4) -> bool {
+    let mut size = Quad::all(0.0);
+    for c in 0..4 {
+        size = size.max(want.cols[c]).max(-want.cols[c]);
+    }
+    let bound = size.most() * Quad::all(TOLERANCE);
+    let mut within = QuadFlags::all(true);
+    for c in 0..4 {
+        let miss = got.cols[c] - want.cols[c];
+        within = within & miss.max(-miss).below(bound);
+    }
+    !(!within).any()
+}
+
+#[test]
+#[partial]
+fn mat4_mul_matches_f64() {
+    let table = &mat_ref::MUL;
+    for case in 0..mat_ref::MUL_CASES {
+        let at = 48 * case;
+        let got = ref_mat(table, at).mul(&ref_mat(table, at + 16));
+        assert!(close(&got, &ref_mat(table, at + 32)));
+    }
+}
+
+#[test]
+#[partial]
+fn mat4_identity_and_to_array() {
+    let m = ref_mat(&mat_ref::MUL, 0);
+    let (left, right) = (Mat4::identity().mul(&m).to_array(), m.mul(&Mat4::identity()).to_array());
+    for i in 0..16 {
+        assert!(bits(left[i]) == mat_ref::MUL[i] && bits(right[i]) == mat_ref::MUL[i]);
+    }
+}
+
+#[test]
+#[partial]
+fn mat4_transform_points_matches_f64() {
+    let table = &mat_ref::TRANSFORM;
+    for case in 0..mat_ref::TRANSFORM_CASES {
+        let at = 72 * case;
+        let (x, y, z) = (ref_floats(table, at + 16), ref_floats(table, at + 24), ref_floats(table, at + 32));
+        let points = Vec3x8 { x, y, z };
+        let (clip, w) = ref_mat(table, at).transform_points(&points);
+        let got = [clip.x, clip.y, clip.z, w];
+        let want = [
+            ref_floats(table, at + 40),
+            ref_floats(table, at + 48),
+            ref_floats(table, at + 56),
+            ref_floats(table, at + 64),
+        ];
+        // Each point is its own vector: its four values within TOLERANCE of its largest.
+        let mut size = Floats::all(0.0);
+        for k in 0..4 {
+            size = size.max(want[k]).max(-want[k]);
+        }
+        let bound = size * Floats::all(TOLERANCE);
+        let mut within = Flags::all(true);
+        for k in 0..4 {
+            let miss = got[k] - want[k];
+            within = within & miss.max(-miss).below(bound);
+        }
+        assert!(!(!within).any());
+    }
+}
+
+#[test]
+#[partial]
+fn mat4_perspective_matches_f64() {
+    let table = &mat_ref::PERSPECTIVE;
+    for case in 0..mat_ref::PERSPECTIVE_CASES {
+        let at = 20 * case;
+        let (cot, aspect) = (ref_float(table, at, 0), ref_float(table, at, 1));
+        let (near, far) = (ref_float(table, at, 2), ref_float(table, at, 3));
+        assert!(close(&Mat4::perspective(cot, aspect, near, far), &ref_mat(table, at + 4)));
+    }
+}
+
+#[test]
+#[partial]
+fn mat4_orthographic_matches_f64() {
+    let table = &mat_ref::ORTHO;
+    for case in 0..mat_ref::ORTHO_CASES {
+        let at = 22 * case;
+        let (low, high) = (ref_point(table, at), ref_point(table, at + 3));
+        // The table holds left, right, bottom, top, near, far.
+        let got = Mat4::orthographic(low[0], low[1], low[2], high[0], high[1], high[2]);
+        assert!(close(&got, &ref_mat(table, at + 6)));
+    }
+}
+
+#[test]
+#[partial]
+fn mat4_look_at_matches_f64() {
+    let table = &mat_ref::LOOK_AT;
+    for case in 0..mat_ref::LOOK_AT_CASES {
+        let at = 25 * case;
+        let got = Mat4::look_at(ref_point(table, at), ref_point(table, at + 3), ref_point(table, at + 6));
+        assert!(close(&got, &ref_mat(table, at + 9)));
+    }
+}
+
+// ---- Fixed point to floats
+
+#[partial]
+fn fx_at(i: usize) -> Fx {
+    Fx { raw: match mat_ref::FX_RAW.get(i) { Some(raw) => *raw, None => 0 } }
+}
+
+#[partial]
+fn fx_column(at: usize) -> Vec4 {
+    let (x, y) = (fx_at(at), fx_at(at.saturating_add(1)));
+    Vec4 { x, y, z: fx_at(at.saturating_add(2)), w: fx_at(at.saturating_add(3)) }
+}
+
+#[test]
+#[partial]
+fn floats_from_fx_is_raw_over_65536() {
+    for chunk in 0..8 {
+        let got = floats_from_fx(&mat_ref::FX_RAW, 8 * chunk);
+        for i in 0..8 {
+            assert!(bits(got.get(i)) == mat_ref::FX_BITS[8 * chunk + i]);
+        }
+    }
+    let m = fixed_geom::Mat4 { cols: [fx_column(0), fx_column(4), fx_column(8), fx_column(12)] };
+    let got = Mat4::from_fixed(&m).to_array();
+    for i in 0..16 {
+        assert!(bits(got[i]) == mat_ref::FX_BITS[i]);
     }
 }

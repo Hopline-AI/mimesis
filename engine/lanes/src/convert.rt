@@ -1,0 +1,29 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The one-way boundary from the simulation's fixed point to the renderer's floats (extract, specs/0002): each raw
+//! Q16.16 value cast to the nearest float, then scaled by 2^-16, which is exact.
+
+use crate::{Floats, Quad};
+use core::simd::prelude::*;
+
+/// 2^-16, one raw unit of `Fx`.
+const FX_UNIT: f32 = 0.0000152587890625;
+
+/// Eight raw `Fx` values from `start` as floats.
+#[inline(always)]
+pub fn floats_from_fx(raw: &[i32], start: usize) -> Floats
+    requires { start + 8 ≤ length raw.now }
+{
+    let ints = i32x8::from_slice(raw.split_at(start).1);
+    let floats: f32x8 = ints.cast();
+    Floats(floats) * Floats::all(FX_UNIT)
+}
+
+/// A fixed-point `Vec4`, such as a matrix column, as four floats.
+#[inline(always)]
+pub fn quad_from_fx(v: fixed::Vec4) -> Quad {
+    let ints = i32x4::from_array([v.x.raw, v.y.raw, v.z.raw, v.w.raw]);
+    let floats: f32x4 = ints.cast();
+    Quad(floats) * Quad::all(FX_UNIT)
+}
