@@ -1,0 +1,5 @@
+mimesis-track 1
+track "Bad"
+start 0 0 0 heading 0
+segment straight 1600
+close auto

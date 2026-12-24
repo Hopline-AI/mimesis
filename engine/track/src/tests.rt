@@ -4,7 +4,7 @@
 //! Diagnostics with their positions and fixes, and `parse(write(d)) == Ok(d)` for random valid defs. The files in
 //! testdata/ are checked by //engine/track:fixtures.
 
-use diag::{Change, Diagnostic};
+use diag::{Change, Diagnostic, Edit};
 use fixed::Fx;
 
 use crate::lex::distance;
@@ -108,7 +108,7 @@ fn checks_ranges_singletons_and_the_whole_file() {
     let d = errors("segment straight 4.99\nsegment straight 2000.00002\nsegment curve left radius 24.99 angle 9\nsegment curve left radius 25 angle 270.0001\nsegment curve left radius 25 angle 9 bank 12.5\nwidth 5.9\nlanes 0 1\nlanes 1 3\nseed 2\nseed 3\nlaps 4\nsegment straight 5\n");
     // One diagnostic per line: the repeated `lanes` is reported, not its out-of-range value.
     assert!(d.len() == 10);
-    assert!(is(&d[0], b"TRK006", 4, 18) && is(&d[1], b"TRK006", 5, 18) && is(&d[2], b"TRK006", 6, 27));
+    assert!(is(&d[0], b"TRK006", 4, 18) && is(&d[1], b"TRK006", 5, 18) && is(&d[2], b"TRK011", 6, 27));
     assert!(is(&d[3], b"TRK006", 7, 36) && is(&d[4], b"TRK006", 8, 43) && is(&d[5], b"TRK006", 9, 7));
     assert!(is(&d[6], b"TRK006", 10, 7) && is(&d[7], b"TRK005", 11, 1));
     assert!(is(&d[8], b"TRK005", 13, 1) && d[8].message.as_bytes() == b"`seed` is given twice; the first is on line 12");
@@ -124,7 +124,13 @@ fn checks_ranges_singletons_and_the_whole_file() {
     // The limits themselves are allowed, and the values just past them are not.
     assert!(errors("segment straight 5\nsegment straight 2000\nwidth 6 shoulder 0\nlanes 3 0\nsegment curve left radius 25 angle 1 bank -12\nsegment curve right radius 25 angle 270 bank 12\n").len() == 0);
     let d = errors("segment straight 5\nsegment curve left radius 24.99999 angle 9\n");
-    assert!(d.len() == 1 && is(&d[0], b"TRK006", 5, 27));
+    assert!(d.len() == 1 && is(&d[0], b"TRK011", 5, 27));
+    assert!(d[0].message.as_bytes() == b"curve radius 24.99999 m is below the 25 m minimum");
+    assert!(d[0].fix.as_bytes() == b"raise the radius to at least 25" && d[0].edits.len() == 1);
+    match d[0].edits.get(0) {
+        Some(Edit { line: 5, change: Change::Replace(r), .. }) => assert!(r.as_bytes() == b"segment curve left radius 25 angle 9"),
+        _ => panic!(),
+    }
     let d = errors("laps 0\nsegment straight 5\nclose auto\n");
     assert!(d.len() == 1 && is(&d[0], b"TRK006", 4, 6));
 }

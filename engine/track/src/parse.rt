@@ -40,6 +40,7 @@ enum Code {
     Missing,
     Twice,
     Range,
+    Radius,
     LapsWithoutClose,
 }
 
@@ -52,6 +53,7 @@ fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> 
         Code::Missing => *b"TRK003",
         Code::Twice => *b"TRK005",
         Code::Range => *b"TRK006",
+        Code::Radius => *b"TRK011",
         Code::LapsWithoutClose => *b"TRK022",
     };
     Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
@@ -171,6 +173,36 @@ impl<'a> Line<'a> {
         if let (Some(before), Some(after)) = (self.text.get(..tok.start), self.text.get(tok.end..)) {
             fixed_line.extend_from_slice(before);
             fixed_line.extend_from_slice(suggestion);
+            fixed_line.extend_from_slice(after);
+            if let Ok(replacement) = String::from_utf8(fixed_line) {
+                d.edits.push(Edit { file: String::new(), line: self.number, change: Change::Replace(replacement) });
+            }
+        }
+        d
+    }
+
+    /// TRK011 for a curve radius below 25 m, the token just read, with radius 25 as the fix and, when the line is
+    /// UTF-8, as an edit (specs/0010-agent-interface.md's example).
+    #[total]
+    fn tight(&self) -> Diagnostic {
+        let (start, end) = match if self.next >= 1 { self.toks.get(self.next - 1) } else { None } {
+            Some(span) => *span,
+            None => (0, 0),
+        };
+        let written = match self.text.get(start..end) {
+            Some(t) => t,
+            None => b"",
+        };
+        let mut d = self.error(
+            Code::Radius,
+            one_based(start),
+            text(&[b"curve radius ", written, b" m is below the 25 m minimum"]),
+            text(&[b"raise the radius to at least 25"]),
+        );
+        let mut fixed_line = Vec::new();
+        if let (Some(before), Some(after)) = (self.text.get(..start), self.text.get(end..)) {
+            fixed_line.extend_from_slice(before);
+            fixed_line.extend_from_slice(b"25");
             fixed_line.extend_from_slice(after);
             if let Ok(replacement) = String::from_utf8(fixed_line) {
                 d.edits.push(Edit { file: String::new(), line: self.number, change: Change::Replace(replacement) });
@@ -568,8 +600,10 @@ fn segment(line: &mut Line) -> Result<Segment, Diagnostic> {
         1 => {
             let right = line.word(&TURNS, b"left or right")? == 1;
             line.keyword(b"radius", b"`radius`")?;
-            let (radius, r_at) = line.number(b"a radius")?;
-            line.within(radius, r_at, 1638400, 2147483647, b"the radius", b"at least 25")?;
+            let (radius, _) = line.number(b"a radius")?;
+            if radius.raw < 1638400 {
+                return Err(line.tight());
+            }
             line.keyword(b"angle", b"`angle`")?;
             let (angle, a_at) = line.number(b"an angle in degrees")?;
             line.within(angle, a_at, 65536, 17694720, b"the angle", b"1 to 270")?;

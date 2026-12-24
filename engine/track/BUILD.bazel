@@ -1,7 +1,8 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# Track files: the .track parser and its canonical writer (specs/0009-assets-schema.md, "Track file").
+# Track files: the .track parser, its canonical writer, the sampler and the geometric checks
+# (specs/0009-assets-schema.md, "Track file").
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -22,8 +23,8 @@ rattle_test(
     crate = ":track",
 )
 
-# check/ prints a file's canonical text or its diagnostics: the example must match its canonical form, and each
-# file in testdata/bad/ must fail with the code its name starts with.
+# check/ prints a file's canonical text or its diagnostics: the example must build and match its canonical form, and
+# each file in testdata/bad/ must fail with the code its name starts with.
 sh_test(
     name = "fixtures",
     size = "small",
@@ -37,6 +38,14 @@ sh_test(
 
 test_suite(
     name = "parse_tests",
+    tests = [
+        ":fixtures",
+        ":unit",
+    ],
+)
+
+test_suite(
+    name = "tests",
     tests = [
         ":fixtures",
         ":unit",

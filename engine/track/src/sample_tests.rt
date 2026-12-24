@@ -1,0 +1,351 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The sampler and its queries, on the spec's example and on a 300 m circle. testdata/bad/ has a failing file for
+//! each geometric code, checked by //engine/track:fixtures.
+
+use diag::Diagnostic;
+use fixed::{Fx, Vec3};
+
+use crate::def::{Barrier, Surface};
+use crate::sample::{closure, walk};
+use crate::{Sample, Track, TrackDef, build, parse};
+
+/// specs/0009-assets-schema.md's example, as testdata/coast_loop.track has it.
+const COAST: &str = "mimesis-track 1
+track \"Harbour Loop\"
+seed 7
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 300
+segment curve right radius 90 angle 60 bank 4
+segment hill rise 8 length 120
+segment curve left radius 60 angle 40
+segment curve right radius 32 angle 160          # lighthouse hairpin
+segment straight 620                             # harbour straight
+segment curve right radius 70 angle 100 bank 5
+segment straight 116
+segment curve right radius 50 angle 80
+segment hill rise -8 length 161
+close auto
+feature cliffs side left from 0 to 550
+feature lighthouse at 600 side left
+feature sea side right from 646 to 1265
+feature lamps every 40 side right
+feature tunnel from 1390 to 1500
+traffic density 0.6
+checkpoint at 600
+checkpoint at 1200
+";
+
+const CIRCLE: &str = "mimesis-track 1
+track \"Circle\"
+start 0 0 0 heading 0
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+close auto
+";
+
+const M: i32 = 65536;
+
+#[partial]
+fn def_of(text: &str) -> TrackDef {
+    match parse(text.as_bytes()) {
+        Ok(d) => d,
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+fn track_of(text: &str) -> Track {
+    match build(&def_of(text)) {
+        Ok(t) => t,
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+fn errors_of(text: &str) -> Vec<Diagnostic> {
+    match build(&def_of(text)) {
+        Ok(_) => Vec::new(),
+        Err(d) => d,
+    }
+}
+
+#[partial]
+fn within(x: Fx, lo: i32, hi: i32) -> bool {
+    lo <= x.raw && x.raw <= hi
+}
+
+#[partial]
+fn same(a: Vec3, b: Vec3) -> bool {
+    a.x.raw == b.x.raw && a.y.raw == b.y.raw && a.z.raw == b.z.raw
+}
+
+#[partial]
+fn sample(t: &Track, i: usize) -> Sample {
+    match t.samples.get(i) {
+        Some(x) => *x,
+        None => panic!(),
+    }
+}
+
+#[partial]
+fn checkpoint(t: &Track, k: usize) -> i32 {
+    match t.checkpoints.get(k) {
+        Some(c) => c.raw,
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn the_example_closes_within_0_4_m_and_is_1734_m_long() {
+    let d = def_of(COAST);
+    let w = match walk(&d) {
+        Ok(w) => w,
+        Err(_) => panic!(),
+    };
+    let (gap, dh) = closure(&w, &d);
+    // 0.4 m, and 1° of heading in 2^32 per turn.
+    assert!(gap < 26214 && -11930464 < dh && dh < 11930464);
+    let t = track_of(COAST);
+    assert!(t.looped && t.laps == 3 && t.lanes_fwd == 1 && t.lanes_onc == 1);
+    assert!(within(t.length, 1732 * M, 1736 * M));
+    assert!(t.samples.len() == 1735);
+    assert!(t.checkpoints.len() == 2 && checkpoint(&t, 0) == 600 * M && checkpoint(&t, 1) == 1200 * M);
+}
+
+#[test]
+#[partial]
+fn a_300_m_circle_closes_within_0_05_m_with_curvature_within_1_percent() {
+    let d = def_of(CIRCLE);
+    let w = match walk(&d) {
+        Ok(w) => w,
+        Err(_) => panic!(),
+    };
+    let (gap, _) = closure(&w, &d);
+    assert!(gap <= 3276);
+    let t = track_of(CIRCLE);
+    // 1/300 m is 218.45 raw; 1 % either side.
+    for s in t.samples.iter() {
+        assert!(within(s.curvature, 217, 220));
+    }
+    assert!(within(t.length, 1884 * M, 1886 * M));
+    // Default checkpoints: the three segment starts, each at least 200 m after the last.
+    assert!(t.checkpoints.len() == 3);
+}
+
+#[test]
+#[partial]
+fn queries_on_the_first_straight() {
+    let t = track_of(COAST);
+    let ten = Fx { raw: 10 * M };
+    // Heading 0 runs along −z, so the right is +x.
+    let p = t.sample_at(ten);
+    assert!(p.pos.x.raw == 0 && p.pos.y.raw == 0 && p.pos.z.raw == -10 * M);
+    assert!(p.tangent.z.raw == -M && p.right.x.raw == M && p.curvature.raw == 0);
+    assert!(same(t.to_world(ten, Fx { raw: 2 * M }, Fx { raw: 0 }), Vec3 { x: Fx { raw: 2 * M }, y: Fx { raw: 0 }, z: Fx { raw: -10 * M } }));
+    assert!(t.to_world(ten, Fx { raw: 0 }, Fx { raw: 98304 }).y.raw == 98304);
+    // Halfway between samples is halfway between them.
+    assert!(t.sample_at(Fx { raw: 10 * M + 32768 }).pos.z.raw == -10 * M - 32768);
+    // A point 1 m right of s = 20.25 projects back there.
+    let (s, d, i) = t.project(Vec3 { x: Fx { raw: M }, y: Fx { raw: 0 }, z: Fx { raw: -20 * M - 16384 } }, 20);
+    assert!(s.raw == 20 * M + 16384 && d.raw == M && i == 20);
+}
+
+#[test]
+#[partial]
+fn a_loop_wraps_and_measures_the_short_way_round() {
+    let t = track_of(COAST);
+    let l = t.length.raw;
+    assert!(same(t.sample_at(Fx { raw: l.wrapping_add(10 * M) }).pos, t.sample_at(Fx { raw: 10 * M }).pos));
+    assert!(same(t.sample_at(Fx { raw: -5 * M }).pos, t.sample_at(Fx { raw: l.wrapping_sub(5 * M) }).pos));
+    assert!(t.wrap_delta(Fx { raw: 10 * M }, Fx { raw: l.wrapping_sub(10 * M) }).raw == -20 * M);
+    assert!(t.wrap_delta(Fx { raw: 10 * M }, Fx { raw: 30 * M }).raw == 20 * M);
+}
+
+#[test]
+#[partial]
+fn a_point_to_point_track_clamps() {
+    let t = track_of("mimesis-track 1\ntrack \"Line\"\nstart 0 0 0 heading 90\nsegment straight 1600\n");
+    assert!(!t.looped && t.samples.len() == 1601 && t.length.raw == 1600 * M);
+    // Heading 90 runs along +x.
+    assert!(t.sample_at(Fx { raw: -5 * M }).pos.x.raw == 0);
+    assert!(t.sample_at(Fx { raw: 1700 * M }).pos.x.raw == 1600 * M);
+    assert!(t.wrap_delta(Fx { raw: 10 * M }, Fx { raw: 1590 * M }).raw == 1580 * M);
+}
+
+#[test]
+#[partial]
+fn lanes_count_out_from_the_middle() {
+    let t = track_of(COAST);
+    // 9 m, one lane each way: 4.5 m lanes.
+    assert!(t.lane_center(0).raw == 147456 && t.lane_center(-1).raw == -147456);
+    // A lane that doesn't exist is the nearest that does.
+    assert!(t.lane_center(5).raw == 147456 && t.lane_center(-3).raw == -147456);
+    let t = track_of("mimesis-track 1\ntrack \"Wide\"\nwidth 12\nlanes 2 1\nstart 0 0 0 heading 0\nsegment straight 1600\n");
+    assert!(t.lane_center(-1).raw == -4 * M && t.lane_center(0).raw == 0 && t.lane_center(1).raw == 4 * M);
+}
+
+#[test]
+#[partial]
+fn features_set_barriers_and_zones() {
+    let t = track_of(COAST);
+    // Cliffs on the left from 0 to 550, lamps along the whole right.
+    let a = sample(&t, 100);
+    assert!(a.barrier_l == Barrier::Wall && a.barrier_r == Barrier::Guardrail && a.zone == 64 + 8);
+    // The lighthouse at 600 marks its own metre.
+    assert!(sample(&t, 600).zone == 4 + 8 && sample(&t, 601).zone == 8);
+    // The sea on the right from 646 to 1265.
+    let b = sample(&t, 700);
+    assert!(b.barrier_l == Barrier::Guardrail && b.barrier_r == Barrier::Sea && b.zone == 128 + 8);
+    // The tunnel walls both sides.
+    let c = sample(&t, 1400);
+    assert!(c.barrier_l == Barrier::Wall && c.barrier_r == Barrier::Wall && c.zone == 1 + 8);
+    assert!(c.surface == Surface::Asphalt && c.half_width.raw == 294912 && c.shoulder.raw == 98304);
+    // One traffic span over the whole loop, half of it oncoming.
+    assert!(t.traffic.len() == 1);
+    match t.traffic.get(0) {
+        Some(x) => assert!(x.from.raw == 0 && x.to.raw == t.length.raw && (x.density.raw == 39321 || x.density.raw == 39322) && x.oncoming.raw == 32768),
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn curves_bank_into_the_turn_and_hills_climb() {
+    let t = track_of(COAST);
+    // 40 m into the first curve, a right turn banked 4°: the right side is lower.
+    let s = Fx { raw: 340 * M };
+    assert!(t.surface_height(s, Fx { raw: 3 * M }).raw < t.surface_height(s, Fx { raw: -3 * M }).raw);
+    assert!(t.sample_at(s).curvature.raw == 728);
+    // Halfway up the hill, rise 8 over 120 m: a grade of 1.5 · 8/120 = 0.1.
+    assert!(within(t.sample_at(Fx { raw: 454 * M }).grade, 6300, 6800));
+    // The hairpin, radius 32.
+    assert!(t.sample_at(Fx { raw: 600 * M }).curvature.raw == 2048);
+}
+
+#[test]
+#[partial]
+fn a_track_that_leaves_the_world_is_out_of_range() {
+    let d = errors_of("mimesis-track 1\ntrack \"Far\"\nstart 16000 0 0 heading 90\nsegment straight 1600\n");
+    assert!(d.len() == 1);
+    match d.get(0) {
+        Some(x) => assert!(x.code.as_slice() == b"TRK006"),
+        None => panic!(),
+    }
+}
+
+#[partial]
+fn first_code(text: &str) -> [u8; 6] {
+    match errors_of(text).get(0) {
+        Some(d) => d.code,
+        None => *b"------",
+    }
+}
+
+#[test]
+#[partial]
+fn the_bank_ramps_in_and_left_curves_are_negative() {
+    let t = track_of(COAST);
+    // The first curve starts at 300 m and ramps its 4° over 20 m: 5 m in, a quarter of it; 20 m in, all of it.
+    let quarter = t.sample_at(Fx { raw: 305 * M }).bank.bam;
+    let full = t.sample_at(Fx { raw: 320 * M }).bank.bam;
+    assert!(quarter > 150 && quarter < 210 && full > 700 && full < 760);
+    // The left curve, radius 60, from 514.25 m.
+    assert!(t.sample_at(Fx { raw: 530 * M }).curvature.raw == -1092);
+}
+
+#[test]
+#[partial]
+fn hills_follow_a_smoothstep() {
+    let t = track_of(COAST);
+    // The hill runs from 394.25 to 514.25 m; at t ≈ 0.248, 3t² − 2t³ ≈ 0.154 of the 8 m rise.
+    assert!(within(t.sample_at(Fx { raw: 424 * M }).pos.y, 72000, 92000));
+    assert!(t.sample_at(Fx { raw: 520 * M }).pos.y.raw == 8 * M);
+}
+
+#[test]
+#[partial]
+fn the_loop_meets_its_start() {
+    let t = track_of(COAST);
+    // The last sample is at 1734 m, 0.375 m before the end, which the blend has moved onto the start.
+    let last = sample(&t, 1734).pos;
+    let dx = (last.x.raw as i64).wrapping_sub(t.start.pos.x.raw as i64);
+    let dz = (last.z.raw as i64).wrapping_sub(t.start.pos.z.raw as i64);
+    let sq = dx.wrapping_mul(dx).wrapping_add(dz.wrapping_mul(dz));
+    // Between 0.33 and 0.42 m.
+    assert!(sq > 21627 * 21627 && sq < 27525 * 27525);
+    // Halfway along that last 0.375 m is halfway between the last sample and the start.
+    let mid = t.sample_at(Fx { raw: t.length.raw.wrapping_sub(12288) }).pos;
+    let want = (last.z.raw as i64).wrapping_add(t.start.pos.z.raw as i64) / 2;
+    let off = (mid.z.raw as i64).wrapping_sub(want);
+    assert!(off > -400 && off < 400);
+}
+
+#[test]
+#[partial]
+fn statements_override_features() {
+    let t = track_of("mimesis-track 1\ntrack \"Dressed\"\nwidth 12\nlanes 2 1\nstart 0 0 0 heading 0\nsegment straight 1600\nfeature cliffs side left from 0 to 1000\nsurface gravel from 300 to 400\nbarrier none side left from 100 to 200\ntraffic density 1\n");
+    assert!(sample(&t, 50).barrier_l == Barrier::Wall && sample(&t, 50).barrier_r == Barrier::Guardrail);
+    assert!(sample(&t, 150).barrier_l == Barrier::None && sample(&t, 250).barrier_l == Barrier::Wall);
+    assert!(sample(&t, 350).surface == Surface::Gravel && sample(&t, 450).surface == Surface::Asphalt);
+    // One oncoming lane of three.
+    match t.traffic.get(0) {
+        Some(x) => assert!(x.oncoming.raw == 21845),
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn project_prefers_the_lower_index_on_a_tie() {
+    let t = track_of(COAST);
+    let (s, d, i) = t.project(Vec3 { x: Fx { raw: 0 }, y: Fx { raw: 0 }, z: Fx { raw: -10 * M - 32768 } }, 10);
+    assert!(i == 10 && s.raw == 10 * M + 32768 && d.raw == 0);
+}
+
+#[test]
+#[partial]
+fn checkpoints_and_ranges_are_checked() {
+    let line = "mimesis-track 1\ntrack \"Line\"\nstart 0 0 0 heading 0\nsegment straight 1600\n";
+    let mut text = String::new();
+    text.push_str(line);
+    text.push_str("checkpoint at 500\ncheckpoint at 500\n");
+    assert!(first_code(text.as_str()).as_slice() == b"TRK021");
+    let mut text = String::new();
+    text.push_str(line);
+    text.push_str("trigger boost from -10 to 5\n");
+    assert!(first_code(text.as_str()).as_slice() == b"TRK020");
+    // A loop of two segments has one default checkpoint, and needs two.
+    let two = "mimesis-track 1\ntrack \"Two\"\nstart 0 0 0 heading 0\nsegment curve right radius 300 angle 180\nsegment curve right radius 300 angle 180\nclose auto\n";
+    assert!(first_code(two).as_slice() == b"TRK021");
+}
+
+#[test]
+#[partial]
+fn a_curve_steers_by_its_midpoint_heading() {
+    // A right quarter turn of radius 100 from heading 0 walks 1,257 eighths of a metre and ends at
+    // (100.029, −100.029) m: 6 cm from where it would end if each eighth took its starting heading.
+    let t = track_of("mimesis-track 1\ntrack \"Quarter\"\nstart 0 0 0 heading 0\nsegment curve right radius 100 angle 90\nsegment straight 1500\n");
+    // 1,600 eighths in, 343 of them on the straight.
+    let p = sample(&t, 200).pos;
+    assert!(within(p.x, 9365350 - 1311, 9365350 + 1311));
+    assert!(within(p.z, -6555494 - 1311, -6555494 + 1311));
+}
+
+#[test]
+#[partial]
+fn a_connector_over_400_m_is_refused() {
+    let d = errors_of("mimesis-track 1\ntrack \"Far\"\nstart 0 0 0 heading 0\nsegment straight 1600\nclose auto\n");
+    assert!(d.len() == 1);
+    match d.get(0) {
+        Some(x) => assert!(x.code.as_slice() == b"TRK004" && x.message.as_bytes() == b"close auto needs a 1692.49097 m connector; the most is 400 m"),
+        None => panic!(),
+    }
+}
