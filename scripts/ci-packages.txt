@@ -8,3 +8,24 @@ git
 python3
 shellcheck
 zstd
+# SDL3's build in scripts/fetch-sdl3.sh, and the shader tools (specs/0008-platform.md)
+cmake
+ninja-build
+pkg-config
+libx11-dev
+libxext-dev
+libxrandr-dev
+libxcursor-dev
+libxi-dev
+libxss-dev
+libxkbcommon-dev
+libwayland-dev
+wayland-protocols
+libdecor-0-dev
+libasound2-dev
+libpulse-dev
+libpipewire-0.3-dev
+libudev-dev
+libvulkan-dev
+glslang-tools
+spirv-tools

@@ -16,7 +16,7 @@ says() { grep -qE -- "$1" <<< "$out" || fail "output lacks: $1"; }
 
 mkdir -p "$tmp/repo/scripts/tests" "$tmp/bin"
 cp "$root/scripts/gate.sh" "$tmp/repo/scripts/"
-for stub in $(grep -oE 'scripts/[a-z-]+\.sh' "$root/scripts/gate.sh" | sort -u) scripts/tests/stub-test.sh; do
+for stub in $(grep -oE 'scripts/[a-z0-9-]+\.sh' "$root/scripts/gate.sh" | sort -u) scripts/tests/stub-test.sh; do
   printf '#!/bin/sh\n' > "$tmp/repo/$stub"
 done
 echo 'exit 1' >> "$tmp/repo/scripts/rattle-env.sh" # no toolchain

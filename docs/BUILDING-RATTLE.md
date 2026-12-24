@@ -10,7 +10,7 @@ A prebuilt binary with exactly that hash is byte-identical to what you would bui
 
 ## Option A: the hash-verified prebuilt (everyone)
 
-Needs x86-64 Linux with AVX2, 16 GiB RAM (or 12 GiB plus swap), about 10 GB of disk, curl, git, g++, python3, zstd, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`.
+Needs x86-64 Linux with AVX2, 16 GiB RAM (or 12 GiB plus swap), about 10 GB of disk, curl, git, g++, python3, zstd, SDL3's build dependencies (all in [`scripts/ci-packages.txt`](../scripts/ci-packages.txt)), and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`.
 
 ```sh
 # Rattle sources at the pinned commit next to this repo (../rattle), plus the compiler at
@@ -19,6 +19,9 @@ scripts/fetch-toolchain.sh --with-source
 
 # What is missing, with fixes (add --json for agents)
 scripts/doctor.sh
+
+# SDL3 for //platform: the system's if it is 3.4.0 or newer, else SDL 3.4.22 built once into ~/.cache/mimesis
+scripts/fetch-sdl3.sh
 
 bazel test //...
 ```
@@ -46,12 +49,13 @@ The gate, benchmarks and releases are x86-64 Linux only. On a Mac you work in an
    In the container:
 
    ```sh
-   apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y curl g++ git python3 shellcheck zstd
+   apt-get update && grep -v '^#' scripts/ci-packages.txt | DEBIAN_FRONTEND=noninteractive xargs apt-get install -y
    curl -fsSL -o /usr/local/bin/bazel \
      https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
    chmod +x /usr/local/bin/bazel
    scripts/fetch-toolchain.sh --with-source
    scripts/doctor.sh
+   scripts/fetch-sdl3.sh
    bazel test //...
    ```
 

@@ -1,0 +1,31 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The C platform layer behind platform/shim.h (specs/0008-platform.md). Needs scripts/fetch-sdl3.sh first.
+
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+
+COPTS = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing"]
+
+cc_library(
+    name = "shim_null",
+    srcs = ["shim_null.c"],
+    hdrs = ["shim.h"],
+    copts = COPTS,
+)
+
+cc_test(
+    name = "abi_test",
+    size = "small",
+    srcs = ["tests/abi_test.c"],
+    copts = COPTS,
+    deps = [":shim_null"],
+)
+
+# Run it to see the SDL version it loads.
+cc_binary(
+    name = "sdl3_link_test",
+    srcs = ["tests/sdl3_link_test.c"],
+    copts = COPTS,
+    deps = ["@sdl3"],
+)

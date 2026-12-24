@@ -11,6 +11,18 @@ bazel_dep(name = "rattle")
 # For sh_test and sh_binary, which Bazel 9 doesn't build in. The version is Rattle's.
 bazel_dep(name = "rules_shell", version = "0.8.0")
 
+# For cc_library, cc_binary and cc_test, which Bazel 9 doesn't build in either. The version is Rattle's.
+bazel_dep(name = "rules_cc", version = "0.2.18")
+
+# SDL3 for platform/ (specs/0008-platform.md): scripts/fetch-sdl3.sh links a system SDL3 or its own build at this path.
+new_local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "new_local_repository")
+
+new_local_repository(
+    name = "sdl3",
+    build_file = "//platform:sdl3.BUILD",
+    path = "third_party/sdl3/prefix",
+)
+
 # PLACEHOLDER PATH. `path` names the `rattle/` folder *inside* a Rattle checkout (the folder that holds
 # Rattle's own MODULE.bazel), relative to this file. The default expects the checkout next to this repo,
 # at ../rattle, pinned to the commit in RATTLE_REV (scripts/rattle-env.sh checks that), so:
