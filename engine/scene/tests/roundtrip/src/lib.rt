@@ -1,0 +1,9 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The scene text round trip over random worlds; the test is all there is.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests;

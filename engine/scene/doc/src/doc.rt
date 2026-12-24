@@ -14,7 +14,7 @@ use textio::{Lexer, TextErr, write_fx, write_int, write_string};
 pub const NAME_MAX: usize = 31;
 
 /// A field's value as written, before a schema gives it a type.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub enum RawValue {
     /// A number without a point, such as `16` or `-3`.
     Int(i64),
@@ -36,7 +36,7 @@ pub enum RawValue {
 }
 
 /// `name=value`, at a 1-based column.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct Field {
     pub name: Vec<u8>,
     pub value: RawValue,
@@ -96,10 +96,19 @@ enum Code {
     NotWritten,
     SetFull,
     Beyond,
+    PrefabMissing,
+    PrefabCycle,
+    PrefabDeep,
+    PrefabOutside,
+    PrefabEmpty,
+    PrefabCapacity,
+    TooDeep,
+    TooMany,
+    NoMemory,
 }
 
-/// What a component line can get wrong once the schema is known, and once it is put into a world: the problems that
-/// the generated text codecs of engine/components and engine/world report.
+/// What a scene can get wrong beyond its syntax: once the schema is known, once its prefabs are read and once it is
+/// put into a world. engine/components' and engine/world's generated codecs and engine/scene's `load` report these.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LineProblem {
     /// A value outside its field's range: SCN007.
@@ -120,6 +129,28 @@ pub enum LineProblem {
     SetFull,
     /// An entity past the world's capacity: ECS002.
     Beyond,
+    /// A name given to two entities, once prefabs are expanded: SCN002.
+    Duplicate,
+    /// A name over 31 bytes once a prefab instance's name is put in front: SCN006.
+    Long,
+    /// A prefab file that isn't there: SCN014.
+    PrefabMissing,
+    /// A prefab that includes itself: SCN015.
+    PrefabCycle,
+    /// Prefabs nested more than 4 deep: SCN016.
+    PrefabDeep,
+    /// A prefab path that leaves the game directory: SCN017.
+    PrefabOutside,
+    /// A prefab with no entity: SCN018.
+    PrefabEmpty,
+    /// A `capacity` line in a prefab: SCN019.
+    PrefabCapacity,
+    /// A parent chain more than 16 deep: SCN020.
+    TooDeep,
+    /// An entity capacity over 16,777,215: ECS003.
+    TooMany,
+    /// A world too large to allocate: ECS004.
+    NoMemory,
 }
 
 /// The diagnostic for `problem` at `line` and `col`, with its message and fix joined from parts, any byte that isn't
@@ -136,6 +167,17 @@ pub fn line_problem(problem: LineProblem, line: u32, col: u32, message: &[&[u8]]
         LineProblem::NotWritten => Code::NotWritten,
         LineProblem::SetFull => Code::SetFull,
         LineProblem::Beyond => Code::Beyond,
+        LineProblem::Duplicate => Code::Duplicate,
+        LineProblem::Long => Code::Long,
+        LineProblem::PrefabMissing => Code::PrefabMissing,
+        LineProblem::PrefabCycle => Code::PrefabCycle,
+        LineProblem::PrefabDeep => Code::PrefabDeep,
+        LineProblem::PrefabOutside => Code::PrefabOutside,
+        LineProblem::PrefabEmpty => Code::PrefabEmpty,
+        LineProblem::PrefabCapacity => Code::PrefabCapacity,
+        LineProblem::TooDeep => Code::TooDeep,
+        LineProblem::TooMany => Code::TooMany,
+        LineProblem::NoMemory => Code::NoMemory,
     };
     diagnostic(code, line, col, text(message), text(fix))
 }
@@ -158,6 +200,15 @@ fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> 
         Code::NotWritten => *b"SCN013",
         Code::SetFull => *b"ECS001",
         Code::Beyond => *b"ECS002",
+        Code::PrefabMissing => *b"SCN014",
+        Code::PrefabCycle => *b"SCN015",
+        Code::PrefabDeep => *b"SCN016",
+        Code::PrefabOutside => *b"SCN017",
+        Code::PrefabEmpty => *b"SCN018",
+        Code::PrefabCapacity => *b"SCN019",
+        Code::TooDeep => *b"SCN020",
+        Code::TooMany => *b"ECS003",
+        Code::NoMemory => *b"ECS004",
     };
     Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
 }
@@ -336,8 +387,10 @@ fn is_word(t: &[u8], upper: bool, rest: u8) -> bool {
     true
 }
 
+/// Whether `t` is an entity name: a lower-case letter, then lower-case letters, digits, `_` and `/`. The length
+/// isn't checked.
 #[total]
-fn is_name(t: &[u8]) -> bool {
+pub fn is_name(t: &[u8]) -> bool {
     is_word(t, false, 0)
 }
 

@@ -16,7 +16,7 @@ pub mod generated;
 pub mod stored;
 
 pub use codec::{Corrupt, Reader};
-pub use generated::scene_io::{apply_comp, write_entity};
+pub use generated::scene_io::{apply_comp, set_capacity, write_capacities, write_entity};
 pub use generated::world::*;
 pub use stored::Stored;
 

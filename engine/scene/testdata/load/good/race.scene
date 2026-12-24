@@ -1,0 +1,12 @@
+mimesis-scene 1
+capacity entities 16
+capacity Camera 1
+entity player from "../prefabs/bike_rider.scene"
+  Transform pos=(0,0,-5)
+  MeshRenderer tint=65280
+  Name text="player"
+entity rival_1 from "../prefabs/bike_rider.scene"
+  Transform pos=(2,0,-5)
+entity cam parent player
+  Transform pos=(0,2.5,6)
+  Camera fov=70deg

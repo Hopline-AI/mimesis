@@ -17,6 +17,7 @@ rattle_library(
         "//engine/fixed",
         "//engine/fixed/geom:fixed_geom",
         "//engine/scene/doc:scene_doc",
+        "//engine/textio",
         "@rattle//library/std",
     ],
 )

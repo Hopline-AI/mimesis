@@ -1,0 +1,6 @@
+mimesis-scene 1
+capacity Camera 1
+entity a
+  Camera
+entity b
+  Camera

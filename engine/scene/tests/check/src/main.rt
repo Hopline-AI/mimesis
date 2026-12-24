@@ -1,21 +1,50 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Reads a `.scene` file on stdin. Exits 0 after printing its canonical text, 1 after printing its diagnostics as
-//! JSON lines, and 3 on an IO error.
+//! `scenecheck` reads a `.scene` file on stdin. It exits 0 after printing the file's canonical text, 1 after
+//! printing its diagnostics as JSON lines, and 3 on an IO error.
+//!
+//! `scenecheck --load DIR FILE [PREFAB...]` loads `DIR/FILE` into a world instead, with each `DIR/PREFAB` there to be
+//! read, and prints the world's saved text or the diagnostics. The paths are relative to `DIR`, the game directory.
 
 use std::io::{self, Read, Write};
+use std::string::String;
+use std::vec::Vec;
 
-// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls, `read`, `write`
-// and `write_json`, are proved.
+// Reading files and stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls, `read`,
+// `write`, `load`, `save` and `write_json`, are proved.
 #[unconfined]
+#[partial]
 fn main() -> u8 {
-    let mut text = Vec::new();
-    if io::stdin().read_to_end(&mut text).is_err() {
-        return 3;
+    let mut args: Vec<String> = Vec::new();
+    let mut all = std::env::args().skip(1);
+    while let Some(a) = all.next() {
+        args.push(a);
     }
-    let (out, code) = match scene::read(text.as_slice()) {
-        Ok(doc) => (scene::write(&doc), 0),
+    let result = if args.first().map(|a| a.as_str()) == Some("--load") {
+        let (Some(dir), Some(file)) = (args.get(1), args.get(2)) else {
+            return 3;
+        };
+        let mut files = scene::FileMap::new();
+        for name in args.iter().skip(2) {
+            match std::fs::read(format!("{dir}/{name}")) {
+                Ok(text) => files.insert(name.as_bytes(), text.as_slice()),
+                Err(_) => return 3,
+            }
+        }
+        let Ok(text) = std::fs::read(format!("{dir}/{file}")) else {
+            return 3;
+        };
+        scene::load(file.as_bytes(), text.as_slice(), &files).map(|w| scene::save(&w))
+    } else {
+        let mut text = Vec::new();
+        if io::stdin().read_to_end(&mut text).is_err() {
+            return 3;
+        }
+        scene::read(text.as_slice()).map(|doc| scene::write(&doc))
+    };
+    let (out, code) = match result {
+        Ok(out) => (out, 0),
         Err(diags) => {
             let mut out = Vec::new();
             for d in diags.iter() {

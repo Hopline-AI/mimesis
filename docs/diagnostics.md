@@ -26,6 +26,8 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="cli900"></a>CLI900 | error | internal fault |
 | <a id="ecs001"></a>ECS001 | error | component set full |
 | <a id="ecs002"></a>ECS002 | error | entity beyond the world's capacity |
+| <a id="ecs003"></a>ECS003 | error | entity capacity over 16,777,215 |
+| <a id="ecs004"></a>ECS004 | error | world too large to allocate |
 | <a id="gam020"></a>GAM020 | error | race replay never finished |
 | <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |
 | <a id="inp001"></a>INP001 | error | input map header is not mimesis-input 1 |
@@ -91,6 +93,13 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="scn011"></a>SCN011 | error | value of the wrong kind for its field |
 | <a id="scn012"></a>SCN012 | error | required field missing |
 | <a id="scn013"></a>SCN013 | error | component not held in scene files |
+| <a id="scn014"></a>SCN014 | error | prefab file not found |
+| <a id="scn015"></a>SCN015 | error | prefab includes itself |
+| <a id="scn016"></a>SCN016 | error | prefabs nested more than 4 deep |
+| <a id="scn017"></a>SCN017 | error | prefab path outside the game directory |
+| <a id="scn018"></a>SCN018 | error | prefab without an entity |
+| <a id="scn019"></a>SCN019 | error | capacity line in a prefab |
+| <a id="scn020"></a>SCN020 | error | parent chain more than 16 deep |
 | <a id="sty001"></a>STY001 | error | unknown preset key |
 | <a id="sty010"></a>STY010 | error | golden image differs |
 | <a id="sty011"></a>STY011 | error | renderer driver differs from the golden |

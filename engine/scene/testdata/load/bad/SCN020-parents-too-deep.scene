@@ -1,0 +1,19 @@
+mimesis-scene 1
+entity c0
+entity c1 parent c0
+entity c2 parent c1
+entity c3 parent c2
+entity c4 parent c3
+entity c5 parent c4
+entity c6 parent c5
+entity c7 parent c6
+entity c8 parent c7
+entity c9 parent c8
+entity c10 parent c9
+entity c11 parent c10
+entity c12 parent c11
+entity c13 parent c12
+entity c14 parent c13
+entity c15 parent c14
+entity c16 parent c15
+entity c17 parent c16

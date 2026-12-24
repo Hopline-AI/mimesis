@@ -250,6 +250,42 @@ pub fn put(fields: &mut Vec<Field>, name: &[u8], value: RawValue) {
     fields.push(Field { name: name.to_vec(), value, col: 0 });
 }
 
+/// An angle as the shortest decimal of degrees that `angle` reads back as the same step, so `70deg` stays `70deg`
+/// rather than the exact `69.99939deg`.
+pub fn put_angle(fields: &mut Vec<Field>, name: &[u8], a: Angle) {
+    let d = match nearest(a, 1) {
+        Some(d) => d,
+        None => match nearest(a, 10) {
+            Some(d) => d,
+            None => match nearest(a, 100) {
+                Some(d) => d,
+                None => match nearest(a, 1000) {
+                    Some(d) => d,
+                    None => match nearest(a, 10000) {
+                        Some(d) => d,
+                        None => a.to_deg(),
+                    },
+                },
+            },
+        },
+    };
+    put(fields, name, RawValue::Angle(d));
+}
+
+/// The decimal of degrees with `scale`'s digits after the point that is nearest `a`, as an `Fx`, if it reads back as
+/// `a`.
+fn nearest(a: Angle, scale: i64) -> Option<Fx>
+    requires { (pos 1 ≤ℤ scale) × (scale ≤ℤ pos 10000) }
+{
+    let n = (a.bam as i64 * 360 * scale + 32768) / 65536;
+    let raw = (n * 65536 + scale / 2) / scale;
+    if raw > 2147483647 {
+        return None;
+    }
+    let d = Fx { raw: raw as i32 };
+    if Angle::from_deg(d) == a { Some(d) } else { None }
+}
+
 pub fn put_str32(fields: &mut Vec<Field>, name: &[u8], s: &Str32) {
     let mut text = Vec::new();
     let mut i: usize = 0;
