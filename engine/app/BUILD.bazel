@@ -1,14 +1,17 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# The fixed-timestep Stepper, the Game trait and the headless run loop (specs/0005-ecs-scene.md, "engine/app").
+# The fixed-timestep Stepper, input and its mapping to actions, the Game trait and the headless run loop
+# (specs/0005-ecs-scene.md, "engine/app").
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 rattle_library(
     name = "app",
     visibility = ["//visibility:public"],
     deps = [
+        "//engine/diag",
         "//engine/ecs",
         "//engine/fixed",
         "//engine/world",
@@ -22,7 +25,31 @@ rattle_test(
     crate = ":app",
 )
 
+# inputcheck reads an input map: every file in testdata/good/ must read and give canonical text that reads back as
+# itself, and every file in testdata/bad/ must fail with the code its name starts with.
+sh_test(
+    name = "input_fixtures",
+    size = "small",
+    srcs = ["tests/input_fixtures.sh"],
+    args = [
+        "$(rootpath //engine/app/tests/check:inputcheck)",
+        "$(rootpath testdata/good/racer.actions)",
+    ],
+    data = ["//engine/app/tests/check:inputcheck"] + glob(["testdata/**"]),
+)
+
+test_suite(
+    name = "input_tests",
+    tests = [
+        ":input_fixtures",
+        ":unit",
+    ],
+)
+
 test_suite(
     name = "tests",
-    tests = [":unit"],
+    tests = [
+        ":input_fixtures",
+        ":unit",
+    ],
 )

@@ -3,17 +3,23 @@
 
 //! The app around the simulation (specs/0005-ecs-scene.md): the fixed-timestep `Stepper` that turns elapsed time into
 //! ticks, the `Game` trait that a game's step implements, and `run_headless`, which steps a game from recorded input
-//! with no clock, as tests, the CLI and leaderboard re-simulation do.
+//! with no clock, as tests, the CLI and leaderboard re-simulation do. `input` makes each tick's input and maps it to
+//! actions.
 
 pub mod input;
 pub mod replay;
 pub mod run;
 pub mod stepper;
 
-pub use input::{Actions, InputFrame, InputMapper};
+pub use input::{
+    quantise_stick, quantise_trigger, read_map, Actions, Binding, Gesture, InputFrame, InputMap, InputMapper, KeyLatch,
+    DEAD_ZONE, KEYS, MAX_ACTIONS,
+};
 pub use replay::Player;
 pub use run::{run_headless, state_hash, Game};
 pub use stepper::{Stepper, MAX_STEPS, TICK_NS};
 
+#[cfg(test)]
+mod input_tests;
 #[cfg(test)]
 mod tests;

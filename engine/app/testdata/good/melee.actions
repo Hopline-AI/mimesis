@@ -1,0 +1,7 @@
+mimesis-input 1
+# 0006 double taps, a chord, and spacing that the canonical text tidies
+
+action  attack_left double_tap Left within 12
+action attack_right   double_tap Right within 12
+   # an indented comment
+action boost tap Z+Up|Space+Down
