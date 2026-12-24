@@ -1,13 +1,18 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Scenes (specs/0005-ecs-scene.md, "engine/scene"). So far the text format's generic part: `read` turns a `.scene`
-//! file into a `SceneDoc` that knows no components, with SCN diagnostics, and `write` writes one canonically.
+//! Scenes (specs/0005-ecs-scene.md, "engine/scene"). The text format's generic part: `read` turns a `.scene` file
+//! into a `SceneDoc` that knows no components, with SCN diagnostics, and `write` writes one canonically. And the
+//! transform hierarchy: `set_parent`, `despawn_recursive` and `propagate`.
 
 #![targets("x86_64-linux")]
 
 mod doc;
+mod hierarchy;
+#[cfg(test)]
+mod hierarchy_tests;
 #[cfg(test)]
 mod tests;
 
 pub use doc::{Capacity, CompLine, EntityDoc, Field, NAME_MAX, RawValue, SceneDoc, read, write};
+pub use hierarchy::{Hierarchy, MAX_DEPTH, SceneErr, Tree, compose, despawn_recursive, propagate, set_parent};

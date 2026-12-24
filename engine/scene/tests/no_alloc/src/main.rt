@@ -1,0 +1,150 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The transform hierarchy for 1,000 ticks under a counting allocator (specs/0005-ecs-scene.md, "engine/scene").
+//! Each tick reparents an entity, which dirties the order, and propagates, which rebuilds it; every eighth tick also
+//! despawns a subtree and spawns as many entities back. It exits with 0 only if those ticks call the allocator not
+//! once. A program, not a `#[test]`, since the compiler ignores `#[global_allocator]` in a crate built with its tests.
+
+#![targets("x86_64-linux")]
+
+use alloc_count::Counting;
+use components::{GlobalTransform, Parent, Transform};
+use ecs::{Entities, Entity, SparseSet};
+use fixed::{Fx, Rng, Vec3};
+use fixed_geom::Quat;
+use scene::{Hierarchy, Tree, despawn_recursive, propagate, set_parent};
+use std::alloc::Heap;
+use std::sync::atomic::AtomicU64;
+
+ghost { from Rattle.components.specs.Gen use GlobalTransform-InRange as GlobalTransform_InRange };
+ghost { from Rattle.ecs.specs use All };
+
+#[global_allocator]
+static HEAP: Counting = Counting(Heap, AtomicU64::new(0));
+
+/// How many entities there is room for.
+const CAP: u32 = 256;
+
+/// How many entities the world keeps alive.
+const LIVE: u32 = 192;
+
+#[derive(Drop)]
+pub struct World {
+    pub entities: Entities,
+    pub transform: SparseSet<Transform>,
+    pub parent: SparseSet<Parent>,
+    /// What the ticks did: reparents accepted and refused, and entities despawned.
+    pub moved: u32,
+    pub refused: u32,
+    pub despawned: u32,
+}
+
+impl Tree for World {
+    fn parents(&self) -> &SparseSet<Parent> {
+        &self.parent
+    }
+
+    fn despawn(&mut self, e: Entity) -> bool {
+        if !self.entities.despawn(e) {
+            return false;
+        }
+        let _ = self.transform.remove(e);
+        let _ = self.parent.remove(e);
+        true
+    }
+}
+
+/// A random entity with a `Transform`, if the draw lands on one.
+fn any(w: &World, rng: &mut Rng) -> Option<Entity> {
+    let i = rng.below(CAP) as usize;
+    if i < w.transform.len() { Some(w.transform.owner_at(i)) } else { None }
+}
+
+/// Spawns entities until `LIVE` are alive, each with a `Transform` and, mostly, a random parent.
+fn fill(w: &mut World, h: &mut Hierarchy, rng: &mut Rng) {
+    while w.entities.alive_count() < LIVE {
+        let Ok(e) = w.entities.spawn() else {
+            return;
+        };
+        let x = Fx { raw: rng.below(65536) as i32 };
+        let pos = Vec3 { x, y: Fx::ZERO, z: Fx::ZERO };
+        let _ = w.transform.insert(e, Transform { pos, rot: Quat::IDENTITY, scale: Fx::ONE });
+        if let Some(p) = any(w, rng) {
+            let _ = set_parent(h, &mut w.parent, e, Some(p));
+        }
+    }
+}
+
+/// One tick.
+fn step(w: &mut World, h: &mut Hierarchy, global: &mut SparseSet<GlobalTransform>, rng: &mut Rng, tick: u64)
+    requires { All GlobalTransform_InRange global.old.dense }
+    ensures { All GlobalTransform_InRange global.new.dense }
+{
+    if let (Some(child), Some(p)) = (any(w, rng), any(w, rng)) {
+        match set_parent(h, &mut w.parent, child, Some(p)) {
+            Ok(()) => w.moved = w.moved.saturating_add(1),
+            Err(_) => w.refused = w.refused.saturating_add(1),
+        }
+    }
+    if tick % 8 == 0 {
+        if let Some(e) = any(w, rng) {
+            let gone = despawn_recursive(h, w, e);
+            w.despawned = w.despawned.saturating_add(gone);
+        }
+        fill(w, h, rng);
+    }
+    propagate(h, &w.transform, &w.parent, global);
+}
+
+#[unconfined]
+fn main() -> u8 {
+    // The allocator in use is this one: a box is one call.
+    let first = HEAP.calls();
+    let boxed = Box::new(1u32);
+    let counting = HEAP.calls() != first && *boxed == 1;
+    drop(boxed);
+
+    let (Ok(entities), Ok(transform), Ok(parent), Ok(mut h)) = (
+        Entities::with_capacity(CAP),
+        SparseSet::with_capacity(CAP, CAP),
+        SparseSet::with_capacity(CAP, CAP),
+        Hierarchy::with_capacity(CAP),
+    ) else {
+        return 2;
+    };
+    let Ok(mut global) = SparseSet::with_capacity(CAP, CAP) else {
+        return 2;
+    };
+    let mut w = World { entities, transform, parent, moved: 0, refused: 0, despawned: 0 };
+    let mut rng = Rng::from_seed(80);
+    fill(&mut w, &mut h, &mut rng);
+    propagate(&mut h, &w.transform, &w.parent, &mut global);
+
+    let before = HEAP.calls();
+    let mut tick: u64 = 0;
+    while tick < 1000 {
+        step(&mut w, &mut h, &mut global, &mut rng, tick);
+        tick += 1;
+    }
+    let calls = HEAP.calls().wrapping_sub(before);
+    // It did the work it is meant to: reparents went through and were refused, subtrees went, and every entity
+    // with a Transform has its GlobalTransform.
+    let worked = w.moved > 100 && w.refused > 0 && w.despawned > 50 && global.len() == w.transform.len();
+    println!(
+        "1,000 ticks: {} allocator calls; {} reparents, {} refused, {} despawned, {} transforms",
+        calls,
+        w.moved,
+        w.refused,
+        w.despawned,
+        w.transform.len()
+    );
+    if !counting {
+        println!("the counting allocator saw no call: it is not the program's");
+        return 1;
+    }
+    if calls != 0 || !worked {
+        return 1;
+    }
+    0
+}

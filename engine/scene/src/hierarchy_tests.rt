@@ -1,0 +1,359 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use components::{GlobalTransform, Parent, Transform};
+use ecs::{Entities, Entity, SparseSet};
+use fixed::{Angle, Fx, Rng, Vec3};
+use fixed_geom::Quat;
+use std::vec::Vec;
+
+use crate::hierarchy::root;
+use crate::{Hierarchy, MAX_DEPTH, SceneErr, Tree, compose, despawn_recursive, propagate, set_parent};
+
+/// Entities, and values in each set, that a test has room for.
+const CAP: u32 = 64;
+
+fn fx(whole: i32) -> Fx {
+    Fx { raw: whole.wrapping_mul(65536) }
+}
+
+fn v3(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: fx(x), y: fx(y), z: fx(z) }
+}
+
+fn transform(pos: Vec3, scale: i32) -> Transform {
+    Transform { pos, rot: Quat::IDENTITY, scale: fx(scale) }
+}
+
+fn refused(r: Result<(), SceneErr>, why: SceneErr) -> bool {
+    match r {
+        Ok(()) => false,
+        Err(e) => e == why,
+    }
+}
+
+fn parent_is(parents: &SparseSet<Parent>, child: Entity, parent: Entity) -> bool {
+    match parents.get(child) {
+        Some(p) => p.entity == parent,
+        None => false,
+    }
+}
+
+/// Twenty new entities, in spawn order.
+fn spawn(entities: &mut Entities) -> [Entity; 20] {
+    let mut out = [Entity { index: 0, generation: 0 }; 20];
+    let mut i: usize = 0;
+    while i < 20 {
+        out[i] = entities.spawn().unwrap();
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn set_parent_refuses_cycles_and_chains_past_the_limit() {
+    let mut entities = Entities::with_capacity(CAP).unwrap();
+    let mut parents: SparseSet<Parent> = SparseSet::with_capacity(CAP, CAP).unwrap();
+    let mut h = Hierarchy::with_capacity(CAP).unwrap();
+    let e = spawn(&mut entities);
+    // A chain e[0] ← e[1] ← … ← e[16]: e[16] is 16 steps below its root, which is allowed.
+    let mut k: usize = 0;
+    while k < 16 {
+        assert!(set_parent(&mut h, &mut parents, e[k + 1], Some(e[k])).is_ok());
+        k += 1;
+    }
+    // One more is too deep, and leaves no Parent behind.
+    assert!(refused(set_parent(&mut h, &mut parents, e[17], Some(e[16])), SceneErr::TooDeep));
+    assert!(parents.get(e[17]).is_none());
+    // The root under its own descendant, or anything under itself, closes a cycle, and changes nothing.
+    assert!(refused(set_parent(&mut h, &mut parents, e[0], Some(e[5])), SceneErr::Cycle));
+    assert!(parents.get(e[0]).is_none());
+    assert!(refused(set_parent(&mut h, &mut parents, e[3], Some(e[3])), SceneErr::Cycle));
+    assert!(parent_is(&parents, e[3], e[2]));
+    // Reparenting within the limit works, and moves the whole subtree.
+    assert!(set_parent(&mut h, &mut parents, e[1], Some(e[18])).is_ok());
+    assert!(parent_is(&parents, e[1], e[18]));
+    // e[18] under e[19] would put e[16] 17 steps down: refused for the subtree's sake, and e[18] stays a root.
+    assert!(refused(set_parent(&mut h, &mut parents, e[18], Some(e[19])), SceneErr::TooDeep));
+    assert!(parents.get(e[18]).is_none());
+    // A wrong reparent keeps the Parent the child had.
+    assert!(refused(set_parent(&mut h, &mut parents, e[1], Some(e[16])), SceneErr::Cycle));
+    assert!(parent_is(&parents, e[1], e[18]));
+    // `None` makes a root.
+    assert!(set_parent(&mut h, &mut parents, e[1], None).is_ok());
+    assert!(parents.get(e[1]).is_none());
+    // A child beyond the set's entity capacity, and a full set.
+    let beyond = Entity { index: CAP, generation: 0 };
+    assert!(refused(set_parent(&mut h, &mut parents, beyond, Some(e[0])), SceneErr::Stale));
+    let mut one: SparseSet<Parent> = SparseSet::with_capacity(CAP, 1).unwrap();
+    assert!(set_parent(&mut h, &mut one, e[1], Some(e[0])).is_ok());
+    assert!(refused(set_parent(&mut h, &mut one, e[2], Some(e[0])), SceneErr::Full));
+    assert!(MAX_DEPTH == 16);
+}
+
+#[test]
+fn compose_scales_rotates_and_moves_then_clamps_to_the_ranges() {
+    // A parent at (10, 0, 0), a quarter turn about y and scale 2, and a child 1 m along its x at scale 3.
+    let quarter = Quat::from_yaw_pitch_roll(Angle { bam: 16384 }, Angle { bam: 0 }, Angle { bam: 0 });
+    let parent = GlobalTransform { pos: v3(10, 0, 0), rot: quarter, scale: fx(2) };
+    let g = compose(&parent, &transform(v3(1, 0, 0), 3));
+    let x = g.pos.x.raw as i64 - 655360;
+    let (y, z) = (g.pos.y.raw as i64, g.pos.z.raw as i64 + 131072);
+    // Within 1/1000 m of (10, 0, -2): the quarter turn takes x to -z.
+    assert!(-64 <= x && x <= 64 && -64 <= y && y <= 64 && -64 <= z && z <= 64);
+    assert!(g.scale == fx(6));
+    // At the edge of the world the position stops there, and 64 times 64 stops at 64.
+    let edge = GlobalTransform { pos: v3(16384, -16384, 0), rot: Quat::IDENTITY, scale: fx(64) };
+    let far = compose(&edge, &transform(v3(100, -100, 0), 64));
+    assert!(far.pos.x.raw == 1073741824 && far.pos.y.raw == -1073741824 && far.scale == fx(64));
+    // A root's GlobalTransform is its Transform.
+    let t = transform(v3(3, -4, 5), 2);
+    let r = root(&t);
+    assert!(r.pos == t.pos && r.rot == t.rot && r.scale == t.scale);
+}
+
+#[test]
+fn propagate_notices_changes_made_without_set_parent() {
+    let mut entities = Entities::with_capacity(CAP).unwrap();
+    let mut local: SparseSet<Transform> = SparseSet::with_capacity(CAP, CAP).unwrap();
+    let mut parents: SparseSet<Parent> = SparseSet::with_capacity(CAP, CAP).unwrap();
+    let mut global: SparseSet<GlobalTransform> = SparseSet::with_capacity(CAP, CAP).unwrap();
+    let mut h = Hierarchy::with_capacity(CAP).unwrap();
+    let e = spawn(&mut entities);
+    let _ = local.insert(e[0], transform(v3(1, 0, 0), 1));
+    let _ = local.insert(e[1], transform(v3(0, 5, 0), 1));
+    propagate(&mut h, &local, &parents, &mut global);
+    // e[0], first in the order, goes under e[1] by hand while e[1] moves: e[1] must now be placed first.
+    let _ = parents.insert(e[0], Parent { entity: e[1] });
+    let _ = local.insert(e[1], transform(v3(0, 7, 0), 1));
+    propagate(&mut h, &local, &parents, &mut global);
+    assert!(agrees(&local, &parents, &global));
+    assert!(match global.get(e[0]) {
+        Some(g) => g.pos == v3(1, 7, 0),
+        None => false,
+    });
+    // A Transform added and nothing else.
+    let _ = local.insert(e[2], transform(v3(0, 0, 3), 1));
+    propagate(&mut h, &local, &parents, &mut global);
+    assert!(agrees(&local, &parents, &global));
+}
+
+/// A world for `despawn_recursive`: entities, their transforms and their parents.
+#[derive(Drop)]
+struct Scene {
+    entities: Entities,
+    transform: SparseSet<Transform>,
+    parent: SparseSet<Parent>,
+}
+
+impl Tree for Scene {
+    fn parents(&self) -> &SparseSet<Parent> {
+        &self.parent
+    }
+
+    fn despawn(&mut self, e: Entity) -> bool {
+        if !self.entities.despawn(e) {
+            return false;
+        }
+        let _ = self.transform.remove(e);
+        let _ = self.parent.remove(e);
+        true
+    }
+}
+
+#[test]
+fn despawn_recursive_takes_the_subtree_and_nothing_else() {
+    let mut s = Scene {
+        entities: Entities::with_capacity(CAP).unwrap(),
+        transform: SparseSet::with_capacity(CAP, CAP).unwrap(),
+        parent: SparseSet::with_capacity(CAP, CAP).unwrap(),
+    };
+    let mut h = Hierarchy::with_capacity(CAP).unwrap();
+    let e = spawn(&mut s.entities);
+    let mut i: usize = 0;
+    while i < 20 {
+        let _ = s.transform.insert(e[i], transform(v3(0, 0, 0), 1));
+        i += 1;
+    }
+    // e[0] ← e[1] ← e[2] ← e[3], e[1] ← e[4], and e[5] ← e[6] apart.
+    assert!(set_parent(&mut h, &mut s.parent, e[1], Some(e[0])).is_ok());
+    assert!(set_parent(&mut h, &mut s.parent, e[2], Some(e[1])).is_ok());
+    assert!(set_parent(&mut h, &mut s.parent, e[3], Some(e[2])).is_ok());
+    assert!(set_parent(&mut h, &mut s.parent, e[4], Some(e[1])).is_ok());
+    assert!(set_parent(&mut h, &mut s.parent, e[6], Some(e[5])).is_ok());
+    assert!(despawn_recursive(&mut h, &mut s, e[1]) == 4);
+    assert!(!s.entities.is_alive(e[1]) && !s.entities.is_alive(e[2]));
+    assert!(!s.entities.is_alive(e[3]) && !s.entities.is_alive(e[4]));
+    assert!(s.entities.is_alive(e[0]) && s.entities.is_alive(e[5]) && s.entities.is_alive(e[6]));
+    assert!(s.parent.len() == 1 && parent_is(&s.parent, e[6], e[5]));
+    assert!(s.transform.len() == 16);
+    // Despawning it again despawns nothing.
+    assert!(despawn_recursive(&mut h, &mut s, e[1]) == 0);
+}
+
+/// A random `Transform`: within 100 m of the origin, any rotation, scale between 1/2 and 2.
+fn random_transform(rng: &mut Rng) -> Transform {
+    let (lo, hi) = (Fx { raw: -6553600 }, Fx { raw: 6553600 });
+    let pos = Vec3 { x: rng.range(lo, hi), y: rng.range(lo, hi), z: rng.range(lo, hi) };
+    let yaw = Angle { bam: rng.below(65536) as u16 };
+    let pitch = Angle { bam: rng.below(65536) as u16 };
+    let roll = Angle { bam: rng.below(65536) as u16 };
+    let scale = rng.range(Fx { raw: 32768 }, Fx { raw: 131072 });
+    Transform { pos, rot: Quat::from_yaw_pitch_roll(yaw, pitch, roll), scale }
+}
+
+/// `e`'s `GlobalTransform` by recursion up its parents, with `fuel` steps left: what `propagate` must agree with.
+fn reference(
+    local: &SparseSet<Transform>,
+    parents: &SparseSet<Parent>,
+    e: Entity,
+    fuel: u8,
+) -> Option<GlobalTransform> {
+    let c = local.get(e)?;
+    if let Some(p) = parents.get(e) {
+        if fuel > 0 && local.get(p.entity).is_some() {
+            let above = reference(local, parents, p.entity, fuel - 1)?;
+            return Some(compose(&above, c));
+        }
+    }
+    Some(root(c))
+}
+
+/// Whether `global` holds `reference`'s `GlobalTransform` for every entity with a `Transform`, and no other.
+fn agrees(local: &SparseSet<Transform>, parents: &SparseSet<Parent>, global: &SparseSet<GlobalTransform>) -> bool {
+    if global.len() != local.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < local.len() {
+        let e = local.owner_at(i);
+        match (global.get(e), reference(local, parents, e, MAX_DEPTH)) {
+            (Some(got), Some(want)) => {
+                if *got != want {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A random entity of the first `n` in `all`.
+fn pick(rng: &mut Rng, all: &Vec<Entity>, n: u32) -> Entity {
+    if n == 0 {
+        return Entity { index: 0, generation: 0 };
+    }
+    match all.get(rng.below(n) as usize) {
+        Some(e) => *e,
+        None => Entity { index: 0, generation: 0 },
+    }
+}
+
+/// Spawns `n` entities, four in five with a `Transform`, and links most under an earlier one, often the last, so
+/// chains grow long enough for `set_parent` to refuse some.
+fn grow(
+    rng: &mut Rng,
+    entities: &mut Entities,
+    local: &mut SparseSet<Transform>,
+    parents: &mut SparseSet<Parent>,
+    h: &mut Hierarchy,
+    n: u32,
+) -> Vec<Entity> {
+    let mut all: Vec<Entity> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n {
+        let Ok(e) = entities.spawn() else {
+            return all;
+        };
+        if rng.below(5) != 0 {
+            let _ = local.insert(e, random_transform(rng));
+        }
+        if i > 0 && rng.below(4) != 0 {
+            let p = match all.last() {
+                Some(last) if rng.below(2) == 0 => *last,
+                _ => pick(rng, &all, i),
+            };
+            let _ = set_parent(h, parents, e, Some(p));
+        }
+        all.push(e);
+        i += 1;
+    }
+    all
+}
+
+/// Changes the forest the ways a game can: reparenting, some of it refused, unparenting, adding and removing
+/// transforms, despawning one entity by hand so its children's Parent names a dead entity, and pointing a Parent
+/// at that dead entity without `set_parent`.
+fn reshape(
+    rng: &mut Rng,
+    entities: &mut Entities,
+    local: &mut SparseSet<Transform>,
+    parents: &mut SparseSet<Parent>,
+    h: &mut Hierarchy,
+    all: &Vec<Entity>,
+    n: u32,
+) {
+    let mut k: u32 = 0;
+    while k < 8 {
+        let child = pick(rng, all, n);
+        let to = if rng.below(4) == 0 { None } else { Some(pick(rng, all, n)) };
+        let _ = set_parent(h, parents, child, to);
+        k += 1;
+    }
+    let bare = pick(rng, all, n);
+    let _ = local.remove(bare);
+    let clad = pick(rng, all, n);
+    if entities.is_alive(clad) {
+        let _ = local.insert(clad, random_transform(rng));
+    }
+    let dead = pick(rng, all, n);
+    if entities.despawn(dead) {
+        let _ = local.remove(dead);
+        let _ = parents.remove(dead);
+        let orphan = pick(rng, all, n);
+        if entities.is_alive(orphan) {
+            let _ = parents.insert(orphan, Parent { entity: dead });
+        }
+    }
+}
+
+/// One random forest: propagated and checked, then changed, propagated and checked again, twice.
+fn forest(rng: &mut Rng) -> bool {
+    let mut entities = Entities::with_capacity(CAP).unwrap();
+    let mut local: SparseSet<Transform> = SparseSet::with_capacity(CAP, CAP).unwrap();
+    let mut parents: SparseSet<Parent> = SparseSet::with_capacity(CAP, CAP).unwrap();
+    let mut global: SparseSet<GlobalTransform> = SparseSet::with_capacity(CAP, CAP).unwrap();
+    let mut h = Hierarchy::with_capacity(CAP).unwrap();
+    let n = 1 + rng.below(CAP);
+    let all = grow(rng, &mut entities, &mut local, &mut parents, &mut h, n);
+    propagate(&mut h, &local, &parents, &mut global);
+    if !agrees(&local, &parents, &global) {
+        return false;
+    }
+    // Nothing changed, so the same order serves again.
+    propagate(&mut h, &local, &parents, &mut global);
+    if !agrees(&local, &parents, &global) {
+        return false;
+    }
+    reshape(rng, &mut entities, &mut local, &mut parents, &mut h, &all, n);
+    propagate(&mut h, &local, &parents, &mut global);
+    if !agrees(&local, &parents, &global) {
+        return false;
+    }
+    // Unlinking by hand keeps the same entities and changes only depths, which `propagate` must notice itself.
+    let _ = parents.remove(pick(rng, &all, n));
+    propagate(&mut h, &local, &parents, &mut global);
+    agrees(&local, &parents, &global)
+}
+
+#[test]
+fn propagate_matches_a_recursive_reference_on_500_random_forests() {
+    let mut rng = Rng::from_seed(80);
+    let mut i: u32 = 0;
+    while i < 500 {
+        assert!(forest(&mut rng));
+        i += 1;
+    }
+}

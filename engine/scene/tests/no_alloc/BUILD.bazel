@@ -1,0 +1,31 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The hierarchy under a counting allocator: 1,000 ticks of reparenting, despawning subtrees and propagating, each
+# of which rebuilds the order, must allocate nothing (specs/0005-ecs-scene.md, "engine/scene"). It is a program
+# because the compiler ignores `#[global_allocator]` in a crate built for `rattle_test`.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "no_alloc",
+    const_eval = True,
+    deps = [
+        "//engine/app/alloc_count",
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "//engine/scene",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "tests",
+    size = "small",
+    srcs = ["no_alloc_test.sh"],
+    data = [":no_alloc"],
+    visibility = ["//engine/scene:__pkg__"],
+)

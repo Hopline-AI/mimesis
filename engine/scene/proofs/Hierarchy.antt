@@ -1,0 +1,88 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- Why `set_parent` closes no cycle, and why `propagate` keeps every `GlobalTransform` in range.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Hierarchy ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.components.specs.Gen use GlobalTransform-InRange
+from Rattle.components.types use generated-types-Parent
+from Rattle.ecs.specs use Absent, All, HoldsAt, KeptOr
+from Rattle.ecs.types use entity-Entity
+from Rattle.scene.crate.needs use
+    hierarchy-propagate-loop-i-preserved-goal, hierarchy-to_root-loop-parents-preserved-goal,
+    hierarchy-to_root-returns-else-get-goal
+from Rattle.scene.specs use RootWithin
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use subst, subst⁻¹, ◌≡◌
+
+-- An entity without a parent is a root within any number of steps.
+pub root-here : (os : List entity-Entity) (ps : List generated-types-Parent) (n : ℕ) (e : entity-Entity)
+    → Absent os e → RootWithin os ps n e
+unfolding RootWithin
+root-here os ps zero e a = a
+root-here os ps (suc n) e a = inl a
+
+-- An entity whose parent reaches a root within `n` steps reaches one within `n + 1`.
+pub root-up : (os : List entity-Entity) (ps : List generated-types-Parent) (n : ℕ) (e : entity-Entity)
+    (p : generated-types-Parent) → HoldsAt os ps e p → RootWithin os ps n p.entity → RootWithin os ps (suc n) e
+unfolding RootWithin
+root-up os ps n e p h r = inr (p, h, r)
+
+-- After an insert, every value is an old one or the new one, so all are in range when those were.
+mod _ {T : Type 0} where
+  pub all-kept-or : (p : T → Type 0) (old new : List T) (v : T)
+      → All p old → p v → KeptOr old v new → All p new
+  all-kept-or p old new v all pv kept k x found = elim (kept k x found) [
+    | inl same ↦ subst⁻¹ p same pv
+    | inr was ↦ all was.0 x was.1
+  ]
+
+-- No parent: `child` reaches the root within the steps taken, which are at most 16.
+pub hierarchy-to_root-returns-else-get {𝓁} : hierarchy-to_root-returns-else-get-goal {𝓁}
+hierarchy-to_root-returns-else-get known =
+  let inv = known.loop-parents.invariant in
+  let ps = known.args.parents.now in
+  let steps = known.loop-parents.steps in
+  let here : Absent ps.owners known.loop-parents.cur = grind (known.get-p.ensures.value, known.in-None.is) in
+  let reached = inv.1 (root-here ps.owners ps.dense (16 - steps) known.loop-parents.cur here) in
+  λ d same. let eq : d ≡ steps = grind (same) in (grind (eq, inv.0), reached)
+
+-- One step up: the parent has one step fewer left.
+pub hierarchy-to_root-loop-parents-preserved {𝓁} : hierarchy-to_root-loop-parents-preserved-goal {𝓁}
+hierarchy-to_root-loop-parents-preserved known =
+  let inv = known.loop-parents.invariant in
+  let ps = known.args.parents.now in
+  let steps = known.loop-parents.steps in
+  let p = known.in-Some.field-0.now in
+  let holds : HoldsAt ps.owners ps.dense known.loop-parents.cur p =
+    grind (known.get-p.ensures.value, known.in-Some.is) in
+  let lt : steps < 16 = omega (inv.0, known.if-steps-eq16.is) in
+  let next : known.steps.result ≡ steps + 1 = known.steps.is in
+  let left : suc (16 - known.steps.result) ≡ 16 - steps = omega (next, lt) in
+  ( omega (next, lt)
+  , λ r. inv.1 (subst (λ n. RootWithin ps.owners ps.dense n known.loop-parents.cur) left
+                  (root-up ps.owners ps.dense (16 - known.steps.result) known.loop-parents.cur p holds r)) )
+
+-- The value inserted is in range, and a failed insert changes nothing.
+pub hierarchy-propagate-loop-i-preserved {𝓁} : hierarchy-propagate-loop-i-preserved-goal {𝓁}
+hierarchy-propagate-loop-i-preserved known =
+  let before : All GlobalTransform-InRange known.loop-i.global.dense = known.loop-i.invariant in
+  elim known.after-match-get.branch [
+    | inl way ↦
+        let old = known.loop-i.global in
+        let new = way.borrow-insert.new in
+        let after : All GlobalTransform-InRange new.dense = elim way.match-insert.branch [
+          | inl ok ↦
+              all-kept-or GlobalTransform-InRange old.dense new.dense way.placed-g.result before
+                way.placed-g.ensures.value (grind (way.insert.ensures.value, ok.in-Ok.is))
+          | inr err ↦
+              let same : new ≡ old = grind (way.insert.ensures.value, err.in-Err.is) in
+              subst⁻¹ (λ s. All GlobalTransform-InRange s.dense) same before
+        ] in
+        subst⁻¹ (λ s. All GlobalTransform-InRange s.dense) way.global-is after
+    | inr way ↦ subst⁻¹ (λ s. All GlobalTransform-InRange s.dense) way.global-is before
+  ]

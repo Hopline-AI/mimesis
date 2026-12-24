@@ -1,7 +1,8 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# Scenes (specs/0005-ecs-scene.md, "engine/scene"). So far the text format's generic part: SceneDoc, read and write.
+# Scenes (specs/0005-ecs-scene.md, "engine/scene"): the text format's generic part (SceneDoc, read and write) and the
+# transform hierarchy.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -10,8 +11,11 @@ rattle_library(
     name = "scene",
     visibility = ["//visibility:public"],
     deps = [
+        "//engine/components",
         "//engine/diag",
+        "//engine/ecs",
         "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
         "//engine/textio",
         "@rattle//library/std",
     ],
@@ -42,5 +46,16 @@ test_suite(
     tests = [
         ":fixtures",
         ":unit",
+    ],
+)
+
+# Every test of the crate: the text format's, the hierarchy's, and the hierarchy under a counting allocator, which
+# must allocate nothing.
+test_suite(
+    name = "tests",
+    tests = [
+        ":fixtures",
+        ":unit",
+        "//engine/scene/tests/no_alloc:tests",
     ],
 )
