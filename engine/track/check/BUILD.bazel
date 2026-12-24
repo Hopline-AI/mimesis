@@ -1,0 +1,16 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# trackcheck reads a .track file on stdin and prints its canonical text, or its diagnostics as JSON lines.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "trackcheck",
+    visibility = ["//engine/track:__pkg__"],
+    deps = [
+        "//engine/diag",
+        "//engine/track",
+        "@rattle//library/std",
+    ],
+)

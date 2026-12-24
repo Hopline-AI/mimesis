@@ -1,0 +1,6 @@
+mimesis-track 1
+track "Bad"
+start 0 0 0 heading 0
+seed 7
+seed 8
+segment straight 300

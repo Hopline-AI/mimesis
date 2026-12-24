@@ -1,0 +1,734 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The `.track` grammar (specs/0009-assets-schema.md, "Track file"). Every line is read, and every syntax-level
+//! problem becomes a diagnostic with its line and column: at most one per line, then the whole-file checks.
+
+use diag::{Change, Diagnostic, Edit, Severity};
+use fixed::Fx;
+use textio::{TextErr, write_int};
+
+use crate::def::{
+    BARRIER_WORDS, BARRIERS, BarrierSpan, DEFAULT_SHOULDER, FEATURE_KINDS, FEATURE_WORDS, Feature, MAX_NAME, SIDE_WORDS,
+    SIDES, SURFACE_WORDS, SURFACES, Segment, Side, Span, Start, SurfaceSpan, TRIGGER_KINDS, TRIGGER_WORDS, TrackDef,
+    Traffic, Trigger,
+};
+use crate::lex::{is_ident, line_spans, nearest, read_fx, read_string, read_uint, tokens};
+
+const STATEMENTS: [&[u8]; 15] = [
+    b"track", b"seed", b"laps", b"width", b"lanes", b"preset", b"start", b"segment", b"close", b"feature", b"surface",
+    b"barrier", b"traffic", b"checkpoint", b"trigger",
+];
+const SEGMENTS: [&[u8]; 3] = [b"straight", b"curve", b"hill"];
+const TURNS: [&[u8]; 2] = [b"left", b"right"];
+const FEATURE_OPTIONS: [&[u8]; 6] = [b"at", b"from", b"every", b"side", b"offset", b"jitter"];
+
+// The statements allowed once, as indices into `Parser::first`.
+const TRACK: usize = 0;
+const SEED: usize = 1;
+const LAPS: usize = 2;
+const WIDTH: usize = 3;
+const LANES: usize = 4;
+const PRESET: usize = 5;
+const START: usize = 6;
+const CLOSE: usize = 7;
+
+#[derive(Clone, Copy)]
+enum Code {
+    Syntax,
+    Unknown,
+    Missing,
+    Twice,
+    Range,
+    LapsWithoutClose,
+}
+
+#[total]
+
+fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> Diagnostic {
+    let code = match code {
+        Code::Syntax => *b"TRK001",
+        Code::Unknown => *b"TRK002",
+        Code::Missing => *b"TRK003",
+        Code::Twice => *b"TRK005",
+        Code::Range => *b"TRK006",
+        Code::LapsWithoutClose => *b"TRK022",
+    };
+    Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
+}
+
+/// The parts joined, with any byte that isn't printable ASCII shown as `?`, so a message is always UTF-8.
+#[total]
+fn text(parts: &[&[u8]]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        for b in *part {
+            bytes.push(if *b >= 0x20 && *b < 0x7F { *b } else { b'?' });
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+#[total]
+
+fn decimal(v: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_int(&mut out, v as i64);
+    out
+}
+
+/// A 1-based column or line number from a 0-based position.
+#[total]
+fn one_based(at: usize) -> u32 {
+    if at < 4294967295 { (at + 1) as u32 } else { 4294967295 }
+}
+
+#[derive(Clone, Copy)]
+struct Tok<'a> {
+    text: &'a [u8],
+    start: usize,
+    end: usize,
+}
+
+/// One line's tokens, and how many have been read.
+#[derive(Drop)]
+struct Line<'a> {
+    text: &'a [u8],
+    toks: Vec<(usize, usize)>,
+    next: usize,
+    number: u32,
+}
+
+impl<'a> Line<'a> {
+    #[total]
+    fn peek(&self) -> Option<Tok<'a>> {
+        let (start, end) = match self.toks.get(self.next) {
+            Some(span) => *span,
+            None => return None,
+        };
+        match self.text.get(start..end) {
+            Some(text) => Some(Tok { text, start, end }),
+            None => None,
+        }
+    }
+
+    #[total]
+
+    fn take(&mut self) -> Option<Tok<'a>> {
+        let tok = self.peek();
+        if tok.is_some() {
+            self.next = self.next.saturating_add(1);
+        }
+        tok
+    }
+
+    /// The column of the next token, or just past the end of the line.
+    #[total]
+    fn col(&self) -> u32 {
+        match self.peek() {
+            Some(tok) => one_based(tok.start),
+            None => one_based(self.text.len()),
+        }
+    }
+
+    #[total]
+
+    fn error(&self, code: Code, col: u32, message: String, fix: String) -> Diagnostic {
+        diagnostic(code, self.number, col, message, fix)
+    }
+
+    /// TRK001 at the next token: `what` was expected.
+    #[total]
+    fn expected(&self, what: &[u8]) -> Diagnostic {
+        match self.peek() {
+            Some(tok) => self.error(
+                Code::Syntax,
+                one_based(tok.start),
+                text(&[b"expected ", what, b", found `", tok.text, b"`"]),
+                text(&[b"write ", what, b" here"]),
+            ),
+            None => self.error(Code::Syntax, self.col(), text(&[b"expected ", what]), text(&[b"add ", what])),
+        }
+    }
+
+    /// TRK002 for `tok`, with the nearest of `words` as the fix and, when the line is UTF-8, as an edit.
+    #[total]
+    fn unknown(&self, tok: Tok<'a>, words: &[&[u8]], what: &[u8]) -> Diagnostic {
+        let suggestion = match words.get(nearest(tok.text, words)) {
+            Some(word) => *word,
+            None => b"",
+        };
+        let mut d = self.error(
+            Code::Unknown,
+            one_based(tok.start),
+            text(&[b"unknown ", what, b" `", tok.text, b"`"]),
+            text(&[b"did you mean `", suggestion, b"`?"]),
+        );
+        let mut fixed_line = Vec::new();
+        if let (Some(before), Some(after)) = (self.text.get(..tok.start), self.text.get(tok.end..)) {
+            fixed_line.extend_from_slice(before);
+            fixed_line.extend_from_slice(suggestion);
+            fixed_line.extend_from_slice(after);
+            if let Ok(replacement) = String::from_utf8(fixed_line) {
+                d.edits.push(Edit { file: String::new(), line: self.number, change: Change::Replace(replacement) });
+            }
+        }
+        d
+    }
+
+    /// One of `words`, by index; `what` names them for a message.
+    #[total]
+    fn word(&mut self, words: &[&[u8]], what: &[u8]) -> Result<usize, Diagnostic> {
+        let Some(tok) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        for k in 0..words.len() {
+            if tok.text == words[k] {
+                self.next = self.next.saturating_add(1);
+                return Ok(k);
+            }
+        }
+        if is_ident(tok.text) { Err(self.unknown(tok, words, b"word")) } else { Err(self.expected(what)) }
+    }
+
+    #[total]
+
+    fn keyword(&mut self, word: &[u8], what: &[u8]) -> Result<(), Diagnostic> {
+        match self.word(&[word], what) {
+            Ok(_) => Ok(()),
+            Err(d) => Err(d),
+        }
+    }
+
+    /// One of `words` if the line goes on, by index, or `None` at its end.
+    #[total]
+    fn option(&mut self, words: &[&[u8]], what: &[u8]) -> Result<Option<usize>, Diagnostic> {
+        let Some(tok) = self.peek() else {
+            return Ok(None);
+        };
+        for k in 0..words.len() {
+            if tok.text == words[k] {
+                self.next = self.next.saturating_add(1);
+                return Ok(Some(k));
+            }
+        }
+        if is_ident(tok.text) { Err(self.unknown(tok, words, b"option")) } else { Err(self.expected(what)) }
+    }
+
+    #[total]
+
+    fn number(&mut self, what: &[u8]) -> Result<(Fx, u32), Diagnostic> {
+        let Some(tok) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        match read_fx(tok.text) {
+            Ok(v) => {
+                self.next = self.next.saturating_add(1);
+                Ok((v, one_based(tok.start)))
+            }
+            Err(TextErr::Range) => Err(self.error(
+                Code::Range,
+                one_based(tok.start),
+                text(&[b"`", tok.text, b"` is beyond -32768..32768"]),
+                text(&[b"use a smaller number"]),
+            )),
+            Err(_) => Err(self.expected(what)),
+        }
+    }
+
+    #[total]
+
+    fn uint(&mut self, what: &[u8]) -> Result<(u64, u32), Diagnostic> {
+        let Some(tok) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        match read_uint(tok.text) {
+            Ok(v) => {
+                self.next = self.next.saturating_add(1);
+                Ok((v, one_based(tok.start)))
+            }
+            Err(TextErr::Range) => Err(self.error(
+                Code::Range,
+                one_based(tok.start),
+                text(&[b"`", tok.text, b"` is too large"]),
+                text(&[b"use a smaller number"]),
+            )),
+            Err(_) => Err(self.expected(what)),
+        }
+    }
+
+    /// TRK006 unless `v` is in `lo..=hi`, in raw `Fx` units; `limits` says what is allowed.
+    #[total]
+    fn within(&self, v: Fx, col: u32, lo: i32, hi: i32, what: &[u8], limits: &[u8]) -> Result<(), Diagnostic> {
+        if v.raw >= lo && v.raw <= hi {
+            Ok(())
+        } else {
+            Err(self.error(Code::Range, col, text(&[what, b" must be ", limits]), text(&[b"use ", limits])))
+        }
+    }
+
+    #[total]
+
+    fn end(&self) -> Result<(), Diagnostic> {
+        match self.peek() {
+            Some(_) => Err(self.expected(b"the end of the line")),
+            None => Ok(()),
+        }
+    }
+
+    /// `fx to (fx | end)`, after `from`.
+    #[total]
+    fn span(&mut self) -> Result<Span, Diagnostic> {
+        let (from, _) = self.number(b"a distance after `from`")?;
+        self.keyword(b"to", b"`to`")?;
+        let to = match self.peek() {
+            Some(tok) if tok.text == b"end" => {
+                self.next = self.next.saturating_add(1);
+                None
+            }
+            _ => Some(self.number(b"a distance or `end` after `to`")?.0),
+        };
+        Ok(Span { from, to })
+    }
+
+    #[total]
+
+    fn side(&mut self) -> Result<Side, Diagnostic> {
+        let k = self.word(&SIDE_WORDS, b"left, right or both")?;
+        Ok(match SIDES.get(k) {
+            Some(side) => *side,
+            None => Side::Both,
+        })
+    }
+
+    /// `a..b`, a lateral band in metres.
+    #[total]
+    fn band(&mut self) -> Result<(Fx, Fx), Diagnostic> {
+        let Some(tok) = self.peek() else {
+            return Err(self.expected(b"a band such as -2..2"));
+        };
+        for i in 0..tok.text.len() {
+            if tok.text[i] == b'.' && tok.text.get(i + 1) == Some(&b'.') {
+                if let (Some(a), Some(b)) = (tok.text.get(..i), tok.text.get(i + 2..)) {
+                    if let (Ok(a), Ok(b)) = (read_fx(a), read_fx(b)) {
+                        self.next = self.next.saturating_add(1);
+                        return Ok((a, b));
+                    }
+                }
+                break;
+            }
+        }
+        Err(self.expected(b"a band such as -2..2"))
+    }
+}
+
+struct Parser {
+    def: TrackDef,
+    diags: Vec<Diagnostic>,
+    /// The line of each singleton statement, 0 until it is seen.
+    first: [u32; 8],
+    laps_col: u32,
+}
+
+impl Parser {
+    /// TRK005 if the singleton `slot` was seen before; otherwise records it.
+    #[total]
+    fn once(&mut self, slot: usize, line: &Line, col: u32, name: &[u8]) -> Result<(), Diagnostic> {
+        let first = match self.first.get(slot) {
+            Some(n) => *n,
+            None => 0,
+        };
+        if first != 0 {
+            return Err(line.error(
+                Code::Twice,
+                col,
+                text(&[b"`", name, b"` is given twice; the first is on line ", decimal(first).as_slice()]),
+                text(&[b"keep one `", name, b"` line"]),
+            ));
+        }
+        if let Some(n) = self.first.get_mut(slot) {
+            *n = line.number;
+        }
+        Ok(())
+    }
+
+    #[total]
+
+    fn seen(&self, slot: usize) -> bool {
+        match self.first.get(slot) {
+            Some(n) => *n != 0,
+            None => false,
+        }
+    }
+
+    #[total]
+
+    fn statement(&mut self, line: &mut Line) -> Result<(), Diagnostic> {
+        let Some(head) = line.peek() else {
+            return Ok(());
+        };
+        let col = one_based(head.start);
+        let k = line.word(&STATEMENTS, b"a statement")?;
+        match k {
+            0 => {
+                self.once(TRACK, line, col, b"track")?;
+                let Some(tok) = line.peek() else {
+                    return Err(line.expected(b"a quoted name"));
+                };
+                let name = match read_string(tok.text) {
+                    Ok(name) => name,
+                    Err(_) => return Err(line.expected(b"a quoted name")),
+                };
+                line.next = line.next.saturating_add(1);
+                if name.len() > MAX_NAME {
+                    return Err(line.error(
+                        Code::Range,
+                        one_based(tok.start),
+                        text(&[b"the name is longer than 63 bytes"]),
+                        text(&[b"shorten it to 63 bytes"]),
+                    ));
+                }
+                line.end()?;
+                self.def.name = name;
+            }
+            1 => {
+                self.once(SEED, line, col, b"seed")?;
+                let (seed, _) = line.uint(b"a seed")?;
+                line.end()?;
+                self.def.seed = seed;
+            }
+            2 => {
+                self.once(LAPS, line, col, b"laps")?;
+                let (laps, at) = line.uint(b"a number of laps")?;
+                if laps < 1 || laps > 9 {
+                    return Err(line.error(Code::Range, at, text(&[b"laps must be 1 to 9"]), text(&[b"use 1 to 9"])));
+                }
+                line.end()?;
+                self.def.laps = laps as u8;
+                self.laps_col = col;
+            }
+            3 => {
+                self.once(WIDTH, line, col, b"width")?;
+                let (width, at) = line.number(b"a road width")?;
+                line.within(width, at, 393216, 1048576, b"the road width", b"6 to 16")?;
+                let mut shoulder = DEFAULT_SHOULDER;
+                if line.option(&[b"shoulder"], b"`shoulder` or the end of the line")?.is_some() {
+                    let (s, s_at) = line.number(b"a shoulder width")?;
+                    line.within(s, s_at, 0, 196608, b"the shoulder", b"0 to 3")?;
+                    shoulder = s;
+                }
+                // Half the road and the shoulder within 11 m (0006's TrackInRange).
+                if width.raw as i64 + 2 * shoulder.raw as i64 > 1441792 {
+                    return Err(line.error(
+                        Code::Range,
+                        at,
+                        text(&[b"half the width plus the shoulder must be at most 11"]),
+                        text(&[b"narrow the road or the shoulder"]),
+                    ));
+                }
+                line.end()?;
+                self.def.width = width;
+                self.def.shoulder = shoulder;
+            }
+            4 => {
+                self.once(LANES, line, col, b"lanes")?;
+                let (fwd, fwd_at) = line.uint(b"the lanes with the race")?;
+                if fwd < 1 || fwd > 3 {
+                    return Err(line.error(Code::Range, fwd_at, text(&[b"lanes with the race must be 1 to 3"]), text(&[b"use 1 to 3"])));
+                }
+                let (onc, onc_at) = line.uint(b"the oncoming lanes")?;
+                if onc > 2 {
+                    return Err(line.error(Code::Range, onc_at, text(&[b"oncoming lanes must be 0 to 2"]), text(&[b"use 0 to 2"])));
+                }
+                line.end()?;
+                self.def.lanes_fwd = fwd as u8;
+                self.def.lanes_onc = onc as u8;
+            }
+            5 => {
+                self.once(PRESET, line, col, b"preset")?;
+                let Some(tok) = line.peek() else {
+                    return Err(line.expected(b"a preset name"));
+                };
+                if !is_ident(tok.text) {
+                    return Err(line.expected(b"a preset name"));
+                }
+                line.next = line.next.saturating_add(1);
+                line.end()?;
+                let mut preset = Vec::new();
+                preset.extend_from_slice(tok.text);
+                self.def.preset = preset;
+            }
+            6 => {
+                self.once(START, line, col, b"start")?;
+                let (x, _) = line.number(b"the start's x")?;
+                let (y, _) = line.number(b"the start's y")?;
+                let (z, _) = line.number(b"the start's z")?;
+                line.keyword(b"heading", b"`heading`")?;
+                let (heading, _) = line.number(b"a heading in degrees")?;
+                line.end()?;
+                self.def.start = Start { x, y, z, heading };
+            }
+            7 => {
+                let segment = segment(line)?;
+                line.end()?;
+                self.def.segments.push(segment);
+            }
+            8 => {
+                self.once(CLOSE, line, col, b"close")?;
+                line.keyword(b"auto", b"`auto`")?;
+                line.end()?;
+                self.def.close = true;
+            }
+            9 => {
+                let feature = feature(line)?;
+                self.def.features.push(feature);
+            }
+            10 => {
+                let k = line.word(&SURFACE_WORDS, b"asphalt, worn, gravel or wet")?;
+                line.keyword(b"from", b"`from`")?;
+                let span = line.span()?;
+                line.end()?;
+                let surface = match SURFACES.get(k) {
+                    Some(s) => *s,
+                    None => SURFACES[0],
+                };
+                self.def.surfaces.push(SurfaceSpan { surface, span });
+            }
+            11 => {
+                let k = line.word(&BARRIER_WORDS, b"guardrail, wall, sea or none")?;
+                line.keyword(b"side", b"`side`")?;
+                let side = line.side()?;
+                let span = match line.option(&[b"from"], b"`from` or the end of the line")? {
+                    Some(_) => Some(line.span()?),
+                    None => None,
+                };
+                line.end()?;
+                let barrier = match BARRIERS.get(k) {
+                    Some(b) => *b,
+                    None => BARRIERS[0],
+                };
+                self.def.barriers.push(BarrierSpan { barrier, side, span });
+            }
+            12 => {
+                line.keyword(b"density", b"`density`")?;
+                let (density, _) = line.number(b"cars per 100 m per lane")?;
+                let mut oncoming = None;
+                let mut span = None;
+                match line.option(&[b"oncoming", b"from"], b"`oncoming`, `from` or the end of the line")? {
+                    Some(0) => {
+                        oncoming = Some(line.number(b"the oncoming share")?.0);
+                        if line.option(&[b"from"], b"`from` or the end of the line")?.is_some() {
+                            span = Some(line.span()?);
+                        }
+                    }
+                    Some(_) => span = Some(line.span()?),
+                    None => {}
+                }
+                line.end()?;
+                self.def.traffic.push(Traffic { density, oncoming, span });
+            }
+            13 => {
+                line.keyword(b"at", b"`at`")?;
+                let (at, _) = line.number(b"a distance")?;
+                line.end()?;
+                self.def.checkpoints.push(at);
+            }
+            _ => {
+                let k = line.word(&TRIGGER_WORDS, b"boost or slick")?;
+                line.keyword(b"from", b"`from`")?;
+                let span = line.span()?;
+                let d = match line.option(&[b"d"], b"`d` or the end of the line")? {
+                    Some(_) => Some(line.band()?),
+                    None => None,
+                };
+                line.end()?;
+                let kind = match TRIGGER_KINDS.get(k) {
+                    Some(t) => *t,
+                    None => TRIGGER_KINDS[0],
+                };
+                self.def.triggers.push(Trigger { kind, span, d });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[total]
+
+fn segment(line: &mut Line) -> Result<Segment, Diagnostic> {
+    match line.word(&SEGMENTS, b"straight, curve or hill")? {
+        0 => {
+            let (length, at) = line.number(b"a length")?;
+            line.within(length, at, 327680, 131072000, b"a straight's length", b"5 to 2000")?;
+            Ok(Segment::Straight { length })
+        }
+        1 => {
+            let right = line.word(&TURNS, b"left or right")? == 1;
+            line.keyword(b"radius", b"`radius`")?;
+            let (radius, r_at) = line.number(b"a radius")?;
+            line.within(radius, r_at, 1638400, 2147483647, b"the radius", b"at least 25")?;
+            line.keyword(b"angle", b"`angle`")?;
+            let (angle, a_at) = line.number(b"an angle in degrees")?;
+            line.within(angle, a_at, 65536, 17694720, b"the angle", b"1 to 270")?;
+            let mut bank = Fx { raw: 0 };
+            if line.option(&[b"bank"], b"`bank` or the end of the line")?.is_some() {
+                let (b, b_at) = line.number(b"a bank in degrees")?;
+                line.within(b, b_at, -786432, 786432, b"the bank", b"-12 to 12")?;
+                bank = b;
+            }
+            Ok(Segment::Curve { right, radius, angle, bank })
+        }
+        _ => {
+            line.keyword(b"rise", b"`rise`")?;
+            let (rise, _) = line.number(b"a rise in metres")?;
+            line.keyword(b"length", b"`length`")?;
+            let (length, _) = line.number(b"a length")?;
+            Ok(Segment::Hill { rise, length })
+        }
+    }
+}
+
+#[total]
+
+fn feature(line: &mut Line) -> Result<Feature, Diagnostic> {
+    let k = line.word(&FEATURE_WORDS, b"a feature such as lamps or tunnel")?;
+    let kind = match FEATURE_KINDS.get(k) {
+        Some(kind) => *kind,
+        None => FEATURE_KINDS[0],
+    };
+    let mut f = Feature { kind, at: None, span: None, every: None, side: None, offset: None, jitter: None };
+    // Each round reads one option, and an option is at least one token.
+    for _ in 0..line.toks.len() {
+        let col = line.col();
+        let Some(option) = line.option(&FEATURE_OPTIONS, b"an option such as `at` or `side`")? else {
+            break;
+        };
+        let given = match option {
+            0 => f.at.is_some(),
+            1 => f.span.is_some(),
+            2 => f.every.is_some(),
+            3 => f.side.is_some(),
+            4 => f.offset.is_some(),
+            _ => f.jitter.is_some(),
+        };
+        if given {
+            let name = match FEATURE_OPTIONS.get(option) {
+                Some(name) => *name,
+                None => b"",
+            };
+            return Err(line.error(
+                Code::Twice,
+                col,
+                text(&[b"`", name, b"` is given twice in one feature"]),
+                text(&[b"keep one `", name, b"`"]),
+            ));
+        }
+        match option {
+            0 => f.at = Some(line.number(b"a distance")?.0),
+            1 => f.span = Some(line.span()?),
+            2 => f.every = Some(line.number(b"a spacing")?.0),
+            3 => f.side = Some(line.side()?),
+            4 => f.offset = Some(line.number(b"an offset")?.0),
+            _ => f.jitter = Some(line.number(b"a jitter")?.0),
+        }
+    }
+    line.end()?;
+    Ok(f)
+}
+
+/// Reads a `.track` file. On `Err`, every problem found, in line order, then the whole-file ones.
+#[total]
+pub fn parse(text_bytes: &[u8]) -> Result<TrackDef, Vec<Diagnostic>> {
+    let mut p = Parser { def: TrackDef::new(), diags: Vec::new(), first: [0; 8], laps_col: 1 };
+    let spans = line_spans(text_bytes);
+    let mut header = false;
+    for k in 0..spans.len() {
+        let (start, end) = spans[k];
+        let Some(raw) = text_bytes.get(start..end) else {
+            continue;
+        };
+        let bytes = match raw.split_last() {
+            Some((last, rest)) if *last == b'\r' => rest,
+            _ => raw,
+        };
+        let toks = tokens(bytes);
+        let mut line = Line { text: bytes, toks, next: 0, number: one_based(k) };
+        if k == 0 {
+            let a = line.peek();
+            line.next = 1;
+            let b = line.peek();
+            line.next = 2;
+            if let (Some(a), Some(b), None) = (a, b, line.peek()) {
+                header = a.text == b"mimesis-track" && b.text == b"1";
+            }
+            // A header of another version is reported as no header, not read as a statement too.
+            let other_version = match a {
+                Some(tok) => tok.text == b"mimesis-track",
+                None => false,
+            };
+            if header || other_version {
+                continue;
+            }
+            line.next = 0;
+        }
+        if let Err(d) = p.statement(&mut line) {
+            p.diags.push(d);
+        }
+    }
+    let seen_track = p.seen(TRACK);
+    let seen_start = p.seen(START);
+    let seen_laps = p.seen(LAPS);
+    let laps_line = match p.first.get(LAPS) {
+        Some(n) => *n,
+        None => 1,
+    };
+    let mut out = Vec::new();
+    if !header {
+        let mut d = diagnostic(
+            Code::Syntax,
+            1,
+            1,
+            text(&[b"the first line must be `mimesis-track 1`"]),
+            text(&[b"insert `mimesis-track 1` as the first line"]),
+        );
+        d.edits.push(Edit { file: String::new(), line: 1, change: Change::Insert(text(&[b"mimesis-track 1"])) });
+        out.push(d);
+    }
+    for d in p.diags {
+        out.push(d);
+    }
+    let missing = [(seen_track, b"track" as &[u8]), (seen_start, b"start")];
+    for (seen, name) in missing {
+        if !seen {
+            out.push(diagnostic(
+                Code::Missing,
+                1,
+                1,
+                text(&[b"no `", name, b"` statement"]),
+                text(&[b"add a `", name, b"` line"]),
+            ));
+        }
+    }
+    if p.def.segments.len() == 0 {
+        out.push(diagnostic(
+            Code::Missing,
+            1,
+            1,
+            text(&[b"no `segment` statement"]),
+            text(&[b"add a `segment` line"]),
+        ));
+    }
+    if seen_laps && !p.def.close {
+        out.push(diagnostic(
+            Code::LapsWithoutClose,
+            laps_line,
+            p.laps_col,
+            text(&[b"`laps` needs `close auto`: a point-to-point track has no laps"]),
+            text(&[b"add `close auto` or remove `laps`"]),
+        ));
+    }
+    if out.len() == 0 { Ok(p.def) } else { Err(out) }
+}

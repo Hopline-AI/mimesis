@@ -1,0 +1,199 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! A `.track` file as data (specs/0009-assets-schema.md, "Track file"). Lengths and positions are metres and
+//! angles are degrees, all `Fx`; `Angle::from_deg` turns a degree value into an angle where one is needed.
+
+use fixed::Fx;
+
+pub const DEFAULT_SEED: u64 = 1;
+pub const DEFAULT_LAPS: u8 = 3;
+/// 9 m.
+pub const DEFAULT_WIDTH: Fx = Fx { raw: 589824 };
+/// 1.5 m.
+pub const DEFAULT_SHOULDER: Fx = Fx { raw: 98304 };
+pub const MAX_NAME: usize = 63;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Both,
+}
+
+/// `from` to `to` metres along the centreline; `to` is `None` for `end`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub from: Fx,
+    pub to: Option<Fx>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Segment {
+    Straight { length: Fx },
+    /// `bank` is 0 when the statement has none; positive tilts into the curve.
+    Curve { right: bool, radius: Fx, angle: Fx, bank: Fx },
+    Hill { rise: Fx, length: Fx },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FeatureKind {
+    Tunnel,
+    Bridge,
+    Lighthouse,
+    Lamps,
+    Palms,
+    Rocks,
+    Cliffs,
+    Sea,
+    Town,
+    Signs,
+    Harbour,
+}
+
+/// A feature and the options it was given, each at most once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Feature {
+    pub kind: FeatureKind,
+    pub at: Option<Fx>,
+    pub span: Option<Span>,
+    pub every: Option<Fx>,
+    pub side: Option<Side>,
+    pub offset: Option<Fx>,
+    pub jitter: Option<Fx>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Asphalt,
+    Worn,
+    Gravel,
+    Wet,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceSpan {
+    pub surface: Surface,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Barrier {
+    Guardrail,
+    Wall,
+    Sea,
+    None,
+}
+
+/// `span` is `None` for the whole track.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BarrierSpan {
+    pub barrier: Barrier,
+    pub side: Side,
+    pub span: Option<Span>,
+}
+
+/// `oncoming` is `None` for the default, the share of oncoming lanes; `span` is `None` for the whole track.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Traffic {
+    pub density: Fx,
+    pub oncoming: Option<Fx>,
+    pub span: Option<Span>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TriggerKind {
+    Boost,
+    Slick,
+}
+
+/// `d` is the lateral band, `None` for the whole width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Trigger {
+    pub kind: TriggerKind,
+    pub span: Span,
+    pub d: Option<(Fx, Fx)>,
+}
+
+/// The start pose: `x y z` with y up, `heading` 0 towards -Z, positive clockwise from above.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    pub x: Fx,
+    pub y: Fx,
+    pub z: Fx,
+    pub heading: Fx,
+}
+
+/// Defaults are filled in: a file without `seed` has `seed` 1, and so on. `preset` is empty for the game's own.
+#[derive(Drop, PartialEq)]
+pub struct TrackDef {
+    pub name: Vec<u8>,
+    pub seed: u64,
+    pub laps: u8,
+    pub width: Fx,
+    pub shoulder: Fx,
+    pub lanes_fwd: u8,
+    pub lanes_onc: u8,
+    pub preset: Vec<u8>,
+    pub start: Start,
+    pub segments: Vec<Segment>,
+    pub close: bool,
+    pub features: Vec<Feature>,
+    pub surfaces: Vec<SurfaceSpan>,
+    pub barriers: Vec<BarrierSpan>,
+    pub traffic: Vec<Traffic>,
+    pub checkpoints: Vec<Fx>,
+    pub triggers: Vec<Trigger>,
+}
+
+impl TrackDef {
+    /// No name, no start and no segments yet, and every default.
+    #[total]
+    pub fn new() -> TrackDef {
+        let zero = Fx { raw: 0 };
+        TrackDef {
+            name: Vec::new(),
+            seed: DEFAULT_SEED,
+            laps: DEFAULT_LAPS,
+            width: DEFAULT_WIDTH,
+            shoulder: DEFAULT_SHOULDER,
+            lanes_fwd: 1,
+            lanes_onc: 1,
+            preset: Vec::new(),
+            start: Start { x: zero, y: zero, z: zero, heading: zero },
+            segments: Vec::new(),
+            close: false,
+            features: Vec::new(),
+            surfaces: Vec::new(),
+            barriers: Vec::new(),
+            traffic: Vec::new(),
+            checkpoints: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+}
+
+/// The words of each choice, in the order of its enum, as the parser reads them and the writer prints them.
+pub const FEATURE_WORDS: [&[u8]; 11] =
+    [b"tunnel", b"bridge", b"lighthouse", b"lamps", b"palms", b"rocks", b"cliffs", b"sea", b"town", b"signs", b"harbour"];
+pub const FEATURE_KINDS: [FeatureKind; 11] = [
+    FeatureKind::Tunnel,
+    FeatureKind::Bridge,
+    FeatureKind::Lighthouse,
+    FeatureKind::Lamps,
+    FeatureKind::Palms,
+    FeatureKind::Rocks,
+    FeatureKind::Cliffs,
+    FeatureKind::Sea,
+    FeatureKind::Town,
+    FeatureKind::Signs,
+    FeatureKind::Harbour,
+];
+pub const SURFACE_WORDS: [&[u8]; 4] = [b"asphalt", b"worn", b"gravel", b"wet"];
+pub const SURFACES: [Surface; 4] = [Surface::Asphalt, Surface::Worn, Surface::Gravel, Surface::Wet];
+pub const BARRIER_WORDS: [&[u8]; 4] = [b"guardrail", b"wall", b"sea", b"none"];
+pub const BARRIERS: [Barrier; 4] = [Barrier::Guardrail, Barrier::Wall, Barrier::Sea, Barrier::None];
+pub const SIDE_WORDS: [&[u8]; 3] = [b"left", b"right", b"both"];
+pub const SIDES: [Side; 3] = [Side::Left, Side::Right, Side::Both];
+pub const TRIGGER_WORDS: [&[u8]; 2] = [b"boost", b"slick"];
+pub const TRIGGER_KINDS: [TriggerKind; 2] = [TriggerKind::Boost, TriggerKind::Slick];

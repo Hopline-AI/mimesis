@@ -1,0 +1,266 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The canonical text of a `TrackDef`: the singletons in grammar order, then segments, `close`, features, surfaces,
+//! barriers, traffic, checkpoints and triggers, each group in its order in the def. Defaults are left out and
+//! numbers are printed by `write_fx`, so `parse(write(d))` gives back `d`.
+
+use fixed::Fx;
+use textio::{write_fx, write_string};
+
+use crate::def::{
+    Barrier, DEFAULT_LAPS, DEFAULT_SEED, DEFAULT_SHOULDER, DEFAULT_WIDTH, FeatureKind, Segment, Side, Span, Surface,
+    TrackDef, TriggerKind,
+};
+
+#[total]
+
+fn num(out: &mut Vec<u8>, x: Fx) {
+    out.push(b' ');
+    write_fx(out, x);
+}
+
+#[total]
+
+fn word(out: &mut Vec<u8>, w: &[u8]) {
+    out.push(b' ');
+    out.extend_from_slice(w);
+}
+
+/// `v` in decimal: the 20 digits of a `u64` without their leading zeros.
+#[total]
+fn uint(out: &mut Vec<u8>, v: u64) {
+    let mut digits = [b'0'; 20];
+    let mut rest = v;
+    for i in 0..20 {
+        digits[19 - i] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    let mut first = 19;
+    for i in 0..20 {
+        if digits[i] != b'0' {
+            first = i;
+            break;
+        }
+    }
+    out.push(b' ');
+    if let Some(significant) = digits.get(first..) {
+        out.extend_from_slice(significant);
+    }
+}
+
+#[total]
+
+fn span(out: &mut Vec<u8>, s: &Span) {
+    word(out, b"from");
+    num(out, s.from);
+    word(out, b"to");
+    match s.to {
+        Some(to) => num(out, to),
+        None => word(out, b"end"),
+    }
+}
+
+#[total]
+
+fn side(out: &mut Vec<u8>, s: Side) {
+    word(out, b"side");
+    word(
+        out,
+        match s {
+            Side::Left => b"left",
+            Side::Right => b"right",
+            Side::Both => b"both",
+        },
+    );
+}
+
+#[total]
+
+fn feature_word(kind: FeatureKind) -> &'static [u8] {
+    match kind {
+        FeatureKind::Tunnel => b"tunnel",
+        FeatureKind::Bridge => b"bridge",
+        FeatureKind::Lighthouse => b"lighthouse",
+        FeatureKind::Lamps => b"lamps",
+        FeatureKind::Palms => b"palms",
+        FeatureKind::Rocks => b"rocks",
+        FeatureKind::Cliffs => b"cliffs",
+        FeatureKind::Sea => b"sea",
+        FeatureKind::Town => b"town",
+        FeatureKind::Signs => b"signs",
+        FeatureKind::Harbour => b"harbour",
+    }
+}
+
+#[total]
+
+pub fn write(d: &TrackDef) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"mimesis-track 1\ntrack ");
+    write_string(&mut out, d.name.as_slice());
+    out.push(b'\n');
+    if d.seed != DEFAULT_SEED {
+        out.extend_from_slice(b"seed");
+        uint(&mut out, d.seed);
+        out.push(b'\n');
+    }
+    if d.laps != DEFAULT_LAPS {
+        out.extend_from_slice(b"laps");
+        uint(&mut out, d.laps as u64);
+        out.push(b'\n');
+    }
+    if d.width.raw != DEFAULT_WIDTH.raw || d.shoulder.raw != DEFAULT_SHOULDER.raw {
+        out.extend_from_slice(b"width");
+        num(&mut out, d.width);
+        if d.shoulder.raw != DEFAULT_SHOULDER.raw {
+            word(&mut out, b"shoulder");
+            num(&mut out, d.shoulder);
+        }
+        out.push(b'\n');
+    }
+    if d.lanes_fwd != 1 || d.lanes_onc != 1 {
+        out.extend_from_slice(b"lanes");
+        uint(&mut out, d.lanes_fwd as u64);
+        uint(&mut out, d.lanes_onc as u64);
+        out.push(b'\n');
+    }
+    if d.preset.len() > 0 {
+        out.extend_from_slice(b"preset");
+        word(&mut out, d.preset.as_slice());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"start");
+    num(&mut out, d.start.x);
+    num(&mut out, d.start.y);
+    num(&mut out, d.start.z);
+    word(&mut out, b"heading");
+    num(&mut out, d.start.heading);
+    out.push(b'\n');
+    for s in d.segments.iter() {
+        out.extend_from_slice(b"segment");
+        match *s {
+            Segment::Straight { length } => {
+                word(&mut out, b"straight");
+                num(&mut out, length);
+            }
+            Segment::Curve { right, radius, angle, bank } => {
+                word(&mut out, b"curve");
+                word(&mut out, if right { b"right" } else { b"left" });
+                word(&mut out, b"radius");
+                num(&mut out, radius);
+                word(&mut out, b"angle");
+                num(&mut out, angle);
+                if bank.raw != 0 {
+                    word(&mut out, b"bank");
+                    num(&mut out, bank);
+                }
+            }
+            Segment::Hill { rise, length } => {
+                word(&mut out, b"hill");
+                word(&mut out, b"rise");
+                num(&mut out, rise);
+                word(&mut out, b"length");
+                num(&mut out, length);
+            }
+        }
+        out.push(b'\n');
+    }
+    if d.close {
+        out.extend_from_slice(b"close auto\n");
+    }
+    for f in d.features.iter() {
+        out.extend_from_slice(b"feature");
+        word(&mut out, feature_word(f.kind));
+        if let Some(at) = f.at {
+            word(&mut out, b"at");
+            num(&mut out, at);
+        }
+        if let Some(s) = f.span {
+            span(&mut out, &s);
+        }
+        if let Some(every) = f.every {
+            word(&mut out, b"every");
+            num(&mut out, every);
+        }
+        if let Some(s) = f.side {
+            side(&mut out, s);
+        }
+        if let Some(offset) = f.offset {
+            word(&mut out, b"offset");
+            num(&mut out, offset);
+        }
+        if let Some(jitter) = f.jitter {
+            word(&mut out, b"jitter");
+            num(&mut out, jitter);
+        }
+        out.push(b'\n');
+    }
+    for s in d.surfaces.iter() {
+        out.extend_from_slice(b"surface");
+        word(
+            &mut out,
+            match s.surface {
+                Surface::Asphalt => b"asphalt",
+                Surface::Worn => b"worn",
+                Surface::Gravel => b"gravel",
+                Surface::Wet => b"wet",
+            },
+        );
+        span(&mut out, &s.span);
+        out.push(b'\n');
+    }
+    for b in d.barriers.iter() {
+        out.extend_from_slice(b"barrier");
+        word(
+            &mut out,
+            match b.barrier {
+                Barrier::Guardrail => b"guardrail",
+                Barrier::Wall => b"wall",
+                Barrier::Sea => b"sea",
+                Barrier::None => b"none",
+            },
+        );
+        side(&mut out, b.side);
+        if let Some(s) = b.span {
+            span(&mut out, &s);
+        }
+        out.push(b'\n');
+    }
+    for t in d.traffic.iter() {
+        out.extend_from_slice(b"traffic density");
+        num(&mut out, t.density);
+        if let Some(oncoming) = t.oncoming {
+            word(&mut out, b"oncoming");
+            num(&mut out, oncoming);
+        }
+        if let Some(s) = t.span {
+            span(&mut out, &s);
+        }
+        out.push(b'\n');
+    }
+    for at in d.checkpoints.iter() {
+        out.extend_from_slice(b"checkpoint at");
+        num(&mut out, *at);
+        out.push(b'\n');
+    }
+    for t in d.triggers.iter() {
+        out.extend_from_slice(b"trigger");
+        word(
+            &mut out,
+            match t.kind {
+                TriggerKind::Boost => b"boost",
+                TriggerKind::Slick => b"slick",
+            },
+        );
+        span(&mut out, &t.span);
+        if let Some((a, b)) = t.d {
+            word(&mut out, b"d");
+            num(&mut out, a);
+            out.extend_from_slice(b"..");
+            write_fx(&mut out, b);
+        }
+        out.push(b'\n');
+    }
+    out
+}
