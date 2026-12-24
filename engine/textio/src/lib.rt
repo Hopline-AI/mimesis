@@ -4,14 +4,19 @@
 //! Line-oriented text, shared by the scene, prefab, input map, replay, tuning and track formats
 //! (specs/0005-ecs-scene.md, "engine/textio"). A `Lexer` hands out the lines that are neither blank nor comments, and
 //! a `Line` reads tokens from left to right. The writers print what the readers read back: `write_fx` prints the
-//! shortest decimal with at most 5 fraction digits that reads back as the same `Fx`.
+//! shortest decimal with at most 5 fraction digits that reads back as the same `Fx`. `fx_import` and `fxw_import` read
+//! what exporters write, with exponents and any number of digits, exactly; only the OBJ and glTF importers use them.
 
 #![targets("x86_64-linux")]
 
+mod import;
 mod line;
 mod write;
 #[cfg(test)]
+mod import_tests;
+#[cfg(test)]
 mod tests;
 
+pub use import::{fx_import, fxw_import};
 pub use line::{Lexer, Line, TextErr, TextError};
 pub use write::{write_fx, write_fxw, write_int, write_string, write_vec3};
