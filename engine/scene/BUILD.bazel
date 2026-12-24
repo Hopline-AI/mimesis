@@ -51,14 +51,15 @@ test_suite(
     ],
 )
 
-# Every test of the crate: the text format's, the hierarchy's, and the hierarchy under a counting allocator, which
-# must allocate nothing.
+# Every test of the crate: the text format's, the hierarchy's, the scene and snapshot round trips, and the hierarchy
+# under a counting allocator, which must allocate nothing.
 test_suite(
     name = "tests",
     tests = [
         ":fixtures",
         ":unit",
         ":roundtrip",
+        ":snapshot_tests",
         "//engine/scene/doc:unit",
         "//engine/scene/tests/no_alloc:tests",
     ],
@@ -68,4 +69,10 @@ test_suite(
 test_suite(
     name = "roundtrip",
     tests = ["//engine/scene/tests/roundtrip"],
+)
+
+# For 500 random worlds, decode(encode(w)) is w and encode is canonical; and each SNP code has bytes that give it.
+test_suite(
+    name = "snapshot_tests",
+    tests = ["//engine/scene/tests/snapshot"],
 )

@@ -13,6 +13,7 @@ from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
 from std.Path use ◌≡◌
+from Rattle.ecs.specs use Descending
 
 -- `x` put in at `at`.
 abbrev pub inserted : List ℕ → ℕ → ℕ → List ℕ
@@ -61,3 +62,19 @@ still-dead xs i j was =
           ]
       | inr other ↦ grind (get_or-set-ne xs i j false true other, was)
     ]
+
+-- Putting an index below every free one at the end keeps `free` descending.
+pub descending-snoc : (xs : List ℕ) (x : ℕ) → Descending xs → ((k : ℕ) → k < length xs → x < get_or xs k 0)
+    → Descending (xs ++ [ x ])
+descending-snoc xs x d above j k jk kl =
+  let n = length xs in
+  let lj : j < n = omega (jk, kl, length-append xs [ x ]) in
+  let aj : get_or (xs ++ [ x ]) j 0 ≡ get_or xs j 0 = get_or-append xs [ x ] 0 j lj in
+  let cases : (k < n) ⊎ (n ≤ k) = omega in
+  elim cases [
+    | inl lk ↦ grind (aj, get_or-append xs [ x ] 0 k lk, d j k jk lk)
+    | inr gk ↦
+        let ak : get_or (xs ++ [ x ]) k 0 ≡ get_or [ x ] (k - n) 0 = get_or-append_right xs [ x ] 0 k gk in
+        let zero : k - n ≡ 0 = omega (kl, length-append xs [ x ], gk) in
+        grind (aj, ak, zero, above j lj)
+  ]

@@ -6,11 +6,12 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.ecs.crate.given use
-    entity-impl-Entities-despawn-given, entity-impl-Entities-with_capacity-given, sparse-SparseSet-is_parametric-goal,
+    entity-impl-Entities-despawn-given, entity-impl-Entities-restore-given, entity-impl-Entities-with_capacity-given,
+    sparse-SparseSet-is_parametric-goal,
     sparse-impl-SparseSet-T-clear-given, sparse-impl-SparseSet-T-with_capacity-given
-from Rattle.ecs.specs use living
-from RattleGenerated.Prelude use ℕ, ◌-◌, ◌<◌, ◌≤◌
-from native.List use get_or, length
+from Rattle.ecs.specs use Descending, living
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use drop, get_or, length
 from std.Bool use false, true
 from std.Path use ◌≡◌
 
@@ -26,6 +27,19 @@ entity-impl-Entities-with_capacity = record {
     × ((k : ℕ) → k < now.i → get_or now.free k 0 ≡ now.cap - 1 - k)
     × (living now.alive ≡ 0);
   loop-i-measure = λ now. now.cap - now.i;
+}
+
+-- The slots from `i` on are done: each dead one is free, highest first.
+abbrev pub entity-impl-Entities-restore {𝓁} : entity-impl-Entities-restore-given {𝓁, _}
+entity-impl-Entities-restore = record {
+  loop-i = λ now.
+    (now.i ≤ now.cap)
+    × ((k : ℕ) → k < length now.free
+        → (now.i ≤ get_or now.free k 0) × (get_or now.free k 0 < now.cap)
+          × (get_or now.alive (get_or now.free k 0) true ≡ false))
+    × Descending now.free
+    × (length now.free + living (drop now.i now.alive) ≡ now.cap - now.i);
+  loop-i-measure = λ now. now.i;
 }
 
 -- Every free index before `at` is above `e.index`.

@@ -49,6 +49,37 @@ fn spawning_reuses_the_lowest_free_slot() {
 }
 
 #[test]
+fn restored_slots_spawn_as_the_slots_they_were_read_from() {
+    let mut live = Entities::with_capacity(5).unwrap();
+    let a = spawned(&mut live);
+    let b = spawned(&mut live);
+    let c = spawned(&mut live);
+    let d = spawned(&mut live);
+    assert!(live.despawn(d) && live.despawn(b));
+    // Slots 1 and 3 were despawned, so their generation is 1; slot 4 was never used.
+    let mut gens: Vec<u32> = Vec::new();
+    let mut alive: Vec<bool> = Vec::new();
+    gens.push(0);
+    gens.push(1);
+    gens.push(0);
+    gens.push(1);
+    gens.push(0);
+    alive.push(true);
+    alive.push(false);
+    alive.push(true);
+    alive.push(false);
+    alive.push(false);
+    let mut back = Entities::restore(gens, alive).unwrap();
+    assert!(back.gens() == live.gens() && back.alive() == live.alive() && back.capacity() == 5);
+    assert!(back.alive_count() == 2 && back.is_alive(a) && back.is_alive(c) && !back.is_alive(b));
+    // The free slots come back lowest first, as they would have after the despawns.
+    assert!(back.spawn().ok() == live.spawn().ok());
+    assert!(back.spawn().ok() == live.spawn().ok());
+    assert!(back.spawn().ok() == live.spawn().ok());
+    assert!(is_full(back.spawn()) && is_full(live.spawn()));
+}
+
+#[test]
 fn the_order_of_despawns_does_not_change_later_spawns() {
     let mut a = Entities::with_capacity(6).unwrap();
     let mut b = Entities::with_capacity(6).unwrap();

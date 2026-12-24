@@ -154,6 +154,45 @@ pub fn decode_world(w: &mut World, r: &mut Reader) -> Result<(), Corrupt> {
     Ok(())
 }
 
+/// Each set's capacity, in schema order: what a snapshot keeps of the `Capacities` that
+/// the world was made with, besides its entity capacity.
+#[total]
+pub fn encode_capacities(w: &World, out: &mut Vec<u8>) {
+    put_u32(out, w.transform.capacity());
+    put_u32(out, w.global_transform.capacity());
+    put_u32(out, w.parent.capacity());
+    put_u32(out, w.name.capacity());
+    put_u32(out, w.velocity.capacity());
+    put_u32(out, w.mesh_renderer.capacity());
+    put_u32(out, w.camera.capacity());
+}
+
+/// What `encode_capacities` wrote, for a world with room for `entities` entities, or
+/// `None` if the bytes end first. Event buffers keep their `cap=`, which no scene changes.
+#[total]
+pub fn decode_capacities(r: &mut Reader, entities: u32) -> Option<Capacities> {
+    let mut c = Capacities::new(entities);
+    c.transform = r.get_u32()?;
+    c.global_transform = r.get_u32()?;
+    c.parent = r.get_u32()?;
+    c.name = r.get_u32()?;
+    c.velocity = r.get_u32()?;
+    c.mesh_renderer = r.get_u32()?;
+    c.camera = r.get_u32()?;
+    Some(c)
+}
+
+/// Whether every value in every set that isn't derived belongs to a live entity.
+#[total]
+pub fn owners_alive(w: &World) -> bool {
+    crate::stored::owners_alive(&w.transform, &w.entities)
+        && crate::stored::owners_alive(&w.parent, &w.entities)
+        && crate::stored::owners_alive(&w.name, &w.entities)
+        && crate::stored::owners_alive(&w.velocity, &w.entities)
+        && crate::stored::owners_alive(&w.mesh_renderer, &w.entities)
+        && crate::stored::owners_alive(&w.camera, &w.entities)
+}
+
 // component Transform
 
 #[total]

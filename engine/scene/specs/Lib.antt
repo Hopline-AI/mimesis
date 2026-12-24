@@ -1,7 +1,9 @@
 -- Copyright 2026 Hopline Private Limited
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 
--- What `set_parent`'s contract is stated in (specs/0005-ecs-scene.md, "engine/scene").
+-- What `set_parent`'s contract is stated in (specs/0005-ecs-scene.md, "engine/scene"), and the snapshot bytes.
+
+pub mod Snapshot
 
 from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.components.types use generated-types-Parent

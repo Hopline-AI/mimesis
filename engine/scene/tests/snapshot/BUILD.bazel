@@ -1,0 +1,29 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Binary snapshots over random worlds (specs/0005-ecs-scene.md, "Binary snapshots"): 500 worlds with despawns and
+# respawns read back as themselves, and every SNP code has bytes that give it. `bazel test
+# //engine/scene:snapshot_tests` runs it.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "snapshot_lib",
+    deps = [
+        "//engine/components",
+        "//engine/diag",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/scene",
+        "//engine/scene/tests/roundtrip:roundtrip_lib",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "snapshot",
+    size = "small",
+    crate = ":snapshot_lib",
+    visibility = ["//engine/scene:__pkg__"],
+)

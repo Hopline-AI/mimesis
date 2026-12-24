@@ -5,7 +5,9 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
 from Rattle.ecs.specs use living
-from native.List use get_or, length, set
+from native.List use drop, get_elem?, get_or, length, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from RattleGenerated.Prelude use Some, cond
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, ◌≡◌
@@ -40,3 +42,9 @@ living-set-false (true ∷ xs) zero _ _ = refl
 living-set-false (false ∷ xs) zero _ was = absurd (cc was)
 living-set-false (true ∷ xs) (suc i) lt was = ap suc (living-set-false xs i omega was)
 living-set-false (false ∷ xs) (suc i) lt was = living-set-false xs i omega was
+
+-- Counting the live slots from `i` on: slot `i`, then those after it.
+pub living-drop : (xs : List Bool) (i : ℕ) {b : Bool} → get_elem? xs i ≡ Some b
+    → living (drop i xs) ≡ cond b (suc (living (drop (i + 1) xs))) (living (drop (i + 1) xs))
+unfolding living
+living-drop xs i found = ap living (drop_next xs i found)

@@ -38,7 +38,7 @@ fn v3(rng: &mut Rng, lo: i32, hi: i32) -> Vec3
 const WORLD: i32 = 1073741824;
 
 /// Inserts `v` if it is in range and fits, as `load` does.
-fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+pub fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
     requires { All T-Stored.in_range set.old.dense }
     ensures { All T-Stored.in_range set.new.dense }
 {

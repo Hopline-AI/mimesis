@@ -1,0 +1,539 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- Why each snapshot reader gives back what its writer wrote (specs.Snapshot): the header and entity table round
+-- trip.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Snapshot ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.components.specs.Codec use enc-list, enc-rng, enc-u16, enc-u32, enc-u64, enc-u8
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.fixed.types use rng-Rng
+from Rattle.scene.crate.needs use
+    snapshot-bit_at-returns-goal, snapshot-get_bits-loop-j-preserved-goal,
+    snapshot-get_bits-returns-clause-unnamed-3-goal, snapshot-get_bits-returns-in_err-v-clause-unnamed-3-goal,
+    snapshot-get_bits-returns-then-not-unpack-clause-unnamed-3-goal, snapshot-get_head-returns-clause-unnamed-3-goal,
+    snapshot-get_head-returns-else-get_bits-clause-unnamed-3-goal,
+    snapshot-get_head-returns-else-get_rng-clause-unnamed-3-goal,
+    snapshot-get_head-returns-else-get_u32-clause-unnamed-3-goal,
+    snapshot-get_head-returns-else-get_u32s-clause-unnamed-3-goal,
+    snapshot-get_head-returns-then-cap-gt16777215-clause-unnamed-3-goal, snapshot-get_u32s-loop-i-preserved-goal,
+    snapshot-get_u32s-returns-clause-unnamed-3-goal, snapshot-get_u32s-returns-in_err-x-clause-unnamed-3-goal,
+    snapshot-preamble-returns-clause-unnamed-2-goal, snapshot-preamble-returns-then-not-eq-2-clause-unnamed-2-goal,
+    snapshot-put_bits-loop-j-preserved-goal, snapshot-put_bits-returns-goal, snapshot-put_head-returns-goal,
+    snapshot-put_u32s-loop-x-preserved-goal, snapshot-put_u32s-returns-goal, snapshot-unpack-loop-t-init-goal,
+    snapshot-unpack-loop-t-preserved-goal, snapshot-unpack-returns-clause-unnamed-2-goal
+from Rattle.scene.specs.Snapshot use bit, bitmap, byte, bytes, enc-head, preamble
+from native.Bool use eqb
+from native.List use
+    drop, drop-drop, drop-eq-get_or-cons, drop_of_length-le, get_or, get_or-drop, length, length-append, length-drop,
+    length-take_of_le, take, take-add, take-suc, take_of_length-le
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lemmas
+
+pub then : {o0 o1 o2 a b : List ℕ} → o1 ≡ o0 ++ a → o2 ≡ o1 ++ b → o2 ≡ o0 ++ (a ++ b)
+then p q = grind (p, q, append_assoc)
+
+-- The first eight bits of `xs` as a byte, each bit read with `get_or`, as `put_bits` adds them up.
+pub byte-take8 : (xs : List Bool)
+    → byte (take 8 xs)
+      ≡ bit (get_or xs 0 false) + 2 * bit (get_or xs 1 false) + 4 * bit (get_or xs 2 false)
+        + 8 * bit (get_or xs 3 false) + 16 * bit (get_or xs 4 false) + 32 * bit (get_or xs 5 false)
+        + 64 * bit (get_or xs 6 false) + 128 * bit (get_or xs 7 false)
+byte-take8 [] = omega
+byte-take8 (a ∷ []) = omega
+byte-take8 (a ∷ b ∷ []) = omega
+byte-take8 (a ∷ b ∷ c ∷ []) = omega
+byte-take8 (a ∷ b ∷ c ∷ d ∷ []) = omega
+byte-take8 (a ∷ b ∷ c ∷ d ∷ e ∷ []) = omega
+byte-take8 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) = omega
+byte-take8 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ []) = omega
+byte-take8 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) = omega
+
+-- A byte's lowest bit, and the bits above it.
+pub halves : (b : Bool) (rest : ℕ) → (eqb ((bit b + 2 * rest) % 2) 1 ≡ b) × ((bit b + 2 * rest) / 2 ≡ rest)
+halves true rest = let low : (1 + 2 * rest) % 2 ≡ 1 = omega in (ap (λ x. eqb x 1) low, omega)
+halves false rest = let low : (0 + 2 * rest) % 2 ≡ 0 = omega in (ap (λ x. eqb x 1) low, omega)
+
+-- `bytes` with one more byte to go.
+pub bytes-next : (k : ℕ) (xs : List Bool) (j : ℕ)
+    → bytes (suc k) (drop (8 * j) xs) ≡ byte (take 8 (drop (8 * j) xs)) ∷ bytes k (drop (8 * (j + 1)) xs)
+bytes-next k xs j =
+  let eight : 8 * j + 8 ≡ 8 * (j + 1) = omega in
+  ap (λ ys. byte (take 8 (drop (8 * j) xs)) ∷ bytes k ys) (drop-drop 8 (8 * j) xs ∙ ap (λ n. drop n xs) eight)
+
+-- `bytes` with `k ≡ suc` of something.
+pub bytes-more : (k : ℕ) (xs : List Bool) (j : ℕ) → 0 < k
+    → bytes k (drop (8 * j) xs) ≡ byte (take 8 (drop (8 * j) xs)) ∷ bytes (k - 1) (drop (8 * (j + 1)) xs)
+bytes-more k xs j pos =
+  let one : k ≡ suc (k - 1) = omega in
+  ap (λ n. bytes n (drop (8 * j) xs)) one ∙ bytes-next (k - 1) xs j
+
+-- The bits of byte `j` that `get_bits` unpacks: eight, or fewer in the last byte.
+pub chunk-length : (xs : List Bool) (j n left len : ℕ) → length xs ≡ n → left ≡ n - 8 * j
+    → ((left < 8) × (len ≡ left)) ⊎ ((8 ≤ left) × (len ≡ 8))
+    → length (take 8 (drop (8 * j) xs)) ≡ len
+chunk-length xs j n left len size is way =
+  let ys = drop (8 * j) xs in
+  let s : length ys ≡ left = grind (length-drop (8 * j) xs, size, is) in
+  elim way [
+    | inl w ↦ grind (take_of_length-le ys {i = 8} (omega (s, w.0)), s, w.1)
+    | inr w ↦ grind (length-take_of_le 8 ys (omega (s, w.0)), w.1)
+  ]
+
+-- ---- `put_u32s`
+
+pub snapshot-put_u32s-loop-x-preserved {𝓁} : snapshot-put_u32s-loop-x-preserved-goal {𝓁}
+snapshot-put_u32s-loop-x-preserved known =
+  grind (known.loop-x.invariant, known.next.ensures.value, known.in-Some.is, known.put_u32.ensures.value, append_assoc)
+
+pub snapshot-put_u32s-returns {𝓁} : snapshot-put_u32s-returns-goal {𝓁}
+snapshot-put_u32s-returns known =
+  grind (known.loop-x.invariant, known.next.ensures.value, known.in-None.is, known.end-out, append-nil)
+
+-- ---- `bit_at`
+
+pub snapshot-bit_at-returns {𝓁} : snapshot-bit_at-returns-goal {𝓁}
+snapshot-bit_at-returns known = elim known.after-if-t-len.branch [
+  | inl way ↦ grind (with_elements, way.element-bits.is, way.if-bits.is, way.value-is)
+  | inr way ↦ elim way.not-then-t-len.branch [
+      | inl w ↦
+          let beyond : length known.args.bits.now ≤ known.args.i + known.args.t =
+            omega (w.if-t-len.is, known.len.ensures.value, known.requires) in
+          grind (with_elements, beyond, way.value-is)
+      | inr w ↦ grind (with_elements, w.element-bits.is, w.if-bits.is, way.value-is)
+    ]
+]
+
+-- ---- `put_bits`
+
+pub snapshot-put_bits-loop-j-preserved {𝓁} : snapshot-put_bits-loop-j-preserved-goal {𝓁}
+snapshot-put_bits-loop-j-preserved known =
+  let inv = known.loop-j.invariant in
+  let xs = known.args.bits.now in
+  let j = known.loop-j.j in
+  let ys = drop (8 * j) xs in
+  let at : (t : ℕ) → get_or ys t false ≡ get_or xs (known.i.result + t) false =
+    λ t. get_or-drop (8 * j) xs t false ∙ ap (λ n. get_or xs (n + t) false) (sym known.i.is) in
+  let b0 : known.bit_at.result ≡ bit (get_or ys 0 false) = grind (known.bit_at.ensures.value, at 0) in
+  let b1 : known.bit_at-2.result ≡ bit (get_or ys 1 false) = grind (known.bit_at-2.ensures.value, at 1) in
+  let b2 : known.bit_at-3.result ≡ bit (get_or ys 2 false) = grind (known.bit_at-3.ensures.value, at 2) in
+  let b3 : known.bit_at-4.result ≡ bit (get_or ys 3 false) = grind (known.bit_at-4.ensures.value, at 3) in
+  let b4 : known.bit_at-5.result ≡ bit (get_or ys 4 false) = grind (known.bit_at-5.ensures.value, at 4) in
+  let b5 : known.bit_at-6.result ≡ bit (get_or ys 5 false) = grind (known.bit_at-6.ensures.value, at 5) in
+  let b6 : known.bit_at-7.result ≡ bit (get_or ys 6 false) = grind (known.bit_at-7.ensures.value, at 6) in
+  let b7 : known.bit_at-8.result ≡ bit (get_or ys 7 false) = grind (known.bit_at-8.ensures.value, at 7) in
+  let v : known.v.result ≡ byte (take 8 ys) = omega (known.v.is, b0, b1, b2, b3, b4, b5, b6, b7, byte-take8 ys) in
+  let more = bytes-more (known.m.result - j) xs j (omega (known.loop-j-test.is)) in
+  let left : known.m.result - j - 1 ≡ known.m.result - known.j.result = omega (known.j.is) in
+  let step : j + 1 ≡ known.j.result = omega (known.j.is) in
+  let next : drop (8 * (j + 1)) xs ≡ drop (8 * known.j.result) xs = ap (λ n. drop (8 * n) xs) step in
+  ( inv.0
+  , inv.1
+  , omega (inv.2, known.loop-j-test.is, known.j.is)
+  , grind (known.push.ensures.value, inv.3, more, v, left, next, append_assoc) )
+
+pub snapshot-put_bits-returns {𝓁} : snapshot-put_bits-returns-goal {𝓁}
+snapshot-put_bits-returns known =
+  let inv = known.loop-j.invariant in
+  let none : known.m.result - known.loop-j.j ≡ 0 = omega (inv.2, known.loop-j-test.is) in
+  grind (inv.3, known.end-out, ap (λ k. bytes k (drop (8 * known.loop-j.j) known.args.bits.now)) none, append-nil)
+
+-- ---- `unpack`
+
+pub snapshot-unpack-loop-t-init {𝓁} : snapshot-unpack-loop-t-init-goal {𝓁}
+snapshot-unpack-loop-t-init known = (omega, omega, λ ys len v. (v, grind (append-nil)))
+
+pub snapshot-unpack-loop-t-preserved {𝓁} : snapshot-unpack-loop-t-preserved-goal {𝓁}
+snapshot-unpack-loop-t-preserved known =
+  let inv = known.loop-t.invariant in
+  let t = known.loop-t.t in
+  ( omega (known.loop-t-test.is, known.t.is)
+  , grind (known.push.ensures.value, inv.1, known.t.is, length-append known.loop-t.bits [ eqb (known.loop-t.u % 2) 1 ])
+  , λ ys len v.
+      let now = inv.2 ys len v in
+      let lt : t < length ys = omega (known.loop-t-test.is, len) in
+      let y = get_or ys t false in
+      let split : byte (drop t ys) ≡ bit y + 2 * byte (drop (suc t) ys) =
+        ap byte (drop-eq-get_or-cons ys t false lt) in
+      let h = halves y (byte (drop (suc t) ys)) in
+      let u : known.loop-t.u ≡ bit y + 2 * byte (drop (suc t) ys) = now.0 ∙ split in
+      ( grind (known.u.is, u, h.1, known.t.is)
+      , grind (known.push.ensures.value, now.1, u, h.0, take-suc ys t false lt, known.t.is, append_assoc) ) )
+
+pub snapshot-unpack-returns-clause-unnamed-2 {𝓁} : snapshot-unpack-returns-clause-unnamed-2-goal {𝓁}
+snapshot-unpack-returns-clause-unnamed-2 known = λ ys len v.
+  let inv = known.loop-t.invariant in
+  let now = inv.2 ys len v in
+  let all : known.loop-t.t ≡ length ys = omega (inv.0, known.loop-t-test.is, len) in
+  let gone : drop known.loop-t.t ys ≡ [] = drop_of_length-le ys (omega (all)) in
+  let kept : take known.loop-t.t ys ≡ ys = take_of_length-le ys (omega (all)) in
+  (grind (now.0, gone), grind (known.end-bits, now.1, kept))
+
+-- ---- `get_u32s`
+
+pub snapshot-get_u32s-returns-in_err-x-clause-unnamed-3 {𝓁} :
+    snapshot-get_u32s-returns-in_err-x-clause-unnamed-3-goal {𝓁}
+snapshot-get_u32s-returns-in_err-x-clause-unnamed-3 known = λ gs rest len at.
+  let inv = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let now = inv.3 gs rest len at in
+  let lt : i < length gs = omega (known.loop-i-test.is, len) in
+  let same : known.loop-i.r.bytes.now ≡ known.args.r.old.bytes.now = ap (λ b. b.now) inv.1 in
+  let here : drop known.loop-i.r.at known.loop-i.r.bytes.now
+      ≡ enc-u32 (get_or gs i 0) ++ (enc-list enc-u32 (drop (suc i) gs) ++ rest) =
+    grind (same, now.0, drop-eq-get_or-cons gs i 0 lt, append_assoc) in
+  let k = known.get_u32-x.ensures.value.1 (get_or gs i 0) (enc-list enc-u32 (drop (suc i) gs) ++ rest) tt here in
+  grind (k.0, known.in_err-x.is)
+
+pub snapshot-get_u32s-loop-i-preserved {𝓁} : snapshot-get_u32s-loop-i-preserved-goal {𝓁}
+snapshot-get_u32s-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let rd = known.get_u32-x.ensures.value in
+  ( omega (known.loop-i-test.is, known.i.is)
+  , grind (rd.0, inv.1)
+  , grind (known.push.ensures.value, inv.2, known.i.is, length-append known.loop-i.xs [ known.in_ok-x.field-0 ])
+  , λ gs rest len at.
+      let now = inv.3 gs rest len at in
+      let lt : i < length gs = omega (known.loop-i-test.is, len) in
+      let g = get_or gs i 0 in
+      let same : known.loop-i.r.bytes.now ≡ known.args.r.old.bytes.now = ap (λ b. b.now) inv.1 in
+      let here : drop known.loop-i.r.at known.loop-i.r.bytes.now
+          ≡ enc-u32 g ++ (enc-list enc-u32 (drop (suc i) gs) ++ rest) =
+        grind (same, now.0, drop-eq-get_or-cons gs i 0 lt, append_assoc) in
+      let k = rd.1 g (enc-list enc-u32 (drop (suc i) gs) ++ rest) tt here in
+      let got : known.in_ok-x.field-0 ≡ g = grind (k.0, known.in_ok-x.is) in
+      ( grind (k.1, same, known.i.is)
+      , grind (known.push.ensures.value, now.1, got, take-suc gs i 0 lt, known.i.is) ) )
+
+pub snapshot-get_u32s-returns-clause-unnamed-3 {𝓁} : snapshot-get_u32s-returns-clause-unnamed-3-goal {𝓁}
+snapshot-get_u32s-returns-clause-unnamed-3 known = λ gs rest len at.
+  let inv = known.loop-i.invariant in
+  let now = inv.3 gs rest len at in
+  let all : length gs ≤ known.loop-i.i = omega (inv.0, known.loop-i-test.is, len) in
+  let same : known.loop-i.r.bytes.now ≡ known.args.r.old.bytes.now = ap (λ b. b.now) inv.1 in
+  ( grind (now.1, take_of_length-le gs all)
+  , grind (now.0, known.end-r, drop_of_length-le gs all, same) )
+
+-- ---- `get_bits`
+
+-- The byte that slot `8 * j` starts, and what is after it.
+pub snapshot-get_bits-returns-in_err-v-clause-unnamed-3 {𝓁} :
+    snapshot-get_bits-returns-in_err-v-clause-unnamed-3-goal {𝓁}
+snapshot-get_bits-returns-in_err-v-clause-unnamed-3 known = λ xs rest len at.
+  let inv = known.loop-j.invariant in
+  let j = known.loop-j.j in
+  let now = inv.4 xs rest len at in
+  let same : known.loop-j.r.bytes.now ≡ known.args.r.old.bytes.now = ap (λ b. b.now) inv.2 in
+  let more = bytes-more (known.m.result - j) xs j (omega (known.loop-j-test.is)) in
+  let after = bytes (known.m.result - j - 1) (drop (8 * (j + 1)) xs) ++ rest in
+  let here : drop known.loop-j.r.at known.loop-j.r.bytes.now ≡ enc-u8 (byte (take 8 (drop (8 * j) xs))) ++ after =
+    grind (same, now.0, more) in
+  let k = known.get_u8-v.ensures.value.1 (byte (take 8 (drop (8 * j) xs))) after tt here in
+  grind (k.0, known.in_err-v.is)
+
+pub snapshot-get_bits-returns-then-not-unpack-clause-unnamed-3 {𝓁} :
+    snapshot-get_bits-returns-then-not-unpack-clause-unnamed-3-goal {𝓁}
+snapshot-get_bits-returns-then-not-unpack-clause-unnamed-3 known = λ xs rest len at.
+  let inv = known.loop-j.invariant in
+  let j = known.loop-j.j in
+  let now = inv.4 xs rest len at in
+  let ys = take 8 (drop (8 * j) xs) in
+  let same : known.loop-j.r.bytes.now ≡ known.args.r.old.bytes.now = ap (λ b. b.now) inv.2 in
+  let more = bytes-more (known.m.result - j) xs j (omega (known.loop-j-test.is)) in
+  let after = bytes (known.m.result - j - 1) (drop (8 * (j + 1)) xs) ++ rest in
+  let here : drop known.loop-j.r.at known.loop-j.r.bytes.now ≡ enc-u8 (byte ys) ++ after = grind (same, now.0, more) in
+  let k = known.get_u8-v.ensures.value.1 (byte ys) after tt here in
+  let got : known.in_ok-v.field-0 ≡ byte ys = grind (k.0, known.in_ok-v.is) in
+  let way : ((known.left.result < 8) × (known.if-left-lt8.value ≡ known.left.result))
+      ⊎ ((8 ≤ known.left.result) × (known.if-left-lt8.value ≡ 8)) = elim known.if-left-lt8.branch [
+    | inl w ↦ inl (w.if-left-lt8.is, w.value-is)
+    | inr w ↦ inr (w.if-left-lt8.is, w.value-is)
+  ] in
+  let up = known.unpack.ensures.unnamed-2 ys (chunk-length xs j known.args.n known.left.result
+    known.if-left-lt8.value len known.left.is way) got in
+  grind (up.0, known.if-not-unpack.is)
+
+pub snapshot-get_bits-loop-j-preserved {𝓁} : snapshot-get_bits-loop-j-preserved-goal {𝓁}
+snapshot-get_bits-loop-j-preserved known =
+  let inv = known.loop-j.invariant in
+  let j = known.loop-j.j in
+  let m = known.m.result in
+  let same : known.loop-j.r.bytes.now ≡ known.args.r.old.bytes.now = ap (λ b. b.now) inv.2 in
+  let step : j + 1 ≡ known.j.result = omega (known.j.is) in
+  let left : m - j - 1 ≡ m - known.j.result = omega (known.j.is) in
+  let way : ((known.left.result < 8) × (known.if-left-lt8.value ≡ known.left.result))
+      ⊎ ((8 ≤ known.left.result) × (known.if-left-lt8.value ≡ 8)) = elim known.if-left-lt8.branch [
+    | inl w ↦ inl (w.if-left-lt8.is, w.value-is)
+    | inr w ↦ inr (w.if-left-lt8.is, w.value-is)
+  ] in
+  let grown : length known.borrow-unpack.new ≡ length known.loop-j.bits + known.if-left-lt8.value =
+    known.unpack.ensures.value in
+  ( inv.0
+  , omega (inv.1, known.loop-j-test.is, known.j.is)
+  , grind (known.get_u8-v.ensures.value.0, inv.2)
+  , elim way [
+      | inl w ↦ omega (grown, inv.3, w.0, w.1, known.left.is, known.j.is)
+      | inr w ↦ omega (grown, inv.3, w.0, w.1, known.left.is, known.j.is)
+    ]
+  , λ xs rest len at.
+      let now = inv.4 xs rest len at in
+      let ys = take 8 (drop (8 * j) xs) in
+      let more = bytes-more (m - j) xs j (omega (known.loop-j-test.is)) in
+      let after = bytes (m - j - 1) (drop (8 * (j + 1)) xs) ++ rest in
+      let here : drop known.loop-j.r.at known.loop-j.r.bytes.now ≡ enc-u8 (byte ys) ++ after =
+        grind (same, now.0, more) in
+      let k = known.get_u8-v.ensures.value.1 (byte ys) after tt here in
+      let got : known.in_ok-v.field-0 ≡ byte ys = grind (k.0, known.in_ok-v.is) in
+      let up = known.unpack.ensures.unnamed-2 ys (chunk-length xs j known.args.n known.left.result
+        known.if-left-lt8.value len known.left.is way) got in
+      let eight : 8 * j + 8 ≡ 8 * known.j.result = omega (known.j.is) in
+      let next : drop (8 * (j + 1)) xs ≡ drop (8 * known.j.result) xs = ap (λ n. drop (8 * n) xs) step in
+      ( grind (k.1, same, left, next)
+      , grind (up.1, now.1, take-add (8 * j) 8 xs, ap (λ n. take n xs) eight) ) )
+
+pub snapshot-get_bits-returns-clause-unnamed-3 {𝓁} : snapshot-get_bits-returns-clause-unnamed-3-goal {𝓁}
+snapshot-get_bits-returns-clause-unnamed-3 known = λ xs rest len at.
+  let inv = known.loop-j.invariant in
+  let j = known.loop-j.j in
+  let now = inv.4 xs rest len at in
+  let same : known.loop-j.r.bytes.now ≡ known.args.r.old.bytes.now = ap (λ b. b.now) inv.2 in
+  let none : known.m.result - j ≡ 0 = omega (inv.1, known.loop-j-test.is) in
+  let all : length xs ≤ 8 * j = omega (inv.0, inv.1, known.loop-j-test.is, len) in
+  ( grind (now.1, take_of_length-le xs {i = 8 * j} all)
+  , grind (now.0, ap (λ k. bytes k (drop (8 * j) xs)) none, known.end-r, same) )
+
+-- ---- `preamble`
+
+pub snapshot-preamble-returns-clause-unnamed-2 {𝓁} : snapshot-preamble-returns-clause-unnamed-2-goal {𝓁}
+snapshot-preamble-returns-clause-unnamed-2 known = λ rest at.
+  let b0 = known.args.r.old.bytes.now in
+  let k1 = known.get_u8-m.ensures.value.1 77 (83 ∷ 78 ∷ 80 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt at in
+  let e1 : known.borrow-get_u8.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-m.ensures.value.0 in
+  let k2 = known.get_u8-s.ensures.value.1 83 (78 ∷ 80 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u8-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-s.ensures.value.0 ∙ e1 in
+  let k3 = known.get_u8-n.ensures.value.1 78 (80 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt (grind (e1, e2, k2.1)) in
+  let e3 : known.borrow-get_u8-3.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-n.ensures.value.0 ∙ e2 in
+  let k4 = known.get_u8-p.ensures.value.1 80 (1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt (grind (e2, e3, k3.1)) in
+  let e4 : known.borrow-get_u8-4.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-p.ensures.value.0 ∙ e3 in
+  let k5 = known.get_u16-version.ensures.value.1 1 (0 ∷ 0 ∷ rest) tt (grind (e3, e4, k4.1)) in
+  let e5 : known.borrow-get_u16.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u16-version.ensures.value.0 ∙ e4 in
+  let k6 = known.get_u16-flags.ensures.value.1 0 rest tt (grind (e4, e5, k5.1)) in
+  (refl, grind (e5, k6.1))
+
+pub snapshot-preamble-returns-then-not-eq-2-clause-unnamed-2 {𝓁} :
+    snapshot-preamble-returns-then-not-eq-2-clause-unnamed-2-goal {𝓁}
+snapshot-preamble-returns-then-not-eq-2-clause-unnamed-2 known = λ rest at.
+  let b0 = known.args.r.old.bytes.now in
+  let k1 = known.get_u8-m.ensures.value.1 77 (83 ∷ 78 ∷ 80 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt at in
+  let e1 : known.borrow-get_u8.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-m.ensures.value.0 in
+  let k2 = known.get_u8-s.ensures.value.1 83 (78 ∷ 80 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u8-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-s.ensures.value.0 ∙ e1 in
+  let k3 = known.get_u8-n.ensures.value.1 78 (80 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt (grind (e1, e2, k2.1)) in
+  let e3 : known.borrow-get_u8-3.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-n.ensures.value.0 ∙ e2 in
+  let k4 = known.get_u8-p.ensures.value.1 80 (1 ∷ 0 ∷ 0 ∷ 0 ∷ rest) tt (grind (e2, e3, k3.1)) in
+  let e4 : known.borrow-get_u8-4.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u8-p.ensures.value.0 ∙ e3 in
+  let k5 = known.get_u16-version.ensures.value.1 1 (0 ∷ 0 ∷ rest) tt (grind (e3, e4, k4.1)) in
+  let e5 : known.borrow-get_u16.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u16-version.ensures.value.0 ∙ e4 in
+  let k6 = known.get_u16-flags.ensures.value.1 0 rest tt (grind (e4, e5, k5.1)) in
+  elim known.after-if-not-eq-6.branch [
+    | inl w ↦ absurd (grind (known.eq-2.ensures.value, k5.0, w.if-not-eq-2.is))
+    | inr w ↦ absurd (grind (w.eq-else-not-eq-4.ensures.value, k6.0, w.if-not-eq-else-not-eq-4.is))
+  ]
+
+-- ---- `get_head`
+
+pub head-split : (hash tick : ℕ) (rng : rng-Rng) (gens : List ℕ) (alive : List Bool) (rest : List ℕ)
+    → enc-head hash tick rng gens alive ++ rest
+      ≡ preamble ++ (enc-u64 hash ++ (enc-u64 tick ++ (enc-rng rng ++ (enc-u32 (length gens)
+          ++ (enc-list enc-u32 gens ++ (bitmap alive ++ rest))))))
+head-split hash tick rng gens alive rest = grind (append_assoc)
+
+pub snapshot-get_head-returns-else-get_rng-clause-unnamed-3 {𝓁} :
+    snapshot-get_head-returns-else-get_rng-clause-unnamed-3-goal {𝓁}
+snapshot-get_head-returns-else-get_rng-clause-unnamed-3 known = λ tick rng gens alive rest f la lg at.
+  let b0 = known.args.r.old.bytes.now in
+  let r6 = bitmap alive ++ rest in
+  let r5 = enc-list enc-u32 gens ++ r6 in
+  let r4 = enc-u32 (length gens) ++ r5 in
+  let r3 = enc-rng rng ++ r4 in
+  let r2 = enc-u64 tick ++ r3 in
+  let r1 = enc-u64 known.args.hash ++ r2 in
+  let s0 : drop known.args.r.old.at b0 ≡ preamble ++ r1 = at ∙ head-split known.args.hash tick rng gens alive rest in
+  let k0 = known.preamble.ensures.unnamed-2 r1 s0 in
+  let e0 : known.borrow-preamble.new.bytes.now ≡ b0 = ap (λ b. b.now) known.preamble.ensures.value in
+  let k1 = known.get_u64-h.ensures.value.1 known.args.hash r2 tt (grind (e0, k0.1)) in
+  let e1 : known.borrow-get_u64.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-h.ensures.value.0 ∙ e0 in
+  let k2 = known.get_u64-tick.ensures.value.1 tick r3 tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u64-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-tick.ensures.value.0 ∙ e1 in
+  let k3 = known.get_rng-rng.ensures.value.1 rng r4 f (grind (e2, k2.1)) in
+  let e3 : known.borrow-get_rng.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_rng-rng.ensures.value.0 ∙ e2 in
+  grind (k3.0, known.in-None-get_rng.is)
+
+pub snapshot-get_head-returns-else-get_u32-clause-unnamed-3 {𝓁} :
+    snapshot-get_head-returns-else-get_u32-clause-unnamed-3-goal {𝓁}
+snapshot-get_head-returns-else-get_u32-clause-unnamed-3 known = λ tick rng gens alive rest f la lg at.
+  let b0 = known.args.r.old.bytes.now in
+  let r6 = bitmap alive ++ rest in
+  let r5 = enc-list enc-u32 gens ++ r6 in
+  let r4 = enc-u32 (length gens) ++ r5 in
+  let r3 = enc-rng rng ++ r4 in
+  let r2 = enc-u64 tick ++ r3 in
+  let r1 = enc-u64 known.args.hash ++ r2 in
+  let s0 : drop known.args.r.old.at b0 ≡ preamble ++ r1 = at ∙ head-split known.args.hash tick rng gens alive rest in
+  let k0 = known.preamble.ensures.unnamed-2 r1 s0 in
+  let e0 : known.borrow-preamble.new.bytes.now ≡ b0 = ap (λ b. b.now) known.preamble.ensures.value in
+  let k1 = known.get_u64-h.ensures.value.1 known.args.hash r2 tt (grind (e0, k0.1)) in
+  let e1 : known.borrow-get_u64.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-h.ensures.value.0 ∙ e0 in
+  let k2 = known.get_u64-tick.ensures.value.1 tick r3 tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u64-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-tick.ensures.value.0 ∙ e1 in
+  let k3 = known.get_rng-rng.ensures.value.1 rng r4 f (grind (e2, k2.1)) in
+  let e3 : known.borrow-get_rng.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_rng-rng.ensures.value.0 ∙ e2 in
+  let k4 = known.get_u32-cap.ensures.value.1 (length gens) r5 tt (grind (e3, k3.1)) in
+  let e4 : known.borrow-get_u32.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32-cap.ensures.value.0 ∙ e3 in
+  grind (k4.0, known.in-None-get_u32.is)
+
+pub snapshot-get_head-returns-then-cap-gt16777215-clause-unnamed-3 {𝓁} :
+    snapshot-get_head-returns-then-cap-gt16777215-clause-unnamed-3-goal {𝓁}
+snapshot-get_head-returns-then-cap-gt16777215-clause-unnamed-3 known = λ tick rng gens alive rest f la lg at.
+  let b0 = known.args.r.old.bytes.now in
+  let r6 = bitmap alive ++ rest in
+  let r5 = enc-list enc-u32 gens ++ r6 in
+  let r4 = enc-u32 (length gens) ++ r5 in
+  let r3 = enc-rng rng ++ r4 in
+  let r2 = enc-u64 tick ++ r3 in
+  let r1 = enc-u64 known.args.hash ++ r2 in
+  let s0 : drop known.args.r.old.at b0 ≡ preamble ++ r1 = at ∙ head-split known.args.hash tick rng gens alive rest in
+  let k0 = known.preamble.ensures.unnamed-2 r1 s0 in
+  let e0 : known.borrow-preamble.new.bytes.now ≡ b0 = ap (λ b. b.now) known.preamble.ensures.value in
+  let k1 = known.get_u64-h.ensures.value.1 known.args.hash r2 tt (grind (e0, k0.1)) in
+  let e1 : known.borrow-get_u64.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-h.ensures.value.0 ∙ e0 in
+  let k2 = known.get_u64-tick.ensures.value.1 tick r3 tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u64-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-tick.ensures.value.0 ∙ e1 in
+  let k3 = known.get_rng-rng.ensures.value.1 rng r4 f (grind (e2, k2.1)) in
+  let e3 : known.borrow-get_rng.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_rng-rng.ensures.value.0 ∙ e2 in
+  let k4 = known.get_u32-cap.ensures.value.1 (length gens) r5 tt (grind (e3, k3.1)) in
+  let e4 : known.borrow-get_u32.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32-cap.ensures.value.0 ∙ e3 in
+  let big : length gens ≡ known.in-Some-get_u32.field-0 = grind (k4.0, known.in-Some-get_u32.is) in
+  absurd (omega (big, lg, known.if-cap-gt16777215.is))
+
+pub snapshot-get_head-returns-else-get_u32s-clause-unnamed-3 {𝓁} :
+    snapshot-get_head-returns-else-get_u32s-clause-unnamed-3-goal {𝓁}
+snapshot-get_head-returns-else-get_u32s-clause-unnamed-3 known = λ tick rng gens alive rest f la lg at.
+  let b0 = known.args.r.old.bytes.now in
+  let r6 = bitmap alive ++ rest in
+  let r5 = enc-list enc-u32 gens ++ r6 in
+  let r4 = enc-u32 (length gens) ++ r5 in
+  let r3 = enc-rng rng ++ r4 in
+  let r2 = enc-u64 tick ++ r3 in
+  let r1 = enc-u64 known.args.hash ++ r2 in
+  let s0 : drop known.args.r.old.at b0 ≡ preamble ++ r1 = at ∙ head-split known.args.hash tick rng gens alive rest in
+  let k0 = known.preamble.ensures.unnamed-2 r1 s0 in
+  let e0 : known.borrow-preamble.new.bytes.now ≡ b0 = ap (λ b. b.now) known.preamble.ensures.value in
+  let k1 = known.get_u64-h.ensures.value.1 known.args.hash r2 tt (grind (e0, k0.1)) in
+  let e1 : known.borrow-get_u64.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-h.ensures.value.0 ∙ e0 in
+  let k2 = known.get_u64-tick.ensures.value.1 tick r3 tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u64-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-tick.ensures.value.0 ∙ e1 in
+  let k3 = known.get_rng-rng.ensures.value.1 rng r4 f (grind (e2, k2.1)) in
+  let e3 : known.borrow-get_rng.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_rng-rng.ensures.value.0 ∙ e2 in
+  let k4 = known.get_u32-cap.ensures.value.1 (length gens) r5 tt (grind (e3, k3.1)) in
+  let e4 : known.borrow-get_u32.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32-cap.ensures.value.0 ∙ e3 in
+  let cap : length gens ≡ known.in-Some-get_u32.field-0 = grind (k4.0, known.in-Some-get_u32.is) in
+  let k5 = known.get_u32s-gens.ensures.unnamed-3 gens r6 cap (grind (e4, k4.1)) in
+  let e5 : known.borrow-get_u32s.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32s-gens.ensures.value ∙ e4 in
+  grind (k5.0, known.in-None-get_u32s.is)
+
+pub snapshot-get_head-returns-else-get_bits-clause-unnamed-3 {𝓁} :
+    snapshot-get_head-returns-else-get_bits-clause-unnamed-3-goal {𝓁}
+snapshot-get_head-returns-else-get_bits-clause-unnamed-3 known = λ tick rng gens alive rest f la lg at.
+  let b0 = known.args.r.old.bytes.now in
+  let r6 = bitmap alive ++ rest in
+  let r5 = enc-list enc-u32 gens ++ r6 in
+  let r4 = enc-u32 (length gens) ++ r5 in
+  let r3 = enc-rng rng ++ r4 in
+  let r2 = enc-u64 tick ++ r3 in
+  let r1 = enc-u64 known.args.hash ++ r2 in
+  let s0 : drop known.args.r.old.at b0 ≡ preamble ++ r1 = at ∙ head-split known.args.hash tick rng gens alive rest in
+  let k0 = known.preamble.ensures.unnamed-2 r1 s0 in
+  let e0 : known.borrow-preamble.new.bytes.now ≡ b0 = ap (λ b. b.now) known.preamble.ensures.value in
+  let k1 = known.get_u64-h.ensures.value.1 known.args.hash r2 tt (grind (e0, k0.1)) in
+  let e1 : known.borrow-get_u64.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-h.ensures.value.0 ∙ e0 in
+  let k2 = known.get_u64-tick.ensures.value.1 tick r3 tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u64-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-tick.ensures.value.0 ∙ e1 in
+  let k3 = known.get_rng-rng.ensures.value.1 rng r4 f (grind (e2, k2.1)) in
+  let e3 : known.borrow-get_rng.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_rng-rng.ensures.value.0 ∙ e2 in
+  let k4 = known.get_u32-cap.ensures.value.1 (length gens) r5 tt (grind (e3, k3.1)) in
+  let e4 : known.borrow-get_u32.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32-cap.ensures.value.0 ∙ e3 in
+  let cap : length gens ≡ known.in-Some-get_u32.field-0 = grind (k4.0, known.in-Some-get_u32.is) in
+  let k5 = known.get_u32s-gens.ensures.unnamed-3 gens r6 cap (grind (e4, k4.1)) in
+  let e5 : known.borrow-get_u32s.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32s-gens.ensures.value ∙ e4 in
+  let cap : length alive ≡ known.in-Some-get_u32.field-0 = grind (k4.0, known.in-Some-get_u32.is, la) in
+  let k6 = known.get_bits-alive.ensures.unnamed-3 alive rest cap (grind (e5, k5.1)) in
+  grind (k6.0, known.in-None-get_bits.is)
+
+pub snapshot-get_head-returns-clause-unnamed-3 {𝓁} :
+    snapshot-get_head-returns-clause-unnamed-3-goal {𝓁}
+snapshot-get_head-returns-clause-unnamed-3 known = λ tick rng gens alive rest f la lg at.
+  let b0 = known.args.r.old.bytes.now in
+  let r6 = bitmap alive ++ rest in
+  let r5 = enc-list enc-u32 gens ++ r6 in
+  let r4 = enc-u32 (length gens) ++ r5 in
+  let r3 = enc-rng rng ++ r4 in
+  let r2 = enc-u64 tick ++ r3 in
+  let r1 = enc-u64 known.args.hash ++ r2 in
+  let s0 : drop known.args.r.old.at b0 ≡ preamble ++ r1 = at ∙ head-split known.args.hash tick rng gens alive rest in
+  let k0 = known.preamble.ensures.unnamed-2 r1 s0 in
+  let e0 : known.borrow-preamble.new.bytes.now ≡ b0 = ap (λ b. b.now) known.preamble.ensures.value in
+  let k1 = known.get_u64-h.ensures.value.1 known.args.hash r2 tt (grind (e0, k0.1)) in
+  let e1 : known.borrow-get_u64.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-h.ensures.value.0 ∙ e0 in
+  let k2 = known.get_u64-tick.ensures.value.1 tick r3 tt (grind (e1, k1.1)) in
+  let e2 : known.borrow-get_u64-2.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u64-tick.ensures.value.0 ∙ e1 in
+  let k3 = known.get_rng-rng.ensures.value.1 rng r4 f (grind (e2, k2.1)) in
+  let e3 : known.borrow-get_rng.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_rng-rng.ensures.value.0 ∙ e2 in
+  let k4 = known.get_u32-cap.ensures.value.1 (length gens) r5 tt (grind (e3, k3.1)) in
+  let e4 : known.borrow-get_u32.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32-cap.ensures.value.0 ∙ e3 in
+  let cap : length gens ≡ known.in-Some-get_u32.field-0 = grind (k4.0, known.in-Some-get_u32.is) in
+  let k5 = known.get_u32s-gens.ensures.unnamed-3 gens r6 cap (grind (e4, k4.1)) in
+  let e5 : known.borrow-get_u32s.new.bytes.now ≡ b0 = ap (λ b. b.now) known.get_u32s-gens.ensures.value ∙ e4 in
+  let cap : length alive ≡ known.in-Some-get_u32.field-0 = grind (k4.0, known.in-Some-get_u32.is, la) in
+  let k6 = known.get_bits-alive.ensures.unnamed-3 alive rest cap (grind (e5, k5.1)) in
+  ( grind (k2.0, known.in-Some-get_u64.is, k3.0, known.in-Some-get_rng.is, k5.0, known.in-Some-get_u32s.is, k6.0,
+      known.in-Some-get_bits.is)
+  , grind (e5, k6.1) )
+
+-- ---- `put_head`
+
+pub snapshot-put_head-returns {𝓁} : snapshot-put_head-returns-goal {𝓁}
+snapshot-put_head-returns known =
+  let o = known.args.out.old in
+  let a1 : List ℕ = enc-u8 77 ++ enc-u8 83 in
+  let s1 = then {o0 = o} {a = enc-u8 77} known.put_u8.ensures.value known.put_u8-2.ensures.value in
+  let a2 : List ℕ = a1 ++ enc-u8 78 in
+  let s2 = then {o0 = o} {a = a1} s1 known.put_u8-3.ensures.value in
+  let a3 : List ℕ = a2 ++ enc-u8 80 in
+  let s3 = then {o0 = o} {a = a2} s2 known.put_u8-4.ensures.value in
+  let a4 : List ℕ = a3 ++ enc-u16 1 in
+  let s4 = then {o0 = o} {a = a3} s3 known.put_u16.ensures.value in
+  let a5 : List ℕ = a4 ++ enc-u16 0 in
+  let s5 = then {o0 = o} {a = a4} s4 known.put_u16-2.ensures.value in
+  let a6 : List ℕ = a5 ++ enc-u64 known.args.hash in
+  let s6 = then {o0 = o} {a = a5} s5 known.put_u64.ensures.value in
+  let a7 : List ℕ = a6 ++ enc-u64 known.args.tick in
+  let s7 = then {o0 = o} {a = a6} s6 known.put_u64-2.ensures.value in
+  let a8 : List ℕ = a7 ++ enc-rng known.args.rng in
+  let s8 = then {o0 = o} {a = a7} s7 known.put_rng.ensures.value in
+  let a9 : List ℕ = a8 ++ enc-u32 known.capacity.result in
+  let s9 = then {o0 = o} {a = a8} s8 known.put_u32.ensures.value in
+  let a10 : List ℕ = a9 ++ enc-list enc-u32 known.gens.result.now in
+  let s10 = then {o0 = o} {a = a9} s9 known.put_u32s.ensures.value in
+  let s11 = then {o0 = o} {a = a10} s10 known.put_bits.ensures.value in
+  let cap : known.capacity.result ≡ length known.args.e.now.gens =
+    grind (known.capacity.ensures.value, known.ranges.e-invariant) in
+  grind (s11, cap, known.gens.ensures.value, known.alive.ensures.value, append_assoc)

@@ -17,10 +17,10 @@ from Rattle.ecs.crate.needs use
     sparse-impl-SparseSet-T-remove-returns-clause-unnamed-4-goal,
     sparse-impl-SparseSet-T-with_capacity-loop-k-preserved-goal,
     entity-impl-Entities-despawn-invariant_of-self-goal, entity-impl-Entities-spawn-invariant_of-self-2-goal,
-    entity-impl-Entities-with_capacity-loop-i-preserved-goal
+    entity-impl-Entities-with_capacity-loop-i-preserved-goal, entity-impl-Entities-restore-loop-i-preserved-goal
 from Rattle.ecs.crate.proofs.Free use
-    inserted, inserted-after, inserted-at, inserted-before, inserted-length, rotated, still-dead
-from Rattle.ecs.crate.proofs.Living use living-nil, living-set-false, living-set-true, living-snoc-false
+    descending-snoc, inserted, inserted-after, inserted-at, inserted-before, inserted-length, rotated, still-dead
+from Rattle.ecs.crate.proofs.Living use living-drop, living-nil, living-set-false, living-set-true, living-snoc-false
 from Rattle.ecs.crate.proofs.Sparse use
     popped-back, popped-forth, pushed-back, pushed-forth, replaced-back, replaced-forth, swapped-back, swapped-forth,
     unique-of-back
@@ -408,3 +408,51 @@ sparse-impl-SparseSet-T-remove-returns-clause-unnamed-4 generics known =
   subst⁻¹ (λ x. Kept d x.dense) known.end-self
     (kept-trans d known.borrow-deref_mut-2.new known.borrow-pop_last.new.dense
       (subst⁻¹ (λ l. Kept d l) swapped both) known.pop_last.ensures.kept)
+
+-- A turn makes slot `i - 1`: free, below every free slot so far, if it is dead.
+pub entity-impl-Entities-restore-loop-i-preserved {𝓁} : entity-impl-Entities-restore-loop-i-preserved-goal {𝓁}
+entity-impl-Entities-restore-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let old = known.loop-i.free in
+  let j = known.i.result in
+  let alive = known.args.alive in
+  let b = known.element-value.value in
+  let at : get_elem? alive j ≡ Some b = grind (with_elements, known.element-value.is) in
+  let next : j + 1 ≡ known.loop-i.i = omega (known.i.is, known.loop-i-test.is) in
+  let count = living-drop alive j at in
+  elim known.if-not-deref.branch [
+    | inl way ↦
+        let free' : known.if-not-deref.free ≡ old ++ [ j ] = grind (way.free-is, way.push.ensures.value) in
+        let dead : get_or alive j true ≡ false = grind (with_elements, at, way.if-not-deref.is) in
+        let n = length old in
+        let longer : length (old ++ [ j ]) ≡ n + 1 = length-append old [ j ] in
+        ( omega (inv.0, known.i.is)
+        , λ k lt.
+            let lt' : k < n + 1 = grind (lt, free', longer) in
+            let cases : (k < n) ⊎ (n ≤ k) = omega (lt') in
+            elim cases [
+              | inl lk ↦
+                  let d = inv.1 k lk in
+                  let same : get_or (old ++ [ j ]) k 0 ≡ get_or old k 0 = get_or-append old [ j ] 0 k lk in
+                  ( grind (free', same, d.0, known.i.is)
+                  , grind (free', same, d.1)
+                  , grind (free', same, d.2) )
+              | inr gk ↦
+                  let last : get_or (old ++ [ j ]) k 0 ≡ get_or [ j ] (k - n) 0 =
+                    get_or-append_right old [ j ] 0 k gk in
+                  let zero : k - n ≡ 0 = omega (lt', gk) in
+                  ( grind (free', last, zero)
+                  , grind (free', last, zero, inv.0, known.i.is)
+                  , grind (free', last, zero, dead) )
+            ]
+        , grind (free', descending-snoc old j inv.2 (λ k lk. grind ((inv.1 k lk).0, known.i.is)))
+        , grind (free', longer, count, next, way.if-not-deref.is, inv.3, inv.0) )
+    | inr way ↦
+        let free' : known.if-not-deref.free ≡ old = way.free-is in
+        ( omega (inv.0, known.i.is)
+        , λ k lt.
+            let d = inv.1 k (grind (free', lt)) in
+            (grind (free', d.0, known.i.is), grind (free', d.1), grind (free', d.2))
+        , grind (free', inv.2)
+        , grind (free', count, next, way.if-not-deref.is, inv.3, inv.0) )
+  ]
