@@ -1,0 +1,129 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Material libraries: `newmtl`, `Kd` (base colour), `d` and `Tr` (alpha) and `map_Kd` (the texture). The other
+//! statements, such as `Ka`, `Ks`, `Ns` and `illum`, have nothing to map to in the engine's materials and are
+//! skipped.
+
+use asset_pack::{Material, path_ref};
+use diag::Diagnostic;
+
+use crate::{At, Code, MtlFile, WHITE, Word, decimals, diagnostic, join, lines, number, same, text, words};
+
+/// A material and the name that `usemtl` gives it.
+#[derive(Drop)]
+pub(crate) struct Named {
+    pub name: Vec<u8>,
+    pub material: Material,
+}
+
+/// The words after the keyword, joined by single spaces: a material's name.
+pub(crate) fn rest(ws: &[Word]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, w) in ws.iter().skip(1).enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(w.text);
+    }
+    out
+}
+
+/// A colour channel from 0 to 1, in `Fx` raw units, as a byte, rounded half up and clamped.
+#[total]
+fn channel(raw: i32) -> u8 {
+    let x = (raw as i64 * 255 + 32768) / 65536;
+    if x < 0 {
+        0
+    } else if x > 255 {
+        255
+    } else {
+        x as u8
+    }
+}
+
+/// Reads a library from the OBJ's folder `dir` into `materials`, adding the textures it names to `textures`.
+pub(crate) fn read_mtl(
+    dir: &[u8],
+    lib: &MtlFile,
+    materials: &mut Vec<Named>,
+    textures: &mut Vec<Vec<u8>>,
+) -> Result<(), Diagnostic> {
+    let file = join(dir, lib.name.as_slice());
+    let mut started = false;
+    for (k, line) in lines(lib.text.as_slice()).iter().enumerate() {
+        let at = At { file: file.as_slice(), line: number(k) };
+        let ws = words(line);
+        let Some(key) = ws.first() else {
+            continue;
+        };
+        if same(key.text, b"newmtl") {
+            if ws.len() < 2 {
+                return Err(diagnostic(Code::Syntax, at, key.col, text(&[b"`newmtl` needs a name"]), "name the material"));
+            }
+            materials.push(Named { name: rest(ws.as_slice()), material: WHITE });
+            started = true;
+            continue;
+        }
+        let known = same(key.text, b"Kd") || same(key.text, b"d") || same(key.text, b"Tr") || same(key.text, b"map_Kd");
+        if !known {
+            continue;
+        }
+        if !started {
+            let message = text(&[b"`", key.text, b"` comes before any `newmtl`"]);
+            return Err(diagnostic(Code::Syntax, at, key.col, message, "start each material with `newmtl name`"));
+        }
+        let Some(named) = materials.last_mut() else {
+            continue;
+        };
+        if same(key.text, b"map_Kd") {
+            // Options such as `-s 1 1 1` come first; the file is the last word.
+            let Some(last) = ws.last() else {
+                continue;
+            };
+            if ws.len() < 2 {
+                return Err(diagnostic(Code::Syntax, at, key.col, text(&[b"`map_Kd` needs a file"]), "name the texture"));
+            }
+            let path = join(dir, last.text);
+            let Ok(name) = String::from_utf8(path.clone()) else {
+                let message = text(&[b"the texture path `", last.text, b"` isn't UTF-8"]);
+                return Err(diagnostic(Code::Syntax, at, last.col, message, "rename the texture"));
+            };
+            named.material.texture = Some(path_ref(name.as_str()));
+            let mut seen = false;
+            for t in textures.iter() {
+                if same(t.as_slice(), path.as_slice()) {
+                    seen = true;
+                }
+            }
+            if !seen {
+                textures.push(path);
+            }
+            continue;
+        }
+        if same(key.text, b"Kd") {
+            let v = match decimals(ws.as_slice(), 3, 3, at) {
+                Ok(v) => v,
+                Err(d) => return Err(d),
+            };
+            for c in 0..3 {
+                if let (Some(slot), Some(x)) = (named.material.base_color.get_mut(c), v.get(c)) {
+                    *slot = channel(*x);
+                }
+            }
+            continue;
+        }
+        let v = match decimals(ws.as_slice(), 1, 1, at) {
+            Ok(v) => v,
+            Err(d) => return Err(d),
+        };
+        let x = match v.first() {
+            Some(x) => *x,
+            None => 65536,
+        };
+        // `d` is opacity and `Tr` is transparency, its complement.
+        let alpha = if same(key.text, b"d") { x } else { 65536i32.saturating_sub(x) };
+        named.material.base_color[3] = channel(alpha);
+    }
+    Ok(())
+}
