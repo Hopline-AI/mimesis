@@ -1,0 +1,181 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What the generated `World` needs of each component, resource and event type, and the loops over a set or an
+//! event buffer that its per-type functions share. They are written and proved once here, so each generated function
+//! is a few lines and no proof grows with the schema (specs/0009-assets-schema.md).
+
+use crate::codec::{Corrupt, Reader, put_u16, put_u32};
+use components::Str32;
+use ecs::{EcsError, Entities, Entity, Events, SparseSet};
+use fixed::WordHasher;
+use std::vec::Vec;
+
+ghost { from Rattle.ecs.specs use All };
+
+/// A component, resource or event type of the schema. tools/schemagen writes the impls.
+pub trait Stored: Copy {
+    /// The type's `T-InRange` predicate (engine/components/specs/Gen.antt).
+    ghost in_range: { Self → Type 0 };
+
+    /// Whether every field is inside its `range=`.
+    fn valid(&self) -> bool
+        ensures { result ≡ true ↔ in_range self.now };
+
+    /// One word per number, in schema order: each component of a vector takes one.
+    fn hash(&self, h: &mut WordHasher);
+
+    /// The fields in schema order, little-endian.
+    fn encode(&self, out: &mut Vec<u8>);
+
+    /// What `encode` wrote, or `None` if the bytes end early or a `bool` or enum field holds no such value.
+    fn decode(r: &mut Reader) -> Option<Self>;
+}
+
+/// A `Str32`'s length, then each of its 31 bytes as a word.
+#[total]
+pub fn hash_str32(s: &Str32, h: &mut WordHasher) {
+    h.write_u32(s.len as u32);
+    let mut i: usize = 0;
+    while i < 31 {
+        h.write_u32(s.bytes[i] as u32);
+        i += 1;
+    }
+}
+
+/// Every slot's generation and whether it is alive, for `state_hash`.
+#[total]
+pub fn hash_entities(entities: &Entities, h: &mut WordHasher) {
+    let cap = entities.capacity();
+    h.write_u32(cap);
+    let mut i: u32 = 0;
+    while i < cap {
+        if let Some((generation, alive)) = entities.slot(i) {
+            h.write_u32(generation);
+            h.write_u64(if alive { 1 } else { 0 });
+        }
+        i += 1;
+    }
+}
+
+/// The count, then each entity and its value, in dense order.
+#[total]
+pub fn hash_set<T: Stored>(set: &SparseSet<T>, h: &mut WordHasher) {
+    let n = set.len();
+    h.write_u64(n as u64);
+    let mut i: usize = 0;
+    while i < n {
+        let e = set.owner_at(i);
+        h.write_u32(e.index);
+        h.write_u32(e.generation);
+        set.value_at(i).hash(h);
+        i += 1;
+    }
+}
+
+/// The snapshot section of a set: `id u16 | count u32 | count × (index u32, generation u32, fields)`, in dense order,
+/// so that decoding re-inserts in the same order and iteration order survives a round trip.
+#[total]
+pub fn encode_set<T: Stored>(id: u16, set: &SparseSet<T>, out: &mut Vec<u8>) {
+    let n = set.len();
+    put_u16(out, id);
+    put_u32(out, if n > 4294967295 { 4294967295 } else { n as u32 });
+    let mut i: usize = 0;
+    while i < n {
+        let e = set.owner_at(i);
+        put_u32(out, e.index);
+        put_u32(out, e.generation);
+        set.value_at(i).encode(out);
+        i += 1;
+    }
+}
+
+/// Reads what `encode_set` wrote into `set`, refusing a value outside its range, so every value that `set` holds
+/// stays in range.
+#[total]
+pub fn decode_set<T: Stored>(id: u16, set: &mut SparseSet<T>, r: &mut Reader) -> Result<(), Corrupt>
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if r.get_u16().ok_or(Corrupt::Malformed)? != id {
+        return Err(Corrupt::WrongId);
+    }
+    let n = r.get_u32().ok_or(Corrupt::Malformed)?;
+    let mut i: u32 = 0;
+    while i < n {
+        let index = r.get_u32().ok_or(Corrupt::Malformed)?;
+        let generation = r.get_u32().ok_or(Corrupt::Malformed)?;
+        let v = T::decode(r).ok_or(Corrupt::Malformed)?;
+        if !v.valid() {
+            return Err(Corrupt::OutOfRange);
+        }
+        match set.insert(Entity { index, generation }, v) {
+            Ok(()) => {}
+            Err(EcsError::Stale) => return Err(Corrupt::Stale),
+            Err(_) => return Err(Corrupt::Full),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// A resource's section: `id u16 | fields`.
+#[total]
+pub fn encode_one<T: Stored>(id: u16, value: &T, out: &mut Vec<u8>) {
+    put_u16(out, id);
+    value.encode(out);
+}
+
+/// Reads what `encode_one` wrote, refusing a value outside its range.
+#[total]
+pub fn decode_one<T: Stored>(id: u16, r: &mut Reader) -> Result<T, Corrupt>
+    ensures { (v : T) → result ≡ Ok v → T-Stored.in_range v }
+{
+    if r.get_u16().ok_or(Corrupt::Malformed)? != id {
+        return Err(Corrupt::WrongId);
+    }
+    let v = T::decode(r).ok_or(Corrupt::Malformed)?;
+    if !v.valid() {
+        return Err(Corrupt::OutOfRange);
+    }
+    Ok(v)
+}
+
+/// An event type's section: `id u16 | dropped u32 | count u32 | count × fields`, of last tick's events. This tick's
+/// are empty between ticks, when snapshots are taken.
+#[total]
+pub fn encode_events<T: Stored>(id: u16, events: &Events<T>, out: &mut Vec<u8>) {
+    let prev = events.iter_prev();
+    put_u16(out, id);
+    put_u32(out, events.dropped);
+    put_u32(out, if prev.len() > 4294967295 { 4294967295 } else { prev.len() as u32 });
+    let mut i: usize = 0;
+    while i < prev.len() {
+        prev[i].encode(out);
+        i += 1;
+    }
+}
+
+/// Reads what `encode_events` wrote into `events`, whose buffers are empty: the events go to last tick's.
+#[total]
+pub fn decode_events<T: Stored>(id: u16, events: &mut Events<T>, r: &mut Reader) -> Result<(), Corrupt> {
+    if r.get_u16().ok_or(Corrupt::Malformed)? != id {
+        return Err(Corrupt::WrongId);
+    }
+    let dropped = r.get_u32().ok_or(Corrupt::Malformed)?;
+    let n = r.get_u32().ok_or(Corrupt::Malformed)?;
+    let mut i: u32 = 0;
+    while i < n {
+        let v = T::decode(r).ok_or(Corrupt::Malformed)?;
+        if !v.valid() {
+            return Err(Corrupt::OutOfRange);
+        }
+        if events.send(v).is_err() {
+            return Err(Corrupt::Full);
+        }
+        i += 1;
+    }
+    events.swap();
+    events.dropped = dropped;
+    Ok(())
+}

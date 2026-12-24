@@ -1,0 +1,343 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! engine/world's generated `World` (specs/0009-assets-schema.md): its struct, whose ghost fields keep every stored
+//! value in range, `Capacities`, `World::new`, `despawn`, `world_hash` and the snapshot body. Each whole-world function
+//! only calls one small function per type, in schema order, so no generated declaration grows with the schema.
+
+use crate::emit::{expression, header, rust_type, uses};
+use crate::schema::{member, zero, Def, Elem, Kind, Schema, Ty};
+
+pub const PATH: &str = "engine/world/src/generated/world.rt";
+
+/// The crates that the generated code imports from, with the names that it may take from each. The schema's own
+/// types come from `components` too.
+const IMPORTS: [(&str, &[&str]); 4] = [
+    ("components", &["AssetRef", "Str32"]),
+    ("ecs", &["EcsError", "Entities", "Entity", "Events", "NONE", "SparseSet"]),
+    ("fixed", &["Angle", "Fx", "Fxw", "Rng", "Vec2", "Vec3", "WordHasher"]),
+    ("fixed_geom", &["Quat"]),
+];
+
+const PREAMBLE: &str = "
+/// The entity capacity of a world whose scene has no `capacity entities` line.
+pub const ENTITIES: u32 = 4096;
+";
+
+pub fn world(schema: &Schema, list: &str) -> String {
+    let mut used: Vec<&'static str> = vec!["EcsError", "Entities", "Entity", "Rng", "WordHasher"];
+    let of = |kind: Kind| -> Vec<&Def> { schema.defs.iter().filter(|d| d.kind == kind).collect() };
+    let (sets, resources, events) = (of(Kind::Component), of(Kind::Resource), of(Kind::Event));
+    if !sets.is_empty() {
+        uses(&mut used, "SparseSet");
+    }
+    if !events.is_empty() {
+        uses(&mut used, "Events");
+    }
+    let mut body = String::new();
+    body.push_str(PREAMBLE);
+    capacities(&mut body, &sets, &events);
+    world_struct(&mut body, &sets, &resources, &events);
+    whole(&mut body, &sets, &resources, &events);
+    for def in &schema.defs {
+        per_type(&mut body, schema, def, &mut used);
+    }
+    let mut out = header("//", list, schema.hash);
+    out.push('\n');
+    out.push_str("use crate::codec::*;\nuse crate::stored::Stored;\n");
+    let mut own: Vec<String> = schema.defs.iter().map(|d| d.name.clone()).collect();
+    for (i, e) in schema.enums.iter().enumerate() {
+        if schema.defs.iter().any(|d| d.fields.iter().any(|f| f.ty == Ty::Enum(i))) {
+            own.push(e.name.clone());
+        }
+    }
+    for (krate, names) in IMPORTS {
+        let mut names: Vec<String> = names.iter().filter(|n| used.contains(n)).map(|n| n.to_string()).collect();
+        if krate == "components" {
+            names.extend(own.iter().cloned());
+            names.sort();
+        }
+        match names.len() {
+            0 => {}
+            1 => out.push_str(&format!("use {krate}::{};\n", names[0])),
+            _ => out.push_str(&format!("use {krate}::{{{}}};\n", names.join(", "))),
+        }
+    }
+    out.push_str("use std::vec::Vec;\n\n");
+    for d in &schema.defs {
+        out.push_str(&format!("ghost {{ from Rattle.components.specs.Gen use {0}-InRange as {0}_InRange }};\n", d.name));
+    }
+    if !sets.is_empty() {
+        out.push_str("ghost { from Rattle.ecs.specs use All };\n");
+    }
+    out.push_str(&body);
+    out
+}
+
+fn capacities(out: &mut String, sets: &[&Def], events: &[&Def]) {
+    out.push_str("\n/// How many entities a world has room for, and how many values each set and event buffer holds at most.\n");
+    out.push_str("#[derive(Clone, Copy, PartialEq, Eq)]\npub struct Capacities {\n    pub entities: u32,\n");
+    for d in sets.iter().chain(events) {
+        out.push_str(&format!("    pub {}: u32,\n", member(d.kind, &d.name)));
+    }
+    out.push_str("}\n\nimpl Capacities {\n");
+    out.push_str("    /// Room for `entities` entities, for one value per entity in each set, or its `cap=` if that is less, and\n");
+    out.push_str("    /// for each event type's `cap=` events a tick.\n");
+    out.push_str("    #[total]\n    pub fn new(entities: u32) -> Capacities {\n        Capacities {\n            entities,\n");
+    for d in sets.iter().chain(events) {
+        let m = member(d.kind, &d.name);
+        match (d.kind, d.cap) {
+            (Kind::Event, Some(cap)) => out.push_str(&format!("            {m}: {cap},\n")),
+            (_, Some(cap)) => out.push_str(&format!("            {m}: if entities < {cap} {{ entities }} else {{ {cap} }},\n")),
+            (_, None) => out.push_str(&format!("            {m}: entities,\n")),
+        }
+    }
+    out.push_str("        }\n    }\n}\n");
+}
+
+fn world_struct(out: &mut String, sets: &[&Def], resources: &[&Def], events: &[&Def]) {
+    out.push_str("\n/// Everything that the simulation steps. Every value in every set, and every resource, is inside its range.\n");
+    out.push_str("#[derive(Drop)]\npub struct World {\n    pub tick: u64,\n    pub rng: Rng,\n    pub entities: Entities,\n");
+    for d in sets {
+        out.push_str(&format!("    pub {}: SparseSet<{}>,\n", member(d.kind, &d.name), d.name));
+    }
+    for d in resources {
+        out.push_str(&format!("    pub {}: {},\n", member(d.kind, &d.name), d.name));
+    }
+    for d in events {
+        out.push_str(&format!("    pub {}: Events<{}>,\n", member(d.kind, &d.name), d.name));
+    }
+    for d in sets {
+        let m = member(d.kind, &d.name);
+        out.push_str(&format!("    ghost {m}_in_range: {{ All {}_InRange {m}.dense }},\n", d.name));
+    }
+    for d in resources {
+        let m = member(d.kind, &d.name);
+        out.push_str(&format!("    ghost {m}_in_range: {{ {}_InRange {m} }},\n", d.name));
+    }
+    out.push_str("}\n\nimpl World {\n");
+    out.push_str("    /// An empty world with room for `c`: tick 0, no entity alive, the RNG seeded with 0 and each resource at\n");
+    out.push_str("    /// its defaults.\n");
+    out.push_str("    #[total]\n    pub fn new(c: &Capacities) -> Result<World, EcsError> {\n        Ok(World {\n");
+    out.push_str("            tick: 0,\n            rng: Rng::from_seed(0),\n            entities: Entities::with_capacity(c.entities)?,\n");
+    for d in sets {
+        out.push_str(&format!("            {0}: new_{0}(c)?,\n", member(d.kind, &d.name)));
+    }
+    for d in resources {
+        out.push_str(&format!("            {0}: new_{0}(),\n", member(d.kind, &d.name)));
+    }
+    for d in events {
+        out.push_str(&format!("            {0}: new_{0}(c)?,\n", member(d.kind, &d.name)));
+    }
+    out.push_str("        })\n    }\n\n");
+    out.push_str("    /// Despawns `e` and removes its value from every set. False, changing nothing, if `e` is dead or stale.\n");
+    out.push_str("    #[total]\n    pub fn despawn(&mut self, e: Entity) -> bool {\n");
+    out.push_str("        if !self.entities.despawn(e) {\n            return false;\n        }\n");
+    for d in sets {
+        out.push_str(&format!("        despawn_{}(self, e);\n", member(d.kind, &d.name)));
+    }
+    out.push_str("        true\n    }\n}\n");
+}
+
+/// The top-level functions, which only call the per-type ones.
+fn whole(out: &mut String, sets: &[&Def], resources: &[&Def], events: &[&Def]) {
+    let stored: Vec<String> = sets
+        .iter()
+        .filter(|d| !d.derived)
+        .chain(resources)
+        .chain(events)
+        .map(|d| member(d.kind, &d.name))
+        .collect();
+    out.push_str("\n/// Feeds `state_hash` (specs/0005-ecs-scene.md): the tick, the RNG, every entity slot, then each set that isn't\n");
+    out.push_str("/// derived in dense order, each resource and each event type's dropped count, in schema order.\n");
+    out.push_str("#[total]\npub fn world_hash(w: &World, h: &mut WordHasher) {\n    h.write_u64(w.tick);\n");
+    for i in 0..4 {
+        out.push_str(&format!("    h.write_u64(w.rng.s[{i}]);\n"));
+    }
+    out.push_str("    crate::stored::hash_entities(&w.entities, h);\n");
+    for m in &stored {
+        out.push_str(&format!("    hash_{m}(w, h);\n"));
+    }
+    out.push_str("}\n\n/// The snapshot body (specs/0005-ecs-scene.md): each set that isn't derived, each resource and each event type,\n");
+    out.push_str("/// in schema order.\n#[total]\npub fn encode_world(w: &World, out: &mut Vec<u8>) {\n");
+    for m in &stored {
+        out.push_str(&format!("    encode_{m}(w, out);\n"));
+    }
+    out.push_str("}\n\n/// Reads what `encode_world` wrote into `w`, which should be new: a value already in a set is replaced, and\n");
+    out.push_str("/// events go to last tick's buffer.\n#[total]\npub fn decode_world(w: &mut World, r: &mut Reader) -> Result<(), Corrupt> {\n");
+    for m in &stored {
+        out.push_str(&format!("    decode_{m}(w, r)?;\n"));
+    }
+    out.push_str("    Ok(())\n}\n");
+}
+
+fn per_type(out: &mut String, schema: &Schema, def: &Def, used: &mut Vec<&'static str>) {
+    let (t, m) = (&def.name, member(def.kind, &def.name));
+    let note = match def.kind {
+        Kind::Component if def.derived => ", derived: not hashed or in the snapshot body",
+        _ => "",
+    };
+    out.push_str(&format!("\n// {} {t}{note}\n\n", def.kind.word()));
+    match def.kind {
+        Kind::Component => {
+            out.push_str(&format!("#[total]\nfn new_{m}(c: &Capacities) -> Result<SparseSet<{t}>, EcsError>\n"));
+            out.push_str(&format!("    ensures {{ (s : _) → result ≡ Ok s → All {t}_InRange s.dense }}\n{{\n"));
+            out.push_str(&format!("    SparseSet::with_capacity(c.entities, c.{m})\n}}\n\n"));
+            out.push_str(&format!("#[total]\nfn despawn_{m}(w: &mut World, e: Entity) {{\n    w.{m}.remove(e);\n}}\n"));
+            if !def.derived {
+                out.push_str(&format!("\n#[total]\nfn hash_{m}(w: &World, h: &mut WordHasher) {{\n"));
+                out.push_str(&format!("    crate::stored::hash_set(&w.{m}, h);\n}}\n\n"));
+                out.push_str(&format!("#[total]\nfn encode_{m}(w: &World, out: &mut Vec<u8>) {{\n"));
+                out.push_str(&format!("    crate::stored::encode_set({t}::ID, &w.{m}, out);\n}}\n\n"));
+                out.push_str(&format!("#[total]\nfn decode_{m}(w: &mut World, r: &mut Reader) -> Result<(), Corrupt> {{\n"));
+                out.push_str(&format!("    crate::stored::decode_set({t}::ID, &mut w.{m}, r)\n}}\n"));
+            }
+        }
+        Kind::Resource => {
+            out.push_str(&format!("#[total]\nfn new_{m}() -> {t}\n    ensures {{ {t}_InRange result }}\n{{\n"));
+            let mut fields = Vec::new();
+            for f in &def.fields {
+                rust_type(f.ty, schema, used);
+                let value = f.default.clone().unwrap_or(zero(f.ty));
+                fields.push(format!("{}: {}", f.name, expression(f.ty, &value, schema, used)));
+            }
+            out.push_str(&format!("    {t} {}\n}}\n\n", literal(&fields)));
+            out.push_str(&format!("#[total]\nfn hash_{m}(w: &World, h: &mut WordHasher) {{\n    w.{m}.hash(h);\n}}\n\n"));
+            out.push_str(&format!("#[total]\nfn encode_{m}(w: &World, out: &mut Vec<u8>) {{\n"));
+            out.push_str(&format!("    crate::stored::encode_one({t}::ID, &w.{m}, out);\n}}\n\n"));
+            out.push_str(&format!("#[total]\nfn decode_{m}(w: &mut World, r: &mut Reader) -> Result<(), Corrupt> {{\n"));
+            out.push_str(&format!("    w.{m} = crate::stored::decode_one({t}::ID, r)?;\n    Ok(())\n}}\n"));
+        }
+        Kind::Event => {
+            out.push_str(&format!("#[total]\nfn new_{m}(c: &Capacities) -> Result<Events<{t}>, EcsError> {{\n"));
+            out.push_str(&format!("    Events::with_capacity(c.{m})\n}}\n\n"));
+            out.push_str(&format!("#[total]\nfn hash_{m}(w: &World, h: &mut WordHasher) {{\n    h.write_u32(w.{m}.dropped);\n}}\n\n"));
+            out.push_str(&format!("#[total]\nfn encode_{m}(w: &World, out: &mut Vec<u8>) {{\n"));
+            out.push_str(&format!("    crate::stored::encode_events({t}::ID, &w.{m}, out);\n}}\n\n"));
+            out.push_str(&format!("#[total]\nfn decode_{m}(w: &mut World, r: &mut Reader) -> Result<(), Corrupt> {{\n"));
+            out.push_str(&format!("    crate::stored::decode_events({t}::ID, &mut w.{m}, r)\n}}\n"));
+        }
+    }
+    stored_impl(out, schema, def);
+}
+
+/// `T { a: x, b: y }`, or `T {}` with no fields.
+fn literal(fields: &[String]) -> String {
+    if fields.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fields.join(", ")) }
+}
+
+fn stored_impl(out: &mut String, schema: &Schema, def: &Def) {
+    let t = &def.name;
+    let empty = def.fields.is_empty();
+    let (h, o, r) = if empty { ("_h", "_out", "_r") } else { ("h", "out", "r") };
+    out.push_str(&format!("\nimpl Stored for {t} {{\n    ghost in_range = {{ λ x. {t}_InRange x }};\n\n"));
+    out.push_str("    #[total]\n    fn valid(&self) -> bool {\n        self.in_range()\n    }\n\n");
+    out.push_str(&format!("    #[total]\n    fn hash(&self, {h}: &mut WordHasher) {{\n"));
+    for f in &def.fields {
+        for line in hash_lines(f.ty, &format!("self.{}", f.name)) {
+            out.push_str(&format!("        {line}\n"));
+        }
+    }
+    out.push_str(&format!("    }}\n\n    #[total]\n    fn encode(&self, {o}: &mut Vec<u8>) {{\n"));
+    for f in &def.fields {
+        for line in encode_lines(f.ty, &format!("self.{}", f.name), schema) {
+            out.push_str(&format!("        {line}\n"));
+        }
+    }
+    out.push_str(&format!("    }}\n\n    #[total]\n    fn decode({r}: &mut Reader) -> Option<{t}> {{\n"));
+    if empty {
+        out.push_str(&format!("        Some({t} {{}})\n"));
+    } else {
+        out.push_str(&format!("        Some({t} {{\n"));
+        for f in &def.fields {
+            out.push_str(&format!("            {}: {},\n", f.name, decode_expr(f.ty, schema)));
+        }
+        out.push_str("        })\n");
+    }
+    out.push_str("    }\n}\n");
+}
+
+/// The axes of a vector type's value.
+fn axes(ty: Ty) -> &'static [&'static str] {
+    match ty {
+        Ty::Vec2 => &["x", "y"],
+        Ty::Vec3 => &["x", "y", "z"],
+        _ => &["x", "y", "z", "w"],
+    }
+}
+
+/// Feeds a field's numbers to `h`, one word each.
+fn hash_lines(ty: Ty, v: &str) -> Vec<String> {
+    match ty {
+        Ty::Fx => vec![format!("h.write_fx({v});")],
+        Ty::Fxw => vec![format!("h.write_u64(word({v}.raw));")],
+        Ty::I8 | Ty::I16 => vec![format!("h.write_i32({v} as i32);")],
+        Ty::I32 => vec![format!("h.write_i32({v});")],
+        Ty::U8 | Ty::U16 => vec![format!("h.write_u32({v} as u32);")],
+        Ty::U32 => vec![format!("h.write_u32({v});")],
+        Ty::U64 => vec![format!("h.write_u64({v});")],
+        Ty::Bool => vec![format!("h.write_u64(if {v} {{ 1 }} else {{ 0 }});")],
+        Ty::Angle => vec![format!("h.write_u32({v}.bam as u32);")],
+        Ty::Vec2 | Ty::Vec3 | Ty::Quat => axes(ty).iter().map(|a| format!("h.write_fx({v}.{a});")).collect(),
+        Ty::Entity => vec![format!("h.write_u32({v}.index);"), format!("h.write_u32({v}.generation);")],
+        Ty::Asset => vec![format!("h.write_u64({v}.0);")],
+        Ty::Str32 => vec![format!("crate::stored::hash_str32(&{v}, h);")],
+        Ty::Rng => (0..4).map(|i| format!("h.write_u64({v}.s[{i}]);")).collect(),
+        Ty::Enum(_) => vec![format!("h.write_u32({v}.value() as u32);")],
+        Ty::Array(elem, n) => (0..n)
+            .map(|i| match elem {
+                Elem::Fx => format!("h.write_fx({v}[{i}]);"),
+                _ => format!("h.write_u32({v}[{i}] as u32);"),
+            })
+            .collect(),
+    }
+}
+
+/// The codec function's name for a type that has one of its own.
+fn codec(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Fx | Ty::Array(Elem::Fx, _) => "fx",
+        Ty::Fxw => "fxw",
+        Ty::I8 => "i8",
+        Ty::I16 => "i16",
+        Ty::I32 => "i32",
+        Ty::U8 | Ty::Array(Elem::U8, _) => "u8",
+        Ty::U16 | Ty::Array(Elem::U16, _) => "u16",
+        Ty::U32 => "u32",
+        Ty::U64 => "u64",
+        Ty::Bool => "bool",
+        Ty::Angle => "angle",
+        Ty::Vec2 => "vec2",
+        Ty::Vec3 => "vec3",
+        Ty::Quat => "quat",
+        Ty::Entity => "entity",
+        Ty::Asset => "asset",
+        Ty::Str32 => "str32",
+        Ty::Rng => "rng",
+        Ty::Enum(_) => unreachable!("an enum is written as its value"),
+    }
+}
+
+fn encode_lines(ty: Ty, v: &str, schema: &Schema) -> Vec<String> {
+    match ty {
+        Ty::Enum(e) => vec![format!("put_{}(out, {v}.value());", if schema.enums[e].wide { "u16" } else { "u8" })],
+        Ty::Array(_, n) => (0..n).map(|i| format!("put_{}(out, {v}[{i}]);", codec(ty))).collect(),
+        _ => vec![format!("put_{}(out, {v});", codec(ty))],
+    }
+}
+
+/// What reads a field back, or returns `None` from `decode`.
+fn decode_expr(ty: Ty, schema: &Schema) -> String {
+    match ty {
+        Ty::Enum(e) => {
+            let en = &schema.enums[e];
+            let arms: Vec<String> = en.variants.iter().map(|(name, value)| format!("{value} => {}::{name}", en.name)).collect();
+            format!("match r.get_{}()? {{ {}, _ => return None }}", if en.wide { "u16" } else { "u8" }, arms.join(", "))
+        }
+        Ty::Array(_, n) => {
+            let reads: Vec<String> = (0..n).map(|_| format!("r.get_{}()?", codec(ty))).collect();
+            format!("[{}]", reads.join(", "))
+        }
+        _ => format!("r.get_{}()?", codec(ty)),
+    }
+}

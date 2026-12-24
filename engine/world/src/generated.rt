@@ -1,0 +1,6 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What tools/schemagen writes.
+
+pub mod world;

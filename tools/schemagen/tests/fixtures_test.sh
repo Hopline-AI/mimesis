@@ -17,7 +17,8 @@ fail() { echo "FAIL: $*"; failed=$((failed + 1)); }
 # A root holding one schema file, listed as s.txt, and empty output folders.
 root_with() {
   local root=$work/$2
-  mkdir -p "$root/engine/components/src/generated" "$root/engine/components/specs" "$root/engine/schema/gen"
+  mkdir -p "$root/engine/components/src/generated" "$root/engine/components/specs" "$root/engine/schema/gen" \
+    "$root/engine/world/src/generated"
   if [[ $1 == *-list.txt ]]; then cp "$1" "$root/schema.list"; else cp "$1" "$root/s.txt"; echo s.txt > "$root/schema.list"; fi
   echo "$root"
 }
@@ -45,7 +46,7 @@ for name in base spaced changed; do
   "$gen" --root "$root" --list schema.list --check > /dev/null || fail "$name.txt: not current right after writing"
 done
 types=engine/components/src/generated/types.rt specs=engine/components/specs/Gen.antt
-for f in $types $specs engine/schema/gen/components.schema.json; do
+for f in $types $specs engine/schema/gen/components.schema.json engine/world/src/generated/world.rt; do
   cmp -s "$work/hash-base/$f" "$work/hash-spaced/$f" || fail "spaced.txt gives another $f than base.txt"
 done
 hash() { grep -m1 'Schema hash' "$work/hash-$1/$types"; }

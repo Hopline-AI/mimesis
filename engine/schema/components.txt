@@ -16,6 +16,8 @@ component Parent 3
   entity entity
 component Name 4
   text str32
+component Velocity 5
+  linear vec3 range=world
 component MeshRenderer 10
   mesh     asset
   material u16

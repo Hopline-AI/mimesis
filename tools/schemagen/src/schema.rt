@@ -153,11 +153,27 @@ const WORLD: i128 = 1 << 30;
 /// One, in `Fx` raw units.
 const ONE: i128 = 65536;
 
-/// Names the generated code imports or that Rattle's prelude holds, so a schema can't define them.
-const RESERVED: [&str; 22] = [
-    "AssetRef", "Angle", "Box", "Default", "Entity", "Err", "Fx", "Fxw", "None", "Ok", "Option", "Quat", "Result",
-    "Rng", "Self", "Some", "Str32", "String", "Vec", "Vec2", "Vec3", "Vec4",
+/// Names the generated code imports or defines, or that Rattle's prelude holds, so a schema can't define them.
+const RESERVED: [&str; 34] = [
+    "AssetRef", "Angle", "Box", "Capacities", "Corrupt", "Default", "ENTITIES", "EcsError", "Entities", "Entity", "Err",
+    "Events", "Fx", "Fxw", "NONE", "None", "Ok", "Option", "Quat", "Reader", "Result", "Rng", "Self", "Some",
+    "SparseSet", "Str32", "Stored", "String", "Vec", "Vec2", "Vec3", "Vec4", "WordHasher", "World",
 ];
+
+/// The generated `World`'s own fields.
+const WORLD_FIELDS: [&str; 3] = ["tick", "rng", "entities"];
+
+/// The generated `World`'s field for a type: its name in snake case, after `ev_` for an event.
+pub fn member(kind: Kind, name: &str) -> String {
+    let mut out = String::from(if kind == Kind::Event { "ev_" } else { "" });
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
 
 /// Words that can't name a field in Rattle or in the AnTT predicates.
 const KEYWORDS: [&str; 62] = [
@@ -567,6 +583,23 @@ impl<'a> Parser<'a> {
             } else if let Some(first) = blocks[..i].iter().find(|o| o.name == b.name) {
                 let message = format!("`{}` is defined twice; first on line {}", b.name, first.at.line);
                 problems.add(Code::Duplicate, b.at, message, "rename one of them");
+            }
+        }
+        // Each type's `World` field, and the ghost field that keeps its values in range, must be free.
+        let mut members: Vec<String> = WORLD_FIELDS.iter().map(|m| m.to_string()).collect();
+        for (i, b) in blocks.iter().enumerate() {
+            let Head::Def { kind, .. } = b.head else { continue };
+            if RESERVED.contains(&b.name.as_str()) || blocks[..i].iter().any(|o| o.name == b.name) {
+                continue;
+            }
+            let field = member(kind, &b.name);
+            let kept = format!("{field}_in_range");
+            for name in [field, kept] {
+                if KEYWORDS.contains(&name.as_str()) || members.contains(&name) {
+                    let message = format!("`{}` would name the World's field `{name}`, which is taken", b.name);
+                    problems.add(Code::Duplicate, b.at, message, "choose another name");
+                }
+                members.push(name);
             }
         }
         // Enums first, since fields name them.

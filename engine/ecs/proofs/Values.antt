@@ -1,0 +1,64 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- Where a set's values come from when it changes: inserting keeps the old values or adds the new one, and removing
+-- keeps a subset. So whatever held of every value before, such as a range, holds after (`all-kept`, `all-kept-or`).
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set, at_take
+from Rattle.ecs.specs use All, Kept, KeptOr
+from RattleGenerated.Prelude use Some
+from native.List use get_elem?, length, length-append, length-take_of_le, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use subst⁻¹, ◌≡◌
+
+mod _ {T : Type 0} where
+  pub kept-refl : (xs : List T) → Kept xs xs
+  kept-refl xs k x found = (k, found)
+
+  pub kept-trans : (a b c : List T) → Kept a b → Kept b c → Kept a c
+  kept-trans a b c ab bc k x found = let m = bc k x found in ab m.0 x m.1
+
+  -- A prefix keeps its values.
+  pub kept-take : (xs : List T) (n : ℕ) → n ≤ length xs → Kept xs (take n xs)
+  kept-take xs n le k x found =
+    let below : k < n = grind (at_bound (take n xs) k found, length-take_of_le n xs le) in
+    (k, grind (found, at_take xs n k below))
+
+  -- Writing one of `a`'s values into a list whose values are `a`'s.
+  pub kept-set-from : (a xs : List T) (i : ℕ) (v : T) (j : ℕ) → Kept a xs → get_elem? a j ≡ Some v
+      → Kept a (set xs i v)
+  kept-set-from a xs i v j ax has k x found = elim (at_set xs i k v found) [
+    | inl same ↦ (j, grind (has, same.1))
+    | inr other ↦ ax k x other.1
+  ]
+
+  pub kept-or-set : (xs : List T) (i : ℕ) (v : T) → KeptOr xs v (set xs i v)
+  kept-or-set xs i v k x found = elim (at_set xs i k v found) [
+    | inl same ↦ inl same.1
+    | inr other ↦ inr (k, other.1)
+  ]
+
+  pub kept-or-snoc : (xs : List T) (v : T) → KeptOr xs v (xs ++ [ v ])
+  kept-or-snoc xs v k x found =
+    let below : k < suc (length xs) = grind (at_bound (xs ++ [ v ]) k found, length-append xs [ v ]) in
+    let cases : (k < length xs) ⊎ (length xs ≤ k) = omega in
+    elim cases [
+      | inl front ↦ inr (k, grind (found, at_front xs [ v ] k front))
+      | inr back ↦
+          let here : k ≡ length xs = omega (below, back) in
+          inl (grind (found, here, at_end xs v))
+    ]
+
+  pub all-nil : (p : T → Type 0) (xs : List T) → length xs ≡ 0 → All p xs
+  all-nil p xs empty k x found = absurd (omega (at_bound xs k found, empty))
+
+  pub all-kept : (p : T → Type 0) (old new : List T) → All p old → Kept old new → All p new
+  all-kept p old new all kept k x found = let m = kept k x found in all m.0 x m.1
+
+  pub all-kept-or : (p : T → Type 0) (old new : List T) (v : T) → All p old → p v → KeptOr old v new → All p new
+  all-kept-or p old new v all pv kept k x found = elim (kept k x found) [
+    | inl same ↦ subst⁻¹ p same pv
+    | inr was ↦ all was.0 x was.1
+  ]
