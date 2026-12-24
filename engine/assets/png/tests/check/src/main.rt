@@ -1,0 +1,63 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Reads a PNG on stdin. Exits 0 after printing `ok <width> <height> <crc32 of the RGBA8 pixels, 8 hex digits>`, 1
+//! after printing its PNG code, and 3 on an IO error.
+
+use std::io::{self, Read, Write};
+
+#[total]
+fn hex8(v: u32, out: &mut Vec<u8>) {
+    for k in 0u32..8 {
+        let nibble = ((v >> (28 - 4 * k)) & 15) as u8;
+        out.push(if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 });
+    }
+}
+
+#[total]
+fn decimal(v: u16, out: &mut Vec<u8>) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = v;
+    for _ in 0..5 {
+        digits.push(b'0' + (n % 10) as u8);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for k in 0..digits.len() {
+        if let Some(d) = digits.get(digits.len() - 1 - k) {
+            out.push(*d);
+        }
+    }
+}
+
+// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls is proved.
+#[unconfined]
+fn main() -> u8 {
+    let mut bytes = Vec::new();
+    if io::stdin().read_to_end(&mut bytes).is_err() {
+        return 3;
+    }
+    let mut out = Vec::new();
+    let code = match png::decode_png(bytes.as_slice()) {
+        Ok(t) => {
+            out.extend_from_slice(b"ok ");
+            decimal(t.width, &mut out);
+            out.push(b' ');
+            decimal(t.height, &mut out);
+            out.push(b' ');
+            hex8(fixed::crc32(t.pixels.as_slice()), &mut out);
+            0
+        }
+        Err(e) => {
+            out.extend_from_slice(&asset_pack::diagnostic(e).code);
+            1
+        }
+    };
+    out.push(b'\n');
+    if io::stdout().write_all(out.as_slice()).is_err() {
+        return 3;
+    }
+    code
+}

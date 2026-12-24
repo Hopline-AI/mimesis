@@ -482,7 +482,7 @@ fn writer_refuses_bad_entries() {
 }
 
 #[test]
-fn every_error_is_a_registered_pak_code() {
+fn every_error_is_a_registered_code() {
     let all = [
         AssetErr::Truncated,
         AssetErr::NotAPack,
@@ -493,6 +493,16 @@ fn every_error_is_a_registered_pak_code() {
         AssetErr::Texture,
         AssetErr::Limit,
         AssetErr::Duplicate,
+        AssetErr::PngSignature,
+        AssetErr::PngTruncated,
+        AssetErr::PngCrc,
+        AssetErr::PngHeader,
+        AssetErr::PngDepth,
+        AssetErr::PngInterlaced,
+        AssetErr::PngSize,
+        AssetErr::PngData,
+        AssetErr::PngPalette,
+        AssetErr::PngChunk,
     ];
     let mut seen: Vec<[u8; 6]> = Vec::new();
     for e in all {

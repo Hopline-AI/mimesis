@@ -90,6 +90,28 @@ pub enum AssetErr {
     Limit,
     /// Two entries with the same path hash.
     Duplicate,
+    /// No PNG signature.
+    PngSignature,
+    /// A PNG that ends inside a chunk, before `IEND`, or has bytes after it.
+    PngTruncated,
+    /// A PNG chunk whose CRC-32 doesn't match.
+    PngCrc,
+    /// A PNG header that breaks the PNG format: not first, a bad length, a zero side, an invalid colour type or bit
+    /// depth, or a compression, filter or interlace method that doesn't exist.
+    PngHeader,
+    /// A valid bit depth that the decoder doesn't read: 16 bits, or grey below 8 bits.
+    PngDepth,
+    /// An interlaced (Adam7) PNG.
+    PngInterlaced,
+    /// A PNG over 2048 pixels on a side.
+    PngSize,
+    /// PNG image data that doesn't inflate to exactly the image's size, has data after its stream, has an unknown row
+    /// filter, is missing, or is split by other chunks.
+    PngData,
+    /// A palette PNG without a palette, with an index past it, or with more alpha values than entries.
+    PngPalette,
+    /// A critical PNG chunk that the decoder doesn't know.
+    PngChunk,
 }
 
 /// The error as a PAK diagnostic.
@@ -105,6 +127,16 @@ pub fn diagnostic(e: AssetErr) -> Diagnostic {
         AssetErr::Texture => (*b"PAK007", "a texture's pixels don't match its size", "re-export the texture"),
         AssetErr::Limit => (*b"PAK008", "an asset is over its limits", "split the mesh, or make each texture side a power of two from 1 to 256"),
         AssetErr::Duplicate => (*b"PAK009", "two assets have the same path hash", "rename one of them"),
+        AssetErr::PngSignature => (*b"PNG001", "not a PNG file", "export the image as PNG"),
+        AssetErr::PngTruncated => (*b"PNG002", "the PNG ends early or has bytes after its end", "export the image again"),
+        AssetErr::PngCrc => (*b"PNG003", "a PNG chunk's CRC-32 doesn't match", "export the image again"),
+        AssetErr::PngHeader => (*b"PNG004", "the PNG's header is invalid", "export the image again"),
+        AssetErr::PngDepth => (*b"PNG005", "a PNG bit depth the decoder doesn't read", "export 8-bit colour, 8-bit grey or a palette"),
+        AssetErr::PngInterlaced => (*b"PNG006", "an interlaced PNG", "export the image without interlacing"),
+        AssetErr::PngSize => (*b"PNG007", "the PNG is over 2048 pixels on a side", "scale the image down"),
+        AssetErr::PngData => (*b"PNG008", "the PNG's image data is corrupt", "export the image again"),
+        AssetErr::PngPalette => (*b"PNG009", "the PNG's palette is missing or too short", "export the image again"),
+        AssetErr::PngChunk => (*b"PNG010", "a critical PNG chunk the decoder doesn't know", "export a plain PNG"),
     };
     let mut m = String::new();
     m.push_str(message);

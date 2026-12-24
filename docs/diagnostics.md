@@ -34,6 +34,16 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="pak007"></a>PAK007 | error | a texture's pixels don't match its size |
 | <a id="pak008"></a>PAK008 | error | an asset is over its limits |
 | <a id="pak009"></a>PAK009 | error | two assets have the same path hash |
+| <a id="png001"></a>PNG001 | error | not a PNG file |
+| <a id="png002"></a>PNG002 | error | the PNG ends early or has bytes after its end |
+| <a id="png003"></a>PNG003 | error | a PNG chunk's CRC-32 doesn't match |
+| <a id="png004"></a>PNG004 | error | the PNG's header is invalid |
+| <a id="png005"></a>PNG005 | error | a PNG bit depth the decoder doesn't read |
+| <a id="png006"></a>PNG006 | error | an interlaced PNG |
+| <a id="png007"></a>PNG007 | error | the PNG is over 2048 pixels on a side |
+| <a id="png008"></a>PNG008 | error | the PNG's image data is corrupt |
+| <a id="png009"></a>PNG009 | error | the PNG's palette is missing or too short |
+| <a id="png010"></a>PNG010 | error | a critical PNG chunk the decoder doesn't know |
 | <a id="rnd001"></a>RND001 | error | scene singleton given more than once |
 | <a id="rnd002"></a>RND002 | error | mesh larger than the upload limit |
 | <a id="rnd003"></a>RND003 | error | no free resource slot |

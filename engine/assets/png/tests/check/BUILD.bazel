@@ -1,0 +1,17 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# pngcheck reads a PNG on stdin and prints its width, height and the CRC-32 of its RGBA8 pixels, or its PNG code.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "pngcheck",
+    visibility = ["//engine/assets/png:__pkg__"],
+    deps = [
+        "//engine/assets/pack:asset_pack",
+        "//engine/assets/png",
+        "//engine/fixed",
+        "@rattle//library/std",
+    ],
+)

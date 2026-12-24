@@ -20,6 +20,16 @@ PAK006 error a mesh breaks the mesh invariants
 PAK007 error a texture's pixels don't match its size
 PAK008 error an asset is over its limits
 PAK009 error two assets have the same path hash
+PNG001 error not a PNG file
+PNG002 error the PNG ends early or has bytes after its end
+PNG003 error a PNG chunk's CRC-32 doesn't match
+PNG004 error the PNG's header is invalid
+PNG005 error a PNG bit depth the decoder doesn't read
+PNG006 error an interlaced PNG
+PNG007 error the PNG is over 2048 pixels on a side
+PNG008 error the PNG's image data is corrupt
+PNG009 error the PNG's palette is missing or too short
+PNG010 error a critical PNG chunk the decoder doesn't know
 RND001 error scene singleton given more than once
 RND002 error mesh larger than the upload limit
 RND003 error no free resource slot

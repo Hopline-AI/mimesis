@@ -1,0 +1,45 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The PNG decoder (specs/0009-assets-schema.md, "PNG"), over upstream Rattle's verified zlib.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_library(
+    name = "png",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/assets/pack:asset_pack",
+        "//engine/fixed",
+        "@rattle//examples/zlib/zip",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":png",
+)
+
+# pngcheck decodes one file: every PngSuite file and every file in testdata/bad/ must give the line that
+# testdata/expected.txt has for it, the size and CRC-32 of the RGBA output or the PNG code.
+sh_test(
+    name = "fixtures",
+    size = "small",
+    srcs = ["tests/fixtures_test.sh"],
+    args = [
+        "$(rootpath //engine/assets/png/tests/check:pngcheck)",
+        "$(rootpath testdata/expected.txt)",
+    ],
+    data = ["//engine/assets/png/tests/check:pngcheck"] + glob(["testdata/**"]),
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":fixtures",
+        ":unit",
+    ],
+)
