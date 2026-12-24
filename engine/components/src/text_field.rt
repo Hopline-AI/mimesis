@@ -1,0 +1,279 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What the generated text codecs share (specs/0009-assets-schema.md, "tools/schemagen"): reading one field of a
+//! scene's component line as its schema type, with the scene format's diagnostics at the field's column, and making
+//! the raw value that writes it back. Written once here, so each generated `read_T` and `write_T` is a list of calls.
+//!
+//! An asset is stored as its path's hash, which can't be turned back into the path, so it is written as
+//! `asset:"#` and the hash in 16 lower-case hex digits `"`, and read back from that form as the hash itself.
+
+use diag::Diagnostic;
+use fixed::{Angle, Fx, Hasher, Vec3};
+use fixed_geom::Quat;
+use scene_doc::{CompLine, Field, LineProblem, RawValue, line_problem};
+use std::vec::Vec;
+use textio::{write_fx, write_int};
+
+use crate::{AssetRef, Str32};
+
+/// `x`'s text, as a scene writes it.
+fn decimal(x: Fx) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_fx(&mut out, x);
+    out
+}
+
+fn int(n: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_int(&mut out, n);
+    out
+}
+
+/// The field's value is not of the kind its type takes, which is written like `example`.
+fn wrong_kind(line: &CompLine, f: &Field, kind: &[u8], example: &[u8]) -> Diagnostic {
+    line_problem(
+        LineProblem::WrongKind,
+        line.line,
+        f.col,
+        &[line.name.as_slice(), b".", f.name.as_slice(), b" takes ", kind],
+        &[b"write it like ", f.name.as_slice(), b"=", example],
+    )
+}
+
+/// The field's value is outside `lo..hi`, written as a scene writes them.
+fn out_of_range(line: &CompLine, f: &Field, lo: &[u8], hi: &[u8]) -> Diagnostic {
+    line_problem(
+        LineProblem::Range,
+        line.line,
+        f.col,
+        &[line.name.as_slice(), b".", f.name.as_slice(), b" is outside its range ", lo, b"..", hi],
+        &[b"give ", f.name.as_slice(), b" a value from ", lo, b" to ", hi],
+    )
+}
+
+/// The field is given a second time.
+pub fn twice(line: &CompLine, f: &Field) -> Diagnostic {
+    line_problem(
+        LineProblem::Twice,
+        line.line,
+        f.col,
+        &[line.name.as_slice(), b".", f.name.as_slice(), b" is given twice"],
+        &[b"keep one ", f.name.as_slice(), b"="],
+    )
+}
+
+/// The component has no field of this name; `fields` lists those it has.
+pub fn unknown_field(line: &CompLine, f: &Field, fields: &[u8]) -> Diagnostic {
+    line_problem(
+        LineProblem::UnknownField,
+        line.line,
+        f.col,
+        &[line.name.as_slice(), b" has no field ", f.name.as_slice()],
+        &[b"use one of ", fields],
+    )
+}
+
+/// The component needs `field`, written like `example`, and the line leaves it out.
+pub fn missing(line: &CompLine, field: &[u8], example: &[u8]) -> Diagnostic {
+    line_problem(
+        LineProblem::Missing,
+        line.line,
+        line.col,
+        &[line.name.as_slice(), b" needs ", field],
+        &[b"add ", example],
+    )
+}
+
+/// A decimal in `lo..hi`, in raw units: a number with a point, or a whole number.
+pub fn fx(line: &CompLine, f: &Field, lo: i32, hi: i32) -> Result<Fx, Diagnostic> {
+    let x = match &f.value {
+        RawValue::Decimal(x) => *x,
+        RawValue::Int(n) if -32768 <= *n && *n <= 32767 => Fx { raw: *n as i32 * 65536 },
+        RawValue::Int(_) => return Err(out_of_range(line, f, &decimal(Fx { raw: lo }), &decimal(Fx { raw: hi }))),
+        _ => return Err(wrong_kind(line, f, b"a number", b"1.5")),
+    };
+    if x.raw < lo || x.raw > hi {
+        return Err(out_of_range(line, f, &decimal(Fx { raw: lo }), &decimal(Fx { raw: hi })));
+    }
+    Ok(x)
+}
+
+fn inside(c: Fx, lo: i32, hi: i32) -> bool {
+    lo <= c.raw && c.raw <= hi
+}
+
+/// `(x,y,z)`, each in `lo..hi` raw units.
+pub fn vec3(line: &CompLine, f: &Field, lo: i32, hi: i32) -> Result<Vec3, Diagnostic> {
+    let RawValue::Vec3(x, y, z) = &f.value else {
+        return Err(wrong_kind(line, f, b"a vector", b"(0,1.5,-2)"));
+    };
+    let (x, y, z) = (*x, *y, *z);
+    if !inside(x, lo, hi) || !inside(y, lo, hi) || !inside(z, lo, hi) {
+        return Err(out_of_range(line, f, &decimal(Fx { raw: lo }), &decimal(Fx { raw: hi })));
+    }
+    Ok(Vec3 { x, y, z })
+}
+
+/// `(x,y,z,w)`, each in `lo..hi` raw units.
+pub fn quat(line: &CompLine, f: &Field, lo: i32, hi: i32) -> Result<Quat, Diagnostic> {
+    let RawValue::Quat(x, y, z, w) = &f.value else {
+        return Err(wrong_kind(line, f, b"a quaternion", b"(0,0,0,1)"));
+    };
+    let (x, y, z, w) = (*x, *y, *z, *w);
+    if !inside(x, lo, hi) || !inside(y, lo, hi) || !inside(z, lo, hi) || !inside(w, lo, hi) {
+        return Err(out_of_range(line, f, &decimal(Fx { raw: lo }), &decimal(Fx { raw: hi })));
+    }
+    Ok(Quat { x, y, z, w })
+}
+
+/// Degrees, as `60deg`, which round to the nearest of 65,536 steps a turn and wrap into one turn, in `lo..hi`
+/// steps.
+pub fn angle(line: &CompLine, f: &Field, lo: u16, hi: u16) -> Result<Angle, Diagnostic> {
+    let RawValue::Angle(d) = &f.value else {
+        return Err(wrong_kind(line, f, b"an angle in degrees", b"60deg"));
+    };
+    let a = Angle::from_deg(*d);
+    if a.bam < lo || a.bam > hi {
+        let (lo, hi) = (Angle { bam: lo }.to_deg(), Angle { bam: hi }.to_deg());
+        let (mut lo_text, mut hi_text) = (decimal(lo), decimal(hi));
+        lo_text.extend_from_slice(b"deg");
+        hi_text.extend_from_slice(b"deg");
+        return Err(out_of_range(line, f, &lo_text, &hi_text));
+    }
+    Ok(a)
+}
+
+/// A whole number in `lo..hi`.
+pub fn integer(line: &CompLine, f: &Field, lo: i64, hi: i64) -> Result<i64, Diagnostic>
+    ensures { (n : _) → result ≡ Ok n → (lo ≤ℤ n) × (n ≤ℤ hi) }
+{
+    let RawValue::Int(n) = &f.value else {
+        return Err(wrong_kind(line, f, b"a whole number", b"3"));
+    };
+    if *n < lo || *n > hi {
+        return Err(out_of_range(line, f, &int(lo), &int(hi)));
+    }
+    Ok(*n)
+}
+
+pub fn boolean(line: &CompLine, f: &Field) -> Result<bool, Diagnostic> {
+    match &f.value {
+        RawValue::Bool(b) => Ok(*b),
+        _ => Err(wrong_kind(line, f, b"true or false", b"true")),
+    }
+}
+
+/// A string of at most 31 bytes.
+pub fn str32(line: &CompLine, f: &Field) -> Result<Str32, Diagnostic>
+    ensures { (s : _) → result ≡ Ok s → s.len ≤ 31 }
+{
+    let RawValue::Str(text) = &f.value else {
+        return Err(wrong_kind(line, f, b"a string", b"\"rider\""));
+    };
+    if text.len() > 31 {
+        return Err(line_problem(
+            LineProblem::Range,
+            line.line,
+            f.col,
+            &[line.name.as_slice(), b".", f.name.as_slice(), b" is over 31 bytes"],
+            &[b"shorten ", f.name.as_slice(), b" to 31 bytes"],
+        ));
+    }
+    let mut s = Str32::EMPTY;
+    let mut i: usize = 0;
+    while i < text.len() && i < 31 {
+        s.bytes[i] = text[i];
+        i += 1;
+    }
+    s.len = text.len() as u8;
+    Ok(s)
+}
+
+/// An asset: the hash of its path, or the hash itself when written as `#` and 16 lower-case hex digits.
+pub fn asset(line: &CompLine, f: &Field) -> Result<AssetRef, Diagnostic> {
+    let RawValue::AssetRef(path) = &f.value else {
+        return Err(wrong_kind(line, f, b"an asset", b"asset:\"models/bike.glb#mesh/0\""));
+    };
+    if path.len() == 0 {
+        return Err(wrong_kind(line, f, b"an asset path, which can't be empty", b"asset:\"models/bike.glb#mesh/0\""));
+    }
+    if let Some(hash) = hashed(path.as_slice()) {
+        return Ok(AssetRef(hash));
+    }
+    let mut h = Hasher::new();
+    h.write_bytes(path.as_slice());
+    Ok(AssetRef(h.finish()))
+}
+
+/// The hash that `#` and 16 lower-case hex digits name.
+fn hashed(path: &[u8]) -> Option<u64> {
+    if path.len() != 17 || path[0] != b'#' {
+        return None;
+    }
+    let mut hash: u64 = 0;
+    let mut i: usize = 1;
+    while i < 17 && i < path.len() {
+        let c = path[i];
+        let digit = if b'0' <= c && c <= b'9' {
+            c - b'0'
+        } else if b'a' <= c && c <= b'f' {
+            c - b'a' + 10
+        } else {
+            return None;
+        };
+        hash = (hash << 4) | digit as u64;
+        i += 1;
+    }
+    Some(hash)
+}
+
+/// The index of the field's enum value in `names`.
+pub fn variant(line: &CompLine, f: &Field, names: &[&[u8]], all: &[u8]) -> Result<usize, Diagnostic>
+    ensures { (i : ℕ) → result ≡ Ok i → i < length names.now }
+{
+    let RawValue::EnumVal(word) = &f.value else {
+        return Err(wrong_kind(line, f, b"one of ", all));
+    };
+    let mut i: usize = 0;
+    while i < names.len() {
+        if names[i] == word.as_slice() {
+            return Ok(i);
+        }
+        i += 1;
+    }
+    Err(wrong_kind(line, f, b"one of ", all))
+}
+
+/// The field `name=value`, for a component line that `write_line` writes.
+pub fn put(fields: &mut Vec<Field>, name: &[u8], value: RawValue) {
+    fields.push(Field { name: name.to_vec(), value, col: 0 });
+}
+
+pub fn put_str32(fields: &mut Vec<Field>, name: &[u8], s: &Str32) {
+    let mut text = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len as usize && i < 31 {
+        text.push(s.bytes[i]);
+        i += 1;
+    }
+    put(fields, name, RawValue::Str(text));
+}
+
+/// `#` and the hash in 16 lower-case hex digits, which `asset` reads back as the hash.
+pub fn put_asset(fields: &mut Vec<Field>, name: &[u8], a: AssetRef) {
+    let mut text = Vec::new();
+    text.push(b'#');
+    let mut i: u32 = 0;
+    while i < 16 {
+        let d = ((a.0 >> (60 - 4 * i)) % 16) as u8;
+        text.push(if d < 10 { b'0' + d } else { b'a' + d - 10 });
+        i += 1;
+    }
+    put(fields, name, RawValue::AssetRef(text));
+}
+
+/// A component line of `name` with no fields yet.
+pub fn comp_line(name: &[u8]) -> CompLine {
+    CompLine { name: name.to_vec(), fields: Vec::new(), line: 0, col: 0 }
+}

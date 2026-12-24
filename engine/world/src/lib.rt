@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The generated `World` (specs/0009-assets-schema.md): the tick, the RNG, the entities, one sparse set per component,
-//! the resources and the event buffers, with `World::new`, `despawn`, `world_hash` for `state_hash`, and the snapshot
-//! body's `encode_world` and `decode_world` (specs/0005-ecs-scene.md).
+//! the resources and the event buffers, with `World::new`, `despawn`, `world_hash` for `state_hash`, the snapshot
+//! body's `encode_world` and `decode_world`, and scene text's `apply_comp` and `write_entity`
+//! (specs/0005-ecs-scene.md).
 //!
 //! **Invariant.** Every value in every set, and every resource, is inside its schema range: the `World`'s ghost fields
 //! say so, each function that changes the world proves it again, and code that has a `World` may rely on it, as
@@ -15,8 +16,11 @@ pub mod generated;
 pub mod stored;
 
 pub use codec::{Corrupt, Reader};
+pub use generated::scene_io::{apply_comp, write_entity};
 pub use generated::world::*;
 pub use stored::Stored;
 
+#[cfg(test)]
+mod scene_io_tests;
 #[cfg(test)]
 mod tests;

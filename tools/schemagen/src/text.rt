@@ -1,0 +1,470 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The text codecs (specs/0009-assets-schema.md): engine/components' `read_T` and `write_T` for each component that
+//! scene files hold, their round-trip test, and engine/world's `scene_io`, which dispatches a component line by name
+//! and writes an entity's lines. Each function only calls the hand-written field readers in
+//! engine/components/src/text_field.rt, so nothing generated needs a proof of its own.
+//!
+//! Scene files hold a component unless it is derived or has a field whose type scene text can't write exactly: an
+//! entity (a scene names its parent on the entity line), `fxw`, `u64`, `vec2`, an RNG or an array.
+
+use crate::emit::header;
+use crate::schema::{limits, member, Def, Kind, Range, Schema, Ty, Value};
+
+pub const TEXT: &str = "engine/components/src/generated/text.rt";
+pub const TESTS: &str = "engine/components/src/generated/text_tests.rt";
+pub const SCENE_IO: &str = "engine/world/src/generated/scene_io.rt";
+
+/// Half the world's width, 16,384 m, in `Fx` raw units: `range=world`.
+const WORLD: i128 = 1 << 30;
+
+/// Why scene files don't hold the component and what to do instead, or `None` when they do.
+fn not_held(def: &Def) -> Option<(String, String)> {
+    let t = &def.name;
+    if def.derived {
+        return Some((format!("{t} is derived from other components"), "remove the line".to_string()));
+    }
+    for f in &def.fields {
+        let kind = match f.ty {
+            Ty::Entity if t == "Parent" => {
+                return Some((
+                    "a scene gives an entity's parent on its entity line".to_string(),
+                    "remove the line and write `entity <name> parent <parent>`".to_string(),
+                ));
+            }
+            Ty::Entity => "an entity",
+            Ty::Fxw => "a wide decimal",
+            Ty::U64 => "a 64-bit number",
+            Ty::Vec2 => "a 2-vector",
+            Ty::Rng => "a random number generator",
+            Ty::Array(..) => "an array",
+            _ => continue,
+        };
+        return Some((format!("{t}.{} is {kind}", f.name), format!("remove the line and set {t} in code")));
+    }
+    None
+}
+
+/// `use path::{names};`, wrapped as rustfmt would when it is over 120 columns.
+fn use_list(path: &str, names: &[String]) -> String {
+    let line = format!("use {path}::{{{}}};\n", names.join(", "));
+    if line.len() <= 121 {
+        return line;
+    }
+    let mut out = format!("use {path}::{{\n");
+    let mut row = String::from("   ");
+    for name in names {
+        if row.len() + 1 + name.len() + 1 > 120 {
+            out.push_str(row.trim_end());
+            out.push('\n');
+            row = String::from("   ");
+        }
+        row.push_str(&format!(" {name},"));
+    }
+    out.push_str(row.trim_end());
+    out.push_str("\n};\n");
+    out
+}
+
+fn components(schema: &Schema) -> Vec<&Def> {
+    schema.defs.iter().filter(|d| d.kind == Kind::Component).collect()
+}
+
+fn held(schema: &Schema) -> Vec<&Def> {
+    components(schema).into_iter().filter(|d| not_held(d).is_none()).collect()
+}
+
+/// An asset field with no `default=` must be given: a renderer with no mesh is a mistake, not a default.
+fn required(ty: Ty, default: &Option<Value>) -> bool {
+    ty == Ty::Asset && default.is_none()
+}
+
+/// The raw bounds that a field's value, or each component of it, must keep to: its type's, narrowed by its range.
+fn bounds(ty: Ty, range: Option<Range>) -> (i128, i128) {
+    let (lo, hi) = limits(ty);
+    match range {
+        None => (lo, hi),
+        Some(Range::World) => (-WORLD, WORLD),
+        Some(Range::Bounds(a, b)) => (a.max(lo), b.min(hi)),
+    }
+}
+
+/// The call that reads field `f` of the current line as `ty`.
+fn reader(ty: Ty, range: Option<Range>, schema: &Schema) -> String {
+    let (lo, hi) = bounds(ty, range);
+    match ty {
+        Ty::Fx => format!("fx(line, f, {lo}, {hi})?"),
+        Ty::Vec3 => format!("vec3(line, f, {lo}, {hi})?"),
+        Ty::Quat => format!("quat(line, f, {lo}, {hi})?"),
+        Ty::Angle => format!("angle(line, f, {lo}, {hi})?"),
+        Ty::Bool => "boolean(line, f)?".to_string(),
+        Ty::Str32 => "str32(line, f)?".to_string(),
+        Ty::Asset => "asset(line, f)?".to_string(),
+        Ty::Enum(e) => {
+            let def = &schema.enums[e];
+            let names: Vec<String> = def.variants.iter().map(|(v, _)| format!("b\"{v}\"")).collect();
+            let all: Vec<&str> = def.variants.iter().map(|(v, _)| v.as_str()).collect();
+            let mut arms = String::new();
+            for (i, (v, _)) in def.variants.iter().enumerate() {
+                let pattern = if i + 1 == def.variants.len() { "_".to_string() } else { i.to_string() };
+                arms.push_str(&format!("                {pattern} => {}::{v},\n", def.name));
+            }
+            format!(
+                "match variant(line, f, &[{}], b\"{}\")? {{\n{arms}            }}",
+                names.join(", "),
+                all.join(", ")
+            )
+        }
+        _ => format!("integer(line, f, {lo}, {hi})? as {}", int_type(ty)),
+    }
+}
+
+fn int_type(ty: Ty) -> &'static str {
+    match ty {
+        Ty::I8 => "i8",
+        Ty::I16 => "i16",
+        Ty::I32 => "i32",
+        Ty::U8 => "u8",
+        Ty::U16 => "u16",
+        _ => "u32",
+    }
+}
+
+/// How a field of `ty` is written in a scene, for a diagnostic's suggested fix.
+fn example(ty: Ty, name: &str) -> String {
+    match ty {
+        Ty::Asset => format!("{name}=asset:\\\"models/bike.glb#mesh/0\\\""),
+        _ => format!("{name}=..."),
+    }
+}
+
+/// The statement that puts field `f` of `x` into the line `c`.
+fn writer(ty: Ty, name: &str, schema: &Schema) -> String {
+    let value = match ty {
+        Ty::Fx => format!("RawValue::Decimal(x.{name})"),
+        Ty::Vec3 => format!("RawValue::Vec3(x.{name}.x, x.{name}.y, x.{name}.z)"),
+        Ty::Quat => format!("RawValue::Quat(x.{name}.x, x.{name}.y, x.{name}.z, x.{name}.w)"),
+        Ty::Angle => format!("RawValue::Angle(x.{name}.to_deg())"),
+        Ty::Bool => format!("RawValue::Bool(x.{name})"),
+        Ty::Str32 => return format!("put_str32(&mut c.fields, b\"{name}\", &x.{name});"),
+        Ty::Asset => return format!("put_asset(&mut c.fields, b\"{name}\", x.{name});"),
+        Ty::Enum(e) => {
+            let def = &schema.enums[e];
+            let arms: Vec<String> =
+                def.variants.iter().map(|(v, _)| format!("{}::{v} => b\"{v}\".to_vec()", def.name)).collect();
+            format!("RawValue::EnumVal(match x.{name} {{ {} }})", arms.join(", "))
+        }
+        _ => format!("RawValue::Int(x.{name} as i64)"),
+    };
+    format!("put(&mut c.fields, b\"{name}\", {value});")
+}
+
+pub fn text(schema: &Schema, list: &str) -> String {
+    let defs = held(schema);
+    let mut out = header("//", list, schema.hash);
+    out.push_str("
+//! Each component that scene files hold, read from a component line and written back in canonical form.
+
+");
+    let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+    let enums: Vec<String> = schema
+        .enums
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| defs.iter().any(|d| d.fields.iter().any(|f| f.ty == Ty::Enum(*i))))
+        .map(|(_, e)| e.name.clone())
+        .collect();
+    names.extend(enums);
+    names.sort();
+    if !names.is_empty() {
+        out.push_str(&use_list("crate", &names));
+        out.push_str("use crate::text_field::*;\n");
+        out.push_str("use diag::Diagnostic;\nuse scene_doc::{CompLine, RawValue, write_line};\nuse std::vec::Vec;\n");
+    }
+    for def in defs {
+        read_fn(&mut out, schema, def);
+        write_fn(&mut out, schema, def);
+    }
+    out
+}
+
+fn read_fn(out: &mut String, schema: &Schema, def: &Def) {
+    let (t, snake) = (&def.name, member(Kind::Component, &def.name));
+    out.push_str(&format!("
+/// `{t}` from a scene's component line: each field once, in range; the rest take their defaults.
+"));
+    out.push_str(&format!("pub fn read_{snake}(line: &CompLine) -> Result<{t}, Diagnostic> {{\n"));
+    let fields: Vec<&str> = def.fields.iter().map(|f| f.name.as_str()).collect();
+    let all = if fields.is_empty() { "no fields".to_string() } else { fields.join(", ") };
+    if def.fields.is_empty() {
+        out.push_str(&format!(
+            "    if let Some(f) = line.fields.first() {{
+        return Err(unknown_field(line, f, b\"{all}\"));
+    }}
+"
+        ));
+        out.push_str(&format!("    Ok({t}::default())\n}}\n"));
+        return;
+    }
+    out.push_str(&format!("    let mut x = {t}::default();\n"));
+    out.push_str(&format!("    let mut seen = [false; {}];\n", def.fields.len()));
+    out.push_str("    for f in line.fields.iter() {\n        let name = f.name.as_slice();\n");
+    for (i, f) in def.fields.iter().enumerate() {
+        let open = if i == 0 { "        if" } else { " else if" };
+        out.push_str(&format!("{open} name == b\"{}\" {{\n", f.name));
+        out.push_str(&format!("            if seen[{i}] {{
+                return Err(twice(line, f));
+            }}
+"));
+        out.push_str(&format!("            seen[{i}] = true;\n"));
+        out.push_str(&format!("            x.{} = {};\n        }}", f.name, reader(f.ty, f.range, schema)));
+    }
+    out.push_str(&format!(" else {{
+            return Err(unknown_field(line, f, b\"{all}\"));
+        }}
+    }}
+"));
+    for (i, f) in def.fields.iter().enumerate() {
+        if required(f.ty, &f.default) {
+            out.push_str(&format!(
+                "    if !seen[{i}] {{\n        return Err(missing(line, b\"{}\", b\"{}\"));\n    }}\n",
+                f.name,
+                example(f.ty, &f.name)
+            ));
+        }
+    }
+    out.push_str("    Ok(x)\n}\n");
+}
+
+fn write_fn(out: &mut String, schema: &Schema, def: &Def) {
+    let (t, snake) = (&def.name, member(Kind::Component, &def.name));
+    out.push_str(&format!("
+/// `x` as a scene's component line: fields in schema order, those equal to the default left out.
+"));
+    out.push_str(&format!("pub fn write_{snake}(x: &{t}, out: &mut Vec<u8>) {{\n"));
+    if def.fields.iter().any(|f| !required(f.ty, &f.default)) {
+        out.push_str(&format!("    let d = {t}::default();\n"));
+    }
+    let mutable = if def.fields.is_empty() { "" } else { "mut " };
+    out.push_str(&format!("    let {mutable}c = comp_line(b\"{t}\");\n"));
+    for f in &def.fields {
+        let put = writer(f.ty, &f.name, schema);
+        if required(f.ty, &f.default) {
+            out.push_str(&format!("    {put}\n"));
+        } else {
+            out.push_str(&format!("    if x.{0} != d.{0} {{\n        {put}\n    }}\n", f.name));
+        }
+    }
+    out.push_str("    write_line(out, &c);\n}\n");
+}
+
+/// The call that makes a random value of `ty` within its bounds.
+fn random(ty: Ty, range: Option<Range>, schema: &Schema) -> String {
+    let (lo, hi) = bounds(ty, range);
+    match ty {
+        Ty::Fx => format!("fx_in(rng, {lo}, {hi})"),
+        Ty::Vec3 => format!("vec3_in(rng, {lo}, {hi})"),
+        Ty::Quat => format!("quat_in(rng, {lo}, {hi})"),
+        Ty::Angle => format!("Angle {{ bam: within(rng, {lo}, {hi}) as u16 }}"),
+        Ty::Bool => "within(rng, 0, 1) == 1".to_string(),
+        Ty::Str32 => "random_str32(rng)".to_string(),
+        Ty::Asset => "AssetRef(rng.next_u64())".to_string(),
+        Ty::Enum(e) => {
+            let def = &schema.enums[e];
+            let mut arms = String::new();
+            for (i, (v, _)) in def.variants.iter().enumerate() {
+                let pattern = if i + 1 == def.variants.len() { "_".to_string() } else { i.to_string() };
+                arms.push_str(&format!("{pattern} => {}::{v}, ", def.name));
+            }
+            format!("match within(rng, 0, {}) {{ {arms}}}", def.variants.len() - 1)
+        }
+        _ => format!("within(rng, {lo}, {hi}) as {}", int_type(ty)),
+    }
+}
+
+pub fn tests(schema: &Schema, list: &str) -> String {
+    let defs = held(schema);
+    let mut out = header("//", list, schema.hash);
+    out.push_str(
+        "
+//! For 1,000 random values of each component that scene files hold, `read_T` gives back what `write_T` wrote,
+//! through a scene file, and the value is in range.
+
+use crate::*;
+use fixed::{Angle, Fx, Rng, Vec3};
+use fixed_geom::Quat;
+use scene_doc::{CompLine, read};
+use std::vec::Vec;
+
+/// The component line `text` is, read as the only line of a scene's only entity.
+fn reread(text: &[u8]) -> Option<CompLine> {
+    let mut scene = b\"mimesis-scene 1\\nentity e\\n\".to_vec();
+    scene.extend_from_slice(text);
+    let mut doc = read(&scene).ok()?;
+    let mut e = doc.entities.pop()?;
+    e.comps.pop()
+}
+
+/// A random number in `lo..=hi`.
+fn within(rng: &mut Rng, lo: i64, hi: i64) -> i64
+    requires { (lo ≤ℤ hi) × (hi -ℤ lo <ℤ pos 1099511627776) }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    let span = (hi - lo) as u64 + 1;
+    lo + (rng.next_u64() % span) as i64
+}
+
+/// A random decimal in `lo..=hi` raw units.
+fn fx_in(rng: &mut Rng, lo: i32, hi: i32) -> Fx
+    requires { lo ≤ℤ hi }
+{
+    Fx { raw: within(rng, lo as i64, hi as i64) as i32 }
+}
+
+fn vec3_in(rng: &mut Rng, lo: i32, hi: i32) -> Vec3
+    requires { lo ≤ℤ hi }
+{
+    Vec3 { x: fx_in(rng, lo, hi), y: fx_in(rng, lo, hi), z: fx_in(rng, lo, hi) }
+}
+
+fn quat_in(rng: &mut Rng, lo: i32, hi: i32) -> Quat
+    requires { lo ≤ℤ hi }
+{
+    Quat { x: fx_in(rng, lo, hi), y: fx_in(rng, lo, hi), z: fx_in(rng, lo, hi), w: fx_in(rng, lo, hi) }
+}
+
+/// Up to 31 printable bytes, quotes, backslashes and `#` among them.
+fn random_str32(rng: &mut Rng) -> Str32 {
+    let mut s = Str32::EMPTY;
+    let len = within(rng, 0, 31) as usize;
+    let mut i: usize = 0;
+    while i < len && i < 31 {
+        s.bytes[i] = within(rng, 32, 126) as u8;
+        i += 1;
+    }
+    s.len = len as u8;
+    s
+}
+",
+    );
+    for (n, def) in defs.iter().enumerate() {
+        let (t, snake) = (&def.name, member(Kind::Component, &def.name));
+        out.push_str(&format!("\nfn random_{snake}(rng: &mut Rng) -> {t} {{\n    {t} {{\n"));
+        for f in &def.fields {
+            out.push_str(&format!("        {}: {},\n", f.name, random(f.ty, f.range, schema)));
+        }
+        out.push_str("    }\n}\n");
+        out.push_str(&format!(
+            "
+#[test]
+fn {snake}_reads_back_what_it_writes() {{
+    let mut rng = Rng::from_seed({seed});
+    let mut i: u32 = 0;
+    while i < 1000 {{
+        let x = random_{snake}(&mut rng);
+        let mut text = Vec::new();
+        write_{snake}(&x, &mut text);
+        let back = match reread(&text) {{
+            Some(line) => match read_{snake}(&line) {{
+                Ok(y) => y == x,
+                Err(_) => false,
+            }},
+            None => false,
+        }};
+        assert!(x.in_range() && back);
+        i += 1;
+    }}
+}}
+",
+            seed = n + 1
+        ));
+    }
+    out
+}
+
+pub fn scene_io(schema: &Schema, list: &str) -> String {
+    let comps = components(schema);
+    let defs = held(schema);
+    let mut out = header("//", list, schema.hash);
+    out.push_str("
+//! Scene text for a `World`: `apply_comp` sets the component that a line names, and `write_entity` writes an
+//! entity's component lines, each through engine/components' `read_T` and `write_T`.
+
+");
+    out.push_str("use crate::generated::world::World;\n");
+    if !defs.is_empty() {
+        out.push_str("use crate::stored::put_line;\n");
+        let mut fns: Vec<String> = Vec::new();
+        for d in &defs {
+            let snake = member(Kind::Component, &d.name);
+            fns.push(format!("read_{snake}"));
+            fns.push(format!("write_{snake}"));
+        }
+        fns.sort();
+        out.push_str(&use_list("components", &fns));
+    }
+    out.push_str("use diag::Diagnostic;
+use ecs::Entity;
+use scene_doc::{CompLine, LineProblem, line_problem};
+use std::vec::Vec;
+");
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    out.push_str("\n/// Sets the component that `line` names on `e`, from the line's fields.\n");
+    out.push_str("pub fn apply_comp(w: &mut World, e: Entity, line: &CompLine) -> Result<(), Diagnostic> {\n");
+    out.push_str("    let name = line.name.as_slice();\n");
+    for d in &comps {
+        out.push_str(&format!("    if name == b\"{}\" {{\n", d.name));
+        match not_held(d) {
+            None => out.push_str(&format!("        return apply_{}(w, e, line);\n", member(Kind::Component, &d.name))),
+            Some((why, fix)) => out.push_str(&format!(
+                "        return Err(line_problem(
+            LineProblem::NotWritten,
+            line.line,
+            line.col,
+            &[b\"scene files don't hold {}: {why}\"],
+            &[b\"{fix}\"],
+        ));
+",
+                d.name
+            )),
+        }
+        out.push_str("    }\n");
+    }
+    out.push_str(&format!(
+        "    Err(line_problem(
+        LineProblem::UnknownComponent,
+        line.line,
+        line.col,
+        &[b\"no component is called \", name],
+        &[b\"use one of {}\"],
+    ))
+}}
+",
+        names.join(", ")
+    ));
+    out.push_str("\n/// `e`'s component lines, in schema order, for each component it has that scene files hold.\n");
+    out.push_str(&format!("pub fn write_entity(w: &World, e: Entity, out: &mut Vec<u8>) {{\n"));
+    for d in &defs {
+        out.push_str(&format!("    write_entity_{}(w, e, out);\n", member(Kind::Component, &d.name)));
+    }
+    out.push_str("}\n");
+    for d in &defs {
+        let snake = member(Kind::Component, &d.name);
+        out.push_str(&format!(
+            "
+fn apply_{snake}(w: &mut World, e: Entity, line: &CompLine) -> Result<(), Diagnostic> {{
+    let v = read_{snake}(line)?;
+    put_line(&mut w.{snake}, e, v, line)
+}}
+
+fn write_entity_{snake}(w: &World, e: Entity, out: &mut Vec<u8>) {{
+    if let Some(v) = w.{snake}.get(e) {{
+        write_{snake}(v, out);
+    }}
+}}
+"
+        ));
+    }
+    out
+}

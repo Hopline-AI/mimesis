@@ -7,8 +7,10 @@
 
 use crate::codec::{Corrupt, Reader, put_u16, put_u32};
 use components::Str32;
+use diag::Diagnostic;
 use ecs::{EcsError, Entities, Entity, Events, SparseSet};
 use fixed::WordHasher;
+use scene_doc::{CompLine, LineProblem, line_problem};
 use std::vec::Vec;
 
 ghost { from Rattle.ecs.specs use All };
@@ -117,6 +119,42 @@ pub fn decode_set<T: Stored>(id: u16, set: &mut SparseSet<T>, r: &mut Reader) ->
         i += 1;
     }
     Ok(())
+}
+
+/// Gives `e` the value `v` that a scene's component `line` was read as, refusing one outside its range, so every
+/// value that `set` holds stays in range.
+#[total]
+pub fn put_line<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T, line: &CompLine) -> Result<(), Diagnostic>
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    let name = line.name.as_slice();
+    if !v.valid() {
+        return Err(line_problem(
+            LineProblem::Range,
+            line.line,
+            line.col,
+            &[name, b" has a value outside its range"],
+            &[b"keep each of ", name, b"'s fields inside its range= (engine/schema)"],
+        ));
+    }
+    match set.insert(e, v) {
+        Ok(()) => Ok(()),
+        Err(EcsError::Full) => Err(line_problem(
+            LineProblem::SetFull,
+            line.line,
+            line.col,
+            &[b"no room for another ", name],
+            &[b"raise it with a `capacity ", name, b" <n>` line at the top of the scene"],
+        )),
+        Err(_) => Err(line_problem(
+            LineProblem::Beyond,
+            line.line,
+            line.col,
+            &[b"the entity is past the world's capacity"],
+            &[b"raise it with a `capacity entities <n>` line at the top of the scene"],
+        )),
+    }
 }
 
 /// A resource's section: `id u16 | fields`.

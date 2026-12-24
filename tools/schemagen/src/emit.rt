@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The generated files: engine/components' types, each with an `in_range` function, and the AnTT predicates that
-//! those functions are proved against. The JSON Schemas are in json.rt and the `World` in world.rt.
+//! those functions are proved against. The JSON Schemas are in json.rt, the `World` in world.rt and the text codecs in
+//! text.rt.
 
 use crate::schema::{components, limits, zero, Def, Elem, Kind, Range, Schema, Ty, Value};
 
@@ -21,12 +22,15 @@ const IMPORTS: [(&str, &[&str]); 4] = [
 ];
 
 /// The generated files, as (repo-relative path, text).
-pub fn emit(schema: &Schema, list: &str) -> [(&'static str, String); 4] {
+pub fn emit(schema: &Schema, list: &str) -> [(&'static str, String); 7] {
     [
         (TYPES, types(schema, list)),
         (SPECS, specs(schema, list)),
         (crate::json::PATH, crate::json::json(schema, list, &hex(schema.hash))),
         (crate::world::PATH, crate::world::world(schema, list)),
+        (crate::text::TEXT, crate::text::text(schema, list)),
+        (crate::text::TESTS, crate::text::tests(schema, list)),
+        (crate::text::SCENE_IO, crate::text::scene_io(schema, list)),
     ]
 }
 

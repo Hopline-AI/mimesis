@@ -3,4 +3,7 @@
 
 //! What tools/schemagen writes. Run it after editing a schema file; the gate checks these are current.
 
+pub mod text;
+#[cfg(test)]
+mod text_tests;
 pub mod types;

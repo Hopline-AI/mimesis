@@ -1,0 +1,25 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The text scene format's generic part (specs/0005-ecs-scene.md, "engine/scene"): SceneDoc, read and write. Below
+# engine/components and engine/world, whose generated text codecs read its CompLines; engine/scene re-exports it.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "scene_doc",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/textio",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":scene_doc",
+    visibility = ["//engine/scene:__pkg__"],
+)

@@ -12,9 +12,11 @@ rattle_library(
     visibility = ["//visibility:public"],
     deps = [
         "//engine/components",
+        "//engine/diag",
         "//engine/ecs",
         "//engine/fixed",
         "//engine/fixed/geom:fixed_geom",
+        "//engine/scene/doc:scene_doc",
         "@rattle//library/std",
     ],
 )
@@ -33,6 +35,9 @@ test_suite(
 # What tools/schemagen writes, for its test that they are current.
 filegroup(
     name = "generated",
-    srcs = ["src/generated/world.rt"],
+    srcs = [
+        "src/generated/scene_io.rt",
+        "src/generated/world.rt",
+    ],
     visibility = ["//tools/schemagen:__pkg__"],
 )
