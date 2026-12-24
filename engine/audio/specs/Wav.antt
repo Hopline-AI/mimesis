@@ -1,0 +1,106 @@
+-- Copyright 2026 Herath M W I Herath. SPDX-License-Identifier: AGPL-3.0-or-later
+-- Modified by Hopline Private Limited: ported from https://github.com/IndyWH/music-box-tracker
+-- core/files/specs/Wav.antt at a15e2fa904eef734eace1bb0db968fdb5a3ce51b. The chunk walker and the format are as they
+-- were; a sound is now every channel's samples as 16 signed bits, with the file's rate.
+
+-- Sounds from a WAV file, as 16 signed bits per sample.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.audio.types use Format, NotAWav, NoSound, OtherWav, Sound, WavError
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, cond, min
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+
+-- Numbers in a WAV file have the low byte first.
+abbrev pub low_word : (bytes : List ℕ) (at : ℕ) → ℕ
+low_word bytes at = get_or bytes at 0 + get_or bytes (at + 1) 0 * 256
+
+abbrev pub low_long : (bytes : List ℕ) (at : ℕ) → ℕ
+low_long bytes at = low_word bytes at + low_word bytes (at + 2) * 65536
+
+-- The names of the parts, read as such numbers: RIFF, WAVE, "fmt " and data
+abbrev pub riff_name : ℕ
+riff_name = 1179011410
+abbrev pub wave_name : ℕ
+wave_name = 1163280727
+abbrev pub format_name : ℕ
+format_name = 544501094
+abbrev pub data_name : ℕ
+data_name = 1635017060
+
+-- Where the part with this name stands, of at most `count` parts from `at` on. Each has a name, a size, and as many
+-- bytes, plus one if the size is odd.
+abbrev pub find : (count : ℕ) (bytes : List ℕ) (name at : ℕ) → Option ℕ
+find zero bytes name at = None
+find (suc count) bytes name at =
+    cond (ltb (length bytes) (at + 8)) None
+      (cond (eqb (low_long bytes at) name) (Some at)
+        (find count bytes name (at + 8 + low_long bytes (at + 4) + low_long bytes (at + 4) % 2)))
+
+unfoldable pub part_named : (bytes : List ℕ) (name : ℕ) → Option ℕ
+part_named bytes name = find 1000 bytes name 12
+
+-- Kind 1 is plain numbers. Kind 65534 names its real kind further on.
+abbrev pub format_at : (bytes : List ℕ) (at : ℕ) → Format
+format_at bytes at = record {
+  kind = cond (eqb (low_word bytes (at + 8)) 65534) (low_word bytes (at + 32)) (low_word bytes (at + 8));
+  channels = low_word bytes (at + 10);
+  width = low_word bytes (at + 22) / 8;
+  is_whole = eqb (low_word bytes (at + 22) % 8) 0;
+}
+
+abbrev pub is_known : Format → Bool
+is_known it =
+    (eqb it.kind 1 && it.is_whole)
+      && ((eqb it.channels 1 || eqb it.channels 2) && (leb 1 it.width && leb it.width 4))
+
+-- One number, counted from the lowest: 8 bits have no sign, and the others do.
+abbrev pub number_at : (width : ℕ) (bytes : List ℕ) (at : ℕ) → ℕ
+number_at width bytes at =
+    cond (eqb width 1) (get_or bytes at 0)
+      (cond (eqb width 2) ((low_word bytes at + 32768) % 65536)
+        (cond (eqb width 3) ((low_word bytes at + get_or bytes (at + 2) 0 * 65536 + 8388608) % 16777216)
+          ((low_long bytes at + 2147483648) % 4294967296)))
+
+-- What a number is divided by, so that its top 8 bits are left
+abbrev pub scale : (width : ℕ) → ℕ
+scale width = cond (eqb width 1) 1 (cond (eqb width 2) 256 (cond (eqb width 3) 65536 16777216))
+
+-- One sample: the number's top 16 bits, with a sign
+abbrev pub sample_at : (width : ℕ) (bytes : List ℕ) (at : ℕ) → ℤ
+sample_at width bytes at = pos (number_at width bytes at * 256 / scale width) -ℤ pos 32768
+
+-- A frame: one sample per channel, left first
+abbrev pub frame_at : Format → (bytes : List ℕ) (at : ℕ) → List ℤ
+frame_at it bytes at =
+    cond (eqb it.channels 2) (sample_at it.width bytes at ∷ sample_at it.width bytes (at + it.width) ∷ [])
+      (sample_at it.width bytes at ∷ [])
+
+abbrev pub samples_of : (count : ℕ) → Format → (bytes : List ℕ) (at : ℕ) → List ℤ
+samples_of zero it bytes at = []
+samples_of (suc count) it bytes at = frame_at it bytes at ++ samples_of count it bytes (at + it.channels * it.width)
+
+-- As many frames as the part names or the bytes hold, and no more than 2^26
+abbrev pub count_at : Format → (bytes : List ℕ) (at : ℕ) → ℕ
+count_at it bytes at = min 67108864 (min (low_long bytes (at + 4)) (length bytes - (at + 8)) / (it.channels * it.width))
+
+abbrev pub sound_in : Format → (rate : ℕ) (bytes : List ℕ) → Option ℕ → Result Sound WavError
+sound_in it rate bytes None = Err NoSound
+sound_in it rate bytes (Some at) =
+    cond (eqb (count_at it bytes at) 0) (Err NoSound)
+      (Ok (record { rate = rate; channels = it.channels; frames = samples_of (count_at it bytes at) it bytes (at + 8) }))
+
+abbrev pub with_format : (bytes : List ℕ) → Option ℕ → Result Sound WavError
+with_format bytes None = Err NotAWav
+with_format bytes (Some at) =
+    cond (is_known (format_at bytes at))
+      (sound_in (format_at bytes at) (low_long bytes (at + 12)) bytes (part_named bytes data_name))
+      (Err OtherWav)
+
+abbrev pub read : (bytes : List ℕ) → Result Sound WavError
+read bytes =
+    cond (eqb (low_long bytes 0) riff_name && eqb (low_long bytes 8) wave_name)
+      (with_format bytes (part_named bytes format_name)) (Err NotAWav)

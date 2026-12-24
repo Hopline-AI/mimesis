@@ -1,0 +1,19 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Fixed-point audio (specs/0007-render-audio.md, "Audio"). So far the WAV reader, ported from
+# IndyWH/music-box-tracker.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "audio",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":audio",
+)

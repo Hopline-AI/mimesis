@@ -1,0 +1,189 @@
+// Copyright 2026 Herath M W I Herath. SPDX-License-Identifier: AGPL-3.0-or-later
+// Modified by Hopline Private Limited: ported from https://github.com/IndyWH/music-box-tracker
+// core/files/src/wav.rt at a15e2fa904eef734eace1bb0db968fdb5a3ce51b. The chunk walker and the format are as they
+// were; each channel's samples are now kept as 16 signed bits instead of mixed into 8, with the file's rate, and
+// `byte_at` comes from that crate's parts.rt.
+
+//! Reads sounds from WAV files, as 16 signed bits.
+
+use crate::{Format, Sound, WavError};
+
+ghost { use Rattle.audio.specs.Wav as wav };
+ghost { from native.List use get_or };
+
+/// The byte at `at`, or 0 past the end.
+fn byte_at(bytes: &[u8], at: usize) -> u8
+    ensures { result ≡ get_or bytes.now at 0 }
+{
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+fn low_word(bytes: &[u8], at: usize) -> u32
+    requires { at < 2 ^ 63 }
+    ensures value { result ≡ wav.low_word bytes.now at }
+    ensures small { result < 65536 }
+{
+    byte_at(bytes, at) as u32 + byte_at(bytes, at + 1) as u32 * 256
+}
+
+fn low_long(bytes: &[u8], at: usize) -> u32
+    requires { at < 2 ^ 62 }
+    ensures { result ≡ wav.low_long bytes.now at }
+{
+    low_word(bytes, at) + low_word(bytes, at + 2) * 65536
+}
+
+/// The place of the part with this name, of at most `count` parts.
+fn find(bytes: &[u8], name: u32, count: usize) -> Option<usize>
+    requires { count ≤ 1000 }
+    ensures value { result ≡ wav.find count bytes.now name 12 }
+    ensures small { (at : ℕ) → result ≡ Some at → at + 8 ≤ length bytes.now }
+    ensures low { (at : ℕ) → result ≡ Some at → at < 2 ^ 44 }
+{
+    let mut at = 12;
+    let mut left = count;
+    while left > 0 {
+        if bytes.len() < at + 8 {
+            return None;
+        }
+        if low_long(bytes, at) == name {
+            return Some(at);
+        }
+        let size = low_long(bytes, at + 4) as usize;
+        at += 8 + size + size % 2;
+        left -= 1;
+    }
+    None
+}
+
+fn part_named(bytes: &[u8], name: u32) -> Option<usize>
+    ensures value { result ≡ wav.part_named bytes.now name }
+    ensures small { (at : ℕ) → result ≡ Some at → at + 8 ≤ length bytes.now }
+    ensures low { (at : ℕ) → result ≡ Some at → at < 2 ^ 44 }
+{
+    find(bytes, name, 1000)
+}
+
+fn format_at(bytes: &[u8], at: usize) -> Format
+    requires { at < 2 ^ 61 }
+    ensures { result ≡ wav.format_at bytes.now at }
+{
+    let first = low_word(bytes, at + 8);
+    let bits = low_word(bytes, at + 22);
+    Format {
+        kind: if first == 65534 { low_word(bytes, at + 32) } else { first },
+        channels: low_word(bytes, at + 10) as usize,
+        width: (bits / 8) as usize,
+        is_whole: bits % 8 == 0,
+    }
+}
+
+fn is_known(it: Format) -> bool
+    ensures { result ≡ wav.is_known it }
+{
+    let has_channels = it.channels == 1 || it.channels == 2;
+    it.kind == 1 && it.is_whole && has_channels && it.width >= 1 && it.width <= 4
+}
+
+fn number_at(width: usize, bytes: &[u8], at: usize) -> u64
+    requires { at < 2 ^ 61 }
+    ensures value { result ≡ wav.number_at width bytes.now at }
+    ensures small { result < 2 ^ 32 }
+{
+    if width == 1 {
+        byte_at(bytes, at) as u64
+    } else if width == 2 {
+        (low_word(bytes, at) as u64 + 32768) % 65536
+    } else if width == 3 {
+        (low_word(bytes, at) as u64 + byte_at(bytes, at + 2) as u64 * 65536 + 8388608) % 16777216
+    } else {
+        (low_long(bytes, at) as u64 + 2147483648) % 4294967296
+    }
+}
+
+fn scale(width: usize) -> u64
+    ensures value { result ≡ wav.scale width }
+    ensures some { 0 < result }
+    ensures small { result ≤ 16777216 }
+{
+    if width == 1 {
+        1
+    } else if width == 2 {
+        256
+    } else if width == 3 {
+        65536
+    } else {
+        16777216
+    }
+}
+
+/// One sample: the top 16 bits of the number at `at`, with a sign.
+fn sample_at(width: usize, bytes: &[u8], at: usize) -> i16
+    requires { at < 2 ^ 61 }
+    ensures { result ≡ wav.sample_at width bytes.now at }
+{
+    let top = number_at(width, bytes, at) * 256 / scale(width);
+    (top as i32 - 32768) as i16
+}
+
+/// How many frames the data part at `at` holds: as many as it names, or as fit in the bytes after it, and at most
+/// 2^26.
+fn count_at(it: Format, bytes: &[u8], at: usize) -> usize
+    requires { at + 8 ≤ length bytes.now }
+    requires { at < 2 ^ 59 }
+    requires { it.width ≤ 4 }
+    requires { it.channels ≤ 2 }
+    requires { 0 < it.channels * it.width }
+    ensures value { result ≡ wav.count_at it bytes.now at }
+    ensures small { result ≤ 67108864 }
+{
+    let named = low_long(bytes, at + 4) as usize;
+    let there = bytes.len() - (at + 8);
+    let size = if named < there { named } else { there };
+    let frames = size / (it.channels * it.width);
+    if frames < 67108864 { frames } else { 67108864 }
+}
+
+/// `count` frames from `at` on, each channel's sample in turn.
+fn samples_of(it: Format, bytes: &[u8], at: usize, count: usize) -> Vec<i16>
+    requires { at < 2 ^ 45 }
+    requires { count ≤ 67108864 }
+    requires { it.width ≤ 4 }
+    requires { it.channels ≤ 2 }
+    ensures { result ≡ wav.samples_of count it bytes.now at }
+{
+    let mut frames = Vec::new();
+    let step = it.channels * it.width;
+    let mut at = at;
+    let mut left = count;
+    while left > 0 {
+        frames.push(sample_at(it.width, bytes, at));
+        if it.channels == 2 {
+            frames.push(sample_at(it.width, bytes, at + it.width));
+        }
+        at += step;
+        left -= 1;
+    }
+    frames
+}
+
+/// The sound of a WAV file.
+pub fn read(bytes: &[u8]) -> Result<Sound, WavError>
+    ensures { result ≡ wav.read bytes.now }
+{
+    if low_long(bytes, 0) != 1179011410 || low_long(bytes, 8) != 1163280727 {
+        return Err(WavError::NotAWav);
+    }
+    let Some(at) = part_named(bytes, 544501094) else { return Err(WavError::NotAWav) };
+    let it = format_at(bytes, at);
+    if !is_known(it) {
+        return Err(WavError::OtherWav);
+    }
+    let rate = low_long(bytes, at + 12);
+    let Some(data) = part_named(bytes, 1635017060) else { return Err(WavError::NoSound) };
+    let count = count_at(it, bytes, data);
+    if count == 0 {
+        return Err(WavError::NoSound);
+    }
+    Ok(Sound { rate, channels: it.channels as u8, frames: samples_of(it, bytes, data + 8, count) })
+}

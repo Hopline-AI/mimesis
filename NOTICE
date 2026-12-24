@@ -55,3 +55,10 @@ This repository includes third-party material:
   Copyright 2026 the RPUI authors, licensed under the Apache License,
   Version 2.0.
   https://www.apache.org/licenses/LICENSE-2.0
+
+- engine/audio/src/wav.rt, specs/Wav.antt, proofs/Lib.antt and
+  proofs/Invariants.antt: ported from https://github.com/IndyWH/music-box-tracker
+  (core/files/src/wav.rt, specs/Wav.antt and the WAV parts of proofs/ at
+  a15e2fa904eef734eace1bb0db968fdb5a3ce51b), Copyright 2026 Herath M W I Herath,
+  licensed under the GNU Affero General Public License v3.0 or later
+  (third_party/music-box-tracker/LICENSE). Modified by Hopline Private Limited.

@@ -1,0 +1,17 @@
+-- Copyright 2026 Herath M W I Herath. SPDX-License-Identifier: AGPL-3.0-or-later
+-- Modified by Hopline Private Limited: the WAV parts of https://github.com/IndyWH/music-box-tracker
+-- core/files/proofs/Lib.antt at a15e2fa904eef734eace1bb0db968fdb5a3ce51b.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.audio.crate.needs use wav-part_named-returns-goal
+from Rattle.audio.specs.Wav use part_named
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+pub wav-part_named-returns {𝓁} : wav-part_named-returns-goal {𝓁}
+unfolding part_named
+wav-part_named-returns known = known.find.ensures.value
