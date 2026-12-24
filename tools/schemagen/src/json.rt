@@ -1,0 +1,144 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! engine/schema/gen/components.schema.json: a JSON Schema 2020-12 definition per component and resource, which the
+//! MCP server's `entity_spawn` and `entity_set` tools check their arguments against (specs/0009-assets-schema.md,
+//! specs/0010-agent-interface.md). Numbers are in the units that scene files use: metres for an `fx`, degrees for an
+//! `angle`. Events aren't set through those tools, so they have no definition.
+
+use crate::schema::{components, limits, Def, Elem, Field, Kind, Schema, Ty};
+
+pub const PATH: &str = "engine/schema/gen/components.schema.json";
+
+/// `raw / 2^bits` written out exactly: it always ends, after at most `bits` decimals. `raw` is within i64.
+fn exact(raw: i128, bits: u32) -> String {
+    let one: i128 = 1 << bits;
+    let m = raw.abs();
+    let mut out = if raw < 0 { "-".to_string() } else { String::new() };
+    out.push_str(&(m / one).to_string());
+    let mut frac = m % one;
+    if frac != 0 {
+        out.push('.');
+        while frac != 0 {
+            frac *= 10;
+            out.push_str(&(frac / one).to_string());
+            frac %= one;
+        }
+    }
+    out
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn number(lo: &str, hi: &str) -> String {
+    format!("{{\"type\": \"number\", \"minimum\": {lo}, \"maximum\": {hi}}}")
+}
+
+fn integer(lo: &str, hi: &str) -> String {
+    format!("{{\"type\": \"integer\", \"minimum\": {lo}, \"maximum\": {hi}}}")
+}
+
+fn array(items: &str, n: usize) -> String {
+    format!("{{\"type\": \"array\", \"items\": {items}, \"minItems\": {n}, \"maxItems\": {n}}}")
+}
+
+/// The whole range of an `fx`, in metres.
+fn fx_limits() -> String {
+    number(&exact(i32::MIN as i128, 16), &exact(i32::MAX as i128, 16))
+}
+
+/// One field's schema: its range's ends as the schema writes them, or else its type's own limits.
+fn field(f: &Field, schema: &Schema) -> String {
+    let written = f.bounds.as_ref().map(|(lo, hi)| (lo.as_str(), hi.as_str()));
+    let (lo, hi) = limits(f.ty);
+    match f.ty {
+        Ty::Fx => match written {
+            Some((lo, hi)) => number(lo, hi),
+            None => fx_limits(),
+        },
+        Ty::Fxw => match written {
+            Some((lo, hi)) => number(lo, hi),
+            None => number(&exact(lo, 32), &exact(hi, 32)),
+        },
+        Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => match written {
+            Some((lo, hi)) => integer(lo, hi),
+            None => integer(&lo.to_string(), &hi.to_string()),
+        },
+        Ty::Bool => "{\"type\": \"boolean\"}".to_string(),
+        // Degrees round to an `Fx`, then to 65,536 steps a turn, half up: past the largest `Fx` that rounds to step
+        // 65,535, a value would wrap to 0.
+        Ty::Angle => match written {
+            Some((lo, hi)) => number(lo, hi),
+            None => number("0", &exact(65535 * 360 + 179, 16)),
+        },
+        Ty::Vec2 | Ty::Vec3 | Ty::Quat => {
+            let items = match written {
+                Some((lo, hi)) => number(lo, hi),
+                None => fx_limits(),
+            };
+            array(&items, components(f.ty))
+        }
+        Ty::Entity => "{\"type\": \"string\", \"pattern\": \"^[0-9]+:[0-9]+$\"}".to_string(),
+        Ty::Asset => "{\"type\": \"string\"}".to_string(),
+        // A str32 holds 31 bytes; a character outside ASCII takes more than one.
+        Ty::Str32 => "{\"type\": \"string\", \"maxLength\": 31}".to_string(),
+        Ty::Rng => integer("0", &u64::MAX.to_string()),
+        Ty::Enum(e) => {
+            let names: Vec<String> = schema.enums[e].variants.iter().map(|v| quoted(&v.0)).collect();
+            format!("{{\"type\": \"string\", \"enum\": [{}]}}", names.join(", "))
+        }
+        Ty::Array(Elem::Fx, n) => array(&fx_limits(), n),
+        Ty::Array(Elem::U8, n) => array(&integer("0", "255"), n),
+        Ty::Array(Elem::U16, n) => array(&integer("0", "65535"), n),
+    }
+}
+
+fn definition(def: &Def, schema: &Schema) -> String {
+    let kind = if def.kind == Kind::Component { "Component" } else { "Resource" };
+    let mut out = format!("    {}: {{\n", quoted(&def.name));
+    if def.derived {
+        out.push_str(&format!("      \"description\": \"{kind} {}, derived: computed, never set.\",\n", def.id));
+        out.push_str("      \"readOnly\": true,\n");
+    } else {
+        out.push_str(&format!("      \"description\": \"{kind} {}.\",\n", def.id));
+    }
+    out.push_str("      \"type\": \"object\",\n      \"properties\": {");
+    let props: Vec<String> =
+        def.fields.iter().map(|f| format!("\n        {}: {}", quoted(&f.name), field(f, schema))).collect();
+    out.push_str(&props.join(","));
+    out.push_str(if props.is_empty() { "},\n" } else { "\n      },\n" });
+    out.push_str("      \"additionalProperties\": false\n    }");
+    out
+}
+
+pub fn json(schema: &Schema, list: &str, hash: &str) -> String {
+    let mut out = String::from("{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n");
+    let comment = format!(
+        "GENERATED by tools/schemagen from {list}. DO NOT EDIT. Copyright 2026 Hopline Private Limited. \
+         SPDX-License-Identifier: AGPL-3.0-or-later. Schema hash: {hash}"
+    );
+    out.push_str(&format!("  \"$comment\": {},\n", quoted(&comment)));
+    out.push_str("  \"title\": \"mimesis components and resources\",\n");
+    out.push_str("  \"description\": \"Fields in scene units: metres for fx, degrees for angle, an entity as index:generation.\",\n");
+    let defs: Vec<String> =
+        schema.defs.iter().filter(|d| d.kind != Kind::Event).map(|d| definition(d, schema)).collect();
+    out.push_str("  \"$defs\": {");
+    if defs.is_empty() {
+        out.push_str("}\n}\n");
+    } else {
+        out.push_str(&format!("\n{}\n  }}\n}}\n", defs.join(",\n")));
+    }
+    out
+}

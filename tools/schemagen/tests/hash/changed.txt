@@ -6,7 +6,7 @@ enum Surface u16
   Asphalt 0
   Gravel 300
 component Kitchen 1 cap=64
-  a fx range=-2.5..1
+  a fx range=-02.50..001
   b fxw range=unit default=0.5
   c i8 range=-100..100
   d i16 default=-7

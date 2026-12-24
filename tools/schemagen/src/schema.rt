@@ -121,6 +121,9 @@ pub struct Field {
     pub name: String,
     pub ty: Ty,
     pub range: Option<Range>,
+    /// The range's ends as the schema writes them, as JSON numbers, for the JSON Schema: a decimal that lies between
+    /// them rounds into the range, which the rounded ends alone wouldn't promise.
+    pub bounds: Option<(String, String)>,
     pub default: Option<Value>,
 }
 
@@ -633,10 +636,14 @@ fn resolve(f: &RawField, enums: &[EnumDef], problems: &mut Problems) -> Option<F
         }
     };
     let mut ok = true;
+    let mut bounds = None;
     let range = match &f.range {
         None => None,
         Some((text, col)) => match range(ty, text) {
-            Ok(r) => Some(r),
+            Ok((r, b)) => {
+                bounds = Some(b);
+                Some(r)
+            }
             Err(message) => {
                 problems.add(Code::Range, at(*col), message, "give a range the type allows, low end first");
                 ok = false;
@@ -665,7 +672,7 @@ fn resolve(f: &RawField, enums: &[EnumDef], problems: &mut Problems) -> Option<F
         problems.add(Code::Default, at(f.ty_col), message, "add `default=` with a value inside the range");
         ok = false;
     }
-    if ok { Some(Field { name: f.name.clone(), ty, range, default }) } else { None }
+    if ok { Some(Field { name: f.name.clone(), ty, range, bounds, default }) } else { None }
 }
 
 type Refusal = (Code, String, &'static str);
@@ -789,19 +796,30 @@ fn number(ty: Ty, text: &str) -> Result<i128, String> {
     }
 }
 
-fn range(ty: Ty, text: &str) -> Result<Range, String> {
+/// A number as the schema writes it, with no leading zeros, so that it is also a JSON number.
+fn json_number(text: &str) -> String {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text),
+    };
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() || digits.starts_with('.') { format!("{sign}0{digits}") } else { format!("{sign}{digits}") }
+}
+
+fn range(ty: Ty, text: &str) -> Result<(Range, (String, String)), String> {
     let vector = ty == Ty::Vec2 || ty == Ty::Vec3;
+    let ends = |lo: &str, hi: &str| (lo.to_string(), hi.to_string());
     if text == "world" && vector {
-        return Ok(Range::World);
+        return Ok((Range::World, ends("-16384", "16384")));
     }
     if text == "world" && ty == Ty::Fx {
-        return Ok(Range::Bounds(-WORLD, WORLD));
+        return Ok((Range::Bounds(-WORLD, WORLD), ends("-16384", "16384")));
     }
     if text == "unit" && (ty == Ty::Fx || vector || ty == Ty::Quat) {
-        return Ok(Range::Bounds(-ONE, ONE));
+        return Ok((Range::Bounds(-ONE, ONE), ends("-1", "1")));
     }
     if text == "unit" && ty == Ty::Fxw {
-        return Ok(Range::Bounds(-(1 << 32), 1 << 32));
+        return Ok((Range::Bounds(-(1 << 32), 1 << 32), ends("-1", "1")));
     }
     let numeric = matches!(ty, Ty::Fx | Ty::Fxw | Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Angle);
     if !numeric && !vector && ty != Ty::Quat {
@@ -813,11 +831,12 @@ fn range(ty: Ty, text: &str) -> Result<Range, String> {
     let Some((lo, hi)) = text.split_once("..") else {
         return Err(format!("`{}` is not `lo..hi`, `world` or `unit`", short(text)));
     };
+    let (lo_text, hi_text) = (json_number(lo), json_number(hi));
     let (lo, hi) = (number(ty, lo)?, number(ty, hi)?);
     if lo > hi {
         return Err("the low end is above the high end".to_string());
     }
-    Ok(Range::Bounds(lo, hi))
+    Ok((Range::Bounds(lo, hi), (lo_text, hi_text)))
 }
 
 fn value(ty: Ty, text: &str, enums: &[EnumDef]) -> Result<Value, String> {

@@ -8,3 +8,10 @@ filegroup(
     srcs = ["schema.list"] + glob(["*.txt"]),
     visibility = ["//visibility:public"],
 )
+
+# What tools/schemagen writes here: the JSON Schemas that the MCP server checks entity_* arguments against.
+filegroup(
+    name = "generated",
+    srcs = ["gen/components.schema.json"],
+    visibility = ["//tools/schemagen:__pkg__"],
+)
