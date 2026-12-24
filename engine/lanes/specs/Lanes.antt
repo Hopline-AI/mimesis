@@ -1,11 +1,13 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 -- Modified by Hopline Private Limited: from examples/ray_tracer/lanes/specs/Lanes.antt at 3237c14, keeping what
--- Floats and Flags use (not Vectors or the tables) and adding the same for four lanes, for Quad.
+-- Floats, Flags and Vectors use (not the tables), with Vectors over Vec3x8, adding the same for four lanes, for Quad,
+-- and adding cross.
 
 -- A contract sees eight values as a function from a lane's number to what it holds.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.engine_lanes.types use vec3x8-Vec3x8
 use RattleIeee.Arithmetic as Ieee
 pub from RattleIeee.Compare use lt
 from RattleIeee.Float use Float, binary32, canonical_nan, canonicalize, fin
@@ -24,6 +26,9 @@ Flags = Lanes Bool
 
 abbrev pub Floats : Type 0
 Floats = Lanes Float
+
+abbrev pub Vectors : Type 0
+Vectors = vec3x8-Vec3x8 Floats
 
 -- The number counts modulo 8, so that few laws need a bound.
 unfoldable pub lanes_of : {A : Type 0} (missing : A) → List A → Lanes A
@@ -107,3 +112,22 @@ mod _ (a b : Float) where
 -- a * b + c, rounded once.
 abbrev pub fused : (a b c : Floats) → Floats
 fused a b c = λ i. Ieee.mul_add binary32 (a i) (b i) (c i)
+
+-- ---- Vectors
+
+abbrev pub axes : (x y z : Floats) → Vectors
+axes x y z = record { x = x; y = y; z = z }
+
+abbrev pub map_axes : (Floats → Floats) → Vectors → Vectors
+map_axes f v = axes (f v.x) (f v.y) (f v.z)
+
+abbrev pub zip_axes : (Floats → Floats → Floats) → Vectors → Vectors → Vectors
+zip_axes f u v = axes (f u.x v.x) (f u.y v.y) (f u.z v.z)
+
+abbrev pub dot : Vectors → Vectors → Floats
+dot u v = fused u.z v.z (fused u.y v.y (zip times u.x v.x))
+
+abbrev pub cross : Vectors → Vectors → Vectors
+cross u v = axes (zip minus (zip times u.y v.z) (zip times u.z v.y))
+                 (zip minus (zip times u.z v.x) (zip times u.x v.z))
+                 (zip minus (zip times u.x v.y) (zip times u.y v.x))

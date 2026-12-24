@@ -15,7 +15,7 @@ This repository includes third-party material:
   Copyright 2026 plumb contributors, licensed under the Apache License,
   Version 2.0 (third_party/plumb/LICENSE).
 
-- engine/lanes/src/floats.rt, flags.rt and quad.rt, specs/Lanes.antt and
+- engine/lanes/src/floats.rt, flags.rt, quad.rt and vec3x8.rt, specs/Lanes.antt and
   proofs/Lib.antt and Lists.antt: adapted from https://github.com/anthropics/rattle
   (examples/ray_tracer/lanes at 3237c1496bb7566637d2bacf51c67d8c984d4e56),
   Copyright 2026 Anthropic PBC, licensed under the Apache License, Version 2.0.

@@ -1,0 +1,255 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hopline Private Limited: Vec3x8 from examples/ray_tracer/lanes/src/vectors.rt at 3237c14, renamed
+// Vec3x8 (specs/0004-math.md), with load, store, scale and cross added.
+
+//! Eight vectors in space, with a register for each axis.
+
+use crate::{Flags, Floats};
+use core::ops::{Add, Div, Mul, Sub};
+
+ghost {
+  from Rattle.engine_lanes.specs.Lanes use Loads, axes, cross, dot, fold, fused, map_axes, select, zip, zip_axes
+};
+ghost { from Rattle.engine_lanes.specs.Lanes use greater, lesser, minus, nought, over, plus, times };
+ghost { from RattleIeee.Float use canonicalize };
+
+#[derive(Clone, Copy)]
+pub struct Vec3x8 {
+    pub x: Floats,
+    pub y: Floats,
+    pub z: Floats,
+}
+
+impl Vec3x8 {
+    /// Points `start` to `start + 7` of three coordinate arrays.
+    #[inline(always)]
+    pub fn load(xs: &[f32], ys: &[f32], zs: &[f32], start: usize) -> Vec3x8
+        requires { start + 8 ≤ length xs.now }
+        requires { start + 8 ≤ length ys.now }
+        requires { start + 8 ≤ length zs.now }
+        ensures { Loads xs.now start result.x }
+        ensures { Loads ys.now start result.y }
+        ensures { Loads zs.now start result.z }
+    {
+        Vec3x8 {
+            x: Floats::load(xs, start),
+            y: Floats::load(ys, start),
+            z: Floats::load(zs, start),
+        }
+    }
+
+    /// Writes the eight points to `start` to `start + 7` of three coordinate arrays.
+    #[inline(always)]
+    pub fn store(&self, xs: &mut [f32], ys: &mut [f32], zs: &mut [f32], start: usize)
+        requires { start + 8 ≤ length xs.old }
+        requires { start + 8 ≤ length ys.old }
+        requires { start + 8 ≤ length zs.old }
+    {
+        self.x.0.copy_to_slice(xs.split_at_mut(start).1);
+        self.y.0.copy_to_slice(ys.split_at_mut(start).1);
+        self.z.0.copy_to_slice(zs.split_at_mut(start).1);
+    }
+
+    /// Each vector times its lane of `k`.
+    #[inline(always)]
+    pub fn scale(self, factors: Floats) -> Vec3x8
+        ensures { result ≡ zip_axes (zip times) self (axes factors factors factors) }
+    {
+        self * factors
+    }
+
+    /// The cross product, each axis as two products and a difference.
+    #[inline(always)]
+    pub fn cross(self, other: Vec3x8) -> Vec3x8
+        ensures { result ≡ cross self other }
+    {
+        Vec3x8 {
+            x: self.y * other.z - self.z * other.y,
+            y: self.z * other.x - self.x * other.z,
+            z: self.x * other.y - self.y * other.x,
+        }
+    }
+
+    #[inline(always)]
+    pub fn all(k: f32) -> Vec3x8
+        ensures { result ≡ axes (λ _. canonicalize k) (λ _. canonicalize k) (λ _. canonicalize k) }
+    {
+        Vec3x8 {
+            x: Floats::all(k),
+            y: Floats::all(k),
+            z: Floats::all(k),
+        }
+    }
+
+    #[inline(always)]
+    pub fn spread(&self, lane: usize) -> Vec3x8
+        requires { lane < 8 }
+        ensures { result ≡ map_axes (λ a _. a lane) self.now }
+    {
+        Vec3x8 {
+            x: self.x.spread(lane),
+            y: self.y.spread(lane),
+            z: self.z.spread(lane),
+        }
+    }
+
+    #[inline(always)]
+    pub fn select(flags: Flags, on_true: Vec3x8, on_false: Vec3x8) -> Vec3x8
+        ensures { result ≡ zip_axes (select flags) on_true on_false }
+    {
+        Vec3x8 {
+            x: Floats::select(flags, on_true.x, on_false.x),
+            y: Floats::select(flags, on_true.y, on_false.y),
+            z: Floats::select(flags, on_true.z, on_false.z),
+        }
+    }
+
+    #[inline(always)]
+    pub fn only(self, flags: Flags) -> Vec3x8
+        ensures { result ≡ map_axes (λ a. select flags a λ _. nought) self }
+    {
+        Vec3x8 {
+            x: self.x.only(flags),
+            y: self.y.only(flags),
+            z: self.z.only(flags),
+        }
+    }
+
+    #[inline(always)]
+    pub fn min(self, other: Vec3x8) -> Vec3x8
+        ensures { result ≡ zip_axes (zip lesser) self other }
+    {
+        Vec3x8 {
+            x: self.x.min(other.x),
+            y: self.y.min(other.y),
+            z: self.z.min(other.z),
+        }
+    }
+
+    #[inline(always)]
+    pub fn max(self, other: Vec3x8) -> Vec3x8
+        ensures { result ≡ zip_axes (zip greater) self other }
+    {
+        Vec3x8 {
+            x: self.x.max(other.x),
+            y: self.y.max(other.y),
+            z: self.z.max(other.z),
+        }
+    }
+
+    #[inline(always)]
+    pub fn least(self) -> Vec3x8
+        ensures { result ≡ map_axes (fold lesser) self }
+    {
+        Vec3x8 {
+            x: self.x.least(),
+            y: self.y.least(),
+            z: self.z.least(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn most(self) -> Vec3x8
+        ensures { result ≡ map_axes (fold greater) self }
+    {
+        Vec3x8 {
+            x: self.x.most(),
+            y: self.y.most(),
+            z: self.z.most(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn dot(self, other: Vec3x8) -> Floats
+        ensures { result ≡ dot self other }
+    {
+        self.z
+            .mul_add(other.z, self.y.mul_add(other.y, self.x * other.x))
+    }
+
+    #[inline(always)]
+    pub fn mul_add(self, factor: Floats, term: Vec3x8) -> Vec3x8
+        ensures { result ≡ zip_axes (λ axis. fused axis factor) self term }
+    {
+        let (x, y) = (
+            self.x.mul_add(factor, term.x),
+            self.y.mul_add(factor, term.y),
+        );
+        Vec3x8 {
+            x,
+            y,
+            z: self.z.mul_add(factor, term.z),
+        }
+    }
+}
+
+impl Add for Vec3x8 {
+    type Output = Vec3x8;
+    ghost gives = { λ a b result. result ≡ zip_axes (zip plus) a b };
+
+    #[inline(always)]
+    fn add(self, other: Vec3x8) -> Vec3x8 {
+        Vec3x8 {
+            x: self.x + other.x,
+            y: self.y + other.y,
+            z: self.z + other.z,
+        }
+    }
+}
+
+impl Sub for Vec3x8 {
+    type Output = Vec3x8;
+    ghost gives = { λ a b result. result ≡ zip_axes (zip minus) a b };
+
+    #[inline(always)]
+    fn sub(self, other: Vec3x8) -> Vec3x8 {
+        Vec3x8 {
+            x: self.x - other.x,
+            y: self.y - other.y,
+            z: self.z - other.z,
+        }
+    }
+}
+
+impl Mul for Vec3x8 {
+    type Output = Vec3x8;
+    ghost gives = { λ a b result. result ≡ zip_axes (zip times) a b };
+
+    #[inline(always)]
+    fn mul(self, other: Vec3x8) -> Vec3x8 {
+        Vec3x8 {
+            x: self.x * other.x,
+            y: self.y * other.y,
+            z: self.z * other.z,
+        }
+    }
+}
+
+impl Div for Vec3x8 {
+    type Output = Vec3x8;
+    ghost gives = { λ a b result. result ≡ zip_axes (zip over) a b };
+
+    #[inline(always)]
+    fn div(self, other: Vec3x8) -> Vec3x8 {
+        Vec3x8 {
+            x: self.x / other.x,
+            y: self.y / other.y,
+            z: self.z / other.z,
+        }
+    }
+}
+
+impl Mul<Floats> for Vec3x8 {
+    type Output = Vec3x8;
+    ghost gives = { λ a b result. result ≡ zip_axes (zip times) a (axes b b b) };
+
+    #[inline(always)]
+    fn mul(self, other: Floats) -> Vec3x8 {
+        Vec3x8 {
+            x: self.x * other,
+            y: self.y * other,
+            z: self.z * other,
+        }
+    }
+}
