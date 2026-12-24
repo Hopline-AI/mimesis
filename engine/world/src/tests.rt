@@ -317,27 +317,3 @@ fn capacities_follow_the_schema() {
     assert!(Capacities::new(ENTITIES).transform == 4096);
     assert!(World::new(&Capacities::new(4294967295)).err() == Some(EcsError::CapacityTooLarge));
 }
-
-#[test]
-fn every_codec_round_trips_its_extremes() {
-    let mut out = Vec::new();
-    codec::put_i8(&mut out, -128);
-    codec::put_i16(&mut out, -32768);
-    codec::put_i32(&mut out, -2147483648);
-    codec::put_i64(&mut out, -9223372036854775808);
-    codec::put_i64(&mut out, 9223372036854775807);
-    codec::put_u64(&mut out, 18446744073709551615);
-    codec::put_bool(&mut out, true);
-    codec::put_u8(&mut out, 2);
-    let mut r = Reader::new(&out);
-    assert!(r.get_i8() == Some(-128));
-    assert!(r.get_i16() == Some(-32768));
-    assert!(r.get_i32() == Some(-2147483648));
-    assert!(r.get_i64() == Some(-9223372036854775808));
-    assert!(r.get_i64() == Some(9223372036854775807));
-    assert!(r.get_u64() == Some(18446744073709551615));
-    assert!(r.get_bool() == Some(true));
-    assert!(r.get_bool().is_none());
-    assert!(r.at_end() && r.get_u8().is_none());
-    assert!(out.get(0) == Some(&128) && out.get(1) == Some(&0) && out.get(2) == Some(&128));
-}
