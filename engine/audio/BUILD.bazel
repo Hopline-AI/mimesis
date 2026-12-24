@@ -9,7 +9,12 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "audio",
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/textio",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

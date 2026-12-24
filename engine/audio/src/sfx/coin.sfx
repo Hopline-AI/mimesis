@@ -1,0 +1,5 @@
+# A coin: a short bright blip that rises a fourth.
+wave square
+freq 990 -> 1320
+sustain 0.04
+decay 0.2

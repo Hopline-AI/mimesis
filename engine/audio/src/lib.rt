@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Fixed-point audio (specs/0007-render-audio.md, "Audio"). So far `read_wav`, which turns the bytes of a WAV file
-//! into a `Sound`.
+//! into a `Sound`, and `synth`, which renders a `.sfx` text recipe into one.
 
 #![targets("x86_64-linux")]
 
+mod synth;
 mod wav;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod synth_tests;
 
+pub use synth::{RATE, Recipe, Wave, parse_sfx, render, synth};
 pub use wav::read as read_wav;
 
 /// A WAV file's format part, as the reader needs it.

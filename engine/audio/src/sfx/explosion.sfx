@@ -1,0 +1,7 @@
+# An explosion: low noise that rumbles away.
+wave noise
+freq 400 -> 60
+attack 0.005
+sustain 0.1
+decay 0.6
+seed 3

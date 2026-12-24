@@ -12,7 +12,12 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 50] = [
+pub static CODES: [Entry; 55] = [
+    Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
+    Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
+    Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
+    Entry { code: *b"AUD004", severity: Some(Severity::Error), meaning: "sound recipe key given twice" },
+    Entry { code: *b"AUD005", severity: Some(Severity::Error), meaning: "sound recipe incomplete or silent" },
     Entry { code: *b"BUD001", severity: Some(Severity::Error), meaning: "budget exceeded" },
     Entry { code: *b"BUD002", severity: Some(Severity::Warning), meaning: "budget unmeasured; an error when the budget is required" },
     Entry { code: *b"BUD003", severity: Some(Severity::Info), meaning: "within budget" },
