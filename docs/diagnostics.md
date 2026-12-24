@@ -8,11 +8,38 @@ Every mimesis crate and tool reports errors as diagnostics, one JSON object per 
 
 A code's meaning never changes and a code is never reused: one that is dropped stays here with severity `retired`. To add one, put it in [`engine/diag/codes.txt`](../engine/diag/codes.txt), then copy it into `engine/diag/src/codes.rt` and the table below. `scripts/check-diag.sh` compares the three and prints the lines that are missing.
 
+A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` capture (0014), `CLI` the command line and `MCP` the MCP server (0010), `GAM` the game (0013), `RND` render and `AUD` audio (0007), `STY` style and assets (0011), `TRK` tracks (0009). Other specs add theirs with their first code. The agent interface (`tools/agent_diag`) adds `tick`, `entity`, `docs` and `seq` to the line above.
+
 | Code | Severity | Meaning |
 |---|---|---|
 | <a id="bud001"></a>BUD001 | error | budget exceeded |
 | <a id="bud002"></a>BUD002 | warning | budget unmeasured; an error when the budget is required |
 | <a id="bud003"></a>BUD003 | info | within budget |
+| <a id="cli001"></a>CLI001 | error | usage error |
+| <a id="cli002"></a>CLI002 | error | unknown flag |
+| <a id="cli900"></a>CLI900 | error | internal fault |
+| <a id="gam020"></a>GAM020 | error | race replay never finished |
+| <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |
+| <a id="rnd001"></a>RND001 | error | scene singleton given more than once |
+| <a id="rnd002"></a>RND002 | error | mesh larger than the upload limit |
+| <a id="rnd003"></a>RND003 | error | no free resource slot |
+| <a id="rnd010"></a>RND010 | error | ragged glyph rows in a font |
+| <a id="rnd011"></a>RND011 | warning | debug line limit reached |
+| <a id="sty001"></a>STY001 | error | unknown preset key |
+| <a id="sty010"></a>STY010 | error | golden image differs |
+| <a id="sty011"></a>STY011 | error | renderer driver differs from the golden |
+| <a id="sty020"></a>STY020 | error | pixels outside the palette |
+| <a id="sty021"></a>STY021 | warning | gold share outside its band |
+| <a id="sty022"></a>STY022 | warning | dark share outside its band |
+| <a id="sty023"></a>STY023 | warning | highlight share outside its band |
+| <a id="sty024"></a>STY024 | warning | HUD text contrast outside its band |
+| <a id="sty025"></a>STY025 | warning | edge density outside its band |
+| <a id="sty026"></a>STY026 | warning | horizon row away from the preset horizon |
+| <a id="sty030"></a>STY030 | error | mesh over its triangle budget |
+| <a id="sty031"></a>STY031 | error | texture not a power of two or over its size limit |
+| <a id="sty032"></a>STY032 | error | texel colour outside the palette |
+| <a id="sty033"></a>STY033 | error | texel alpha other than 0 or 255 |
+| <a id="sty034"></a>STY034 | error | asset provenance missing or unknown |
 | <a id="trk001"></a>TRK001 | error | syntax error |
 | <a id="trk002"></a>TRK002 | error | unknown keyword or option |
 | <a id="trk003"></a>TRK003 | error | missing track, start or segment statement |

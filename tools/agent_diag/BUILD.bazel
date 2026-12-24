@@ -1,0 +1,22 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The agent's form of a diagnostic: engine/diag's JSON line with tick, entity, docs and seq added, and the MCP
+# server's ring of the last 1,024 (specs/0010-agent-interface.md, "Diagnostics").
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "agent_diag",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/diag",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":agent_diag",
+)

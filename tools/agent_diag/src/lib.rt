@@ -1,0 +1,131 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The agent's form of a diagnostic (specs/0010-agent-interface.md, "Diagnostics"): engine/diag's JSON line with
+//! four keys added after its own, which keep their names and order. `tick` and `entity` say where in a running
+//! simulation it came from, or are `null`; `docs` links its row in docs/diagnostics.md; `seq` orders the MCP
+//! server's `Ring` of the last 1,024.
+
+#![targets("x86_64-linux")]
+
+use diag::{Diagnostic, Severity};
+use std::vec::Vec;
+
+#[cfg(test)]
+mod tests;
+
+/// How many diagnostics a `Ring` keeps.
+pub const RING: usize = 1024;
+
+/// A diagnostic as the agent sees it.
+#[derive(Drop)]
+pub struct Entry {
+    pub diag: Diagnostic,
+    /// The simulation tick it came from, if any.
+    pub tick: Option<u64>,
+    /// The entity it is about, as `(index, generation)`, if any.
+    pub entity: Option<(u32, u32)>,
+    pub seq: u64,
+}
+
+/// `n` in decimal.
+#[total]
+fn write_u64(n: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(n.to_string().as_bytes());
+}
+
+/// Appends `e` as one line of JSON, ending in a newline.
+#[total]
+pub fn write_json(e: &Entry, out: &mut Vec<u8>) {
+    let mut line = Vec::new();
+    diag::write_json(&e.diag, &mut line);
+    // engine/diag's line ends in `}` and a newline: keep the rest, add the keys, and close it again.
+    if let Some(open) = line.get(..line.len().saturating_sub(2)) {
+        out.extend_from_slice(open);
+    }
+    out.extend_from_slice(b",\"tick\":");
+    match e.tick {
+        Some(t) => write_u64(t, out),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"entity\":");
+    match e.entity {
+        Some((index, generation)) => {
+            out.push(b'"');
+            write_u64(index as u64, out);
+            out.push(b':');
+            write_u64(generation as u64, out);
+            out.push(b'"');
+        }
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"docs\":\"docs/diagnostics.md#");
+    for b in e.diag.code.iter() {
+        out.push(if *b >= b'A' && *b <= b'Z' { *b + 32 } else { *b });
+    }
+    out.extend_from_slice(b"\",\"seq\":");
+    write_u64(e.seq, out);
+    out.extend_from_slice(b"}\n");
+}
+
+/// Error 2, warning 1, info 0.
+#[total]
+fn rank(s: Severity) -> u8 {
+    match s {
+        Severity::Error => 2,
+        Severity::Warning => 1,
+        Severity::Info => 0,
+    }
+}
+
+/// The last `RING` diagnostics, numbered from 0 in the order they came.
+#[derive(Drop)]
+pub struct Ring {
+    /// Entry `seq` is at `seq % RING` once the ring is full.
+    entries: Vec<Entry>,
+    next_seq: u64,
+}
+
+impl Ring {
+    #[total]
+    pub fn new() -> Ring {
+        Ring { entries: Vec::new(), next_seq: 0 }
+    }
+
+    /// Adds a diagnostic, dropping the oldest if the ring is full, and gives its `seq`.
+    #[total]
+    pub fn push(&mut self, diag: Diagnostic, tick: Option<u64>, entity: Option<(u32, u32)>) -> u64 {
+        let seq = self.next_seq;
+        let entry = Entry { diag, tick, entity, seq };
+        if self.entries.len() < RING {
+            self.entries.push(entry);
+        } else if let Some(slot) = self.entries.get_mut((seq % RING as u64) as usize) {
+            *slot = entry;
+        }
+        self.next_seq = seq.saturating_add(1);
+        seq
+    }
+
+    /// The `seq` the next diagnostic gets.
+    #[total]
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The diagnostics still held with `seq ≥ since` and at least `min` severe, oldest first.
+    #[total]
+    pub fn since(&self, since: u64, min: Severity) -> Vec<&Entry> {
+        let held = self.entries.len() as u64;
+        let oldest = self.next_seq.saturating_sub(held);
+        let from = if since > oldest { since } else { oldest };
+        let mut out = Vec::new();
+        for seq in from..self.next_seq {
+            if let Some(e) = self.entries.get((seq % RING as u64) as usize) {
+                if rank(e.diag.severity) >= rank(min) {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+}

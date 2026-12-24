@@ -1,0 +1,88 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The spec's example, the added keys, and the ring.
+
+use super::*;
+use diag::{Change, Edit};
+
+#[partial]
+fn radius(severity: Severity) -> Diagnostic {
+    let file = "games/gilt_coast/tracks/lantern_point.track";
+    let mut edits = Vec::new();
+    edits.push(Edit { file: String::from(file), line: 14, change: Change::Replace(String::from("segment curve right radius 25 angle 120")) });
+    Diagnostic {
+        code: *b"TRK011",
+        severity,
+        file: String::from(file),
+        line: 14,
+        col: 29,
+        message: String::from("curve radius 20 m is below the 25 m minimum"),
+        fix: String::from("raise the radius to at least 25"),
+        edits,
+    }
+}
+
+#[partial]
+fn line(e: &Entry) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_json(e, &mut out);
+    out
+}
+
+#[test]
+#[partial]
+fn renders_the_spec_example() {
+    // specs/0010-agent-interface.md's example, on one line without the spaces it has for reading.
+    let want: &[u8] = b"{\"code\":\"TRK011\",\"severity\":\"error\",\"file\":\"games/gilt_coast/tracks/lantern_point.track\",\"line\":14,\"col\":29,\"message\":\"curve radius 20 m is below the 25 m minimum\",\"fix\":\"raise the radius to at least 25\",\"edits\":[{\"file\":\"games/gilt_coast/tracks/lantern_point.track\",\"line\":14,\"replace\":\"segment curve right radius 25 angle 120\"}],\"tick\":null,\"entity\":null,\"docs\":\"docs/diagnostics.md#trk011\",\"seq\":17}\n";
+    let e = Entry { diag: radius(Severity::Error), tick: None, entity: None, seq: 17 };
+    assert!(line(&e).as_slice() == want);
+}
+
+#[test]
+#[partial]
+fn keeps_engine_diags_line_and_adds_four_keys() {
+    let e = Entry { diag: radius(Severity::Warning), tick: Some(18446744073709551615), entity: Some((4294967295, 7)), seq: 0 };
+    let mut plain = Vec::new();
+    diag::write_json(&e.diag, &mut plain);
+    let got = line(&e);
+    let head = plain.len().saturating_sub(2);
+    assert!(got.get(..head) == plain.get(..head));
+    let added: &[u8] = b",\"tick\":18446744073709551615,\"entity\":\"4294967295:7\",\"docs\":\"docs/diagnostics.md#trk011\",\"seq\":0}\n";
+    assert!(got.get(head..) == Some(added));
+}
+
+#[test]
+#[partial]
+fn the_ring_keeps_the_last_1024_in_order() {
+    let mut ring = Ring::new();
+    for k in 0..1030 {
+        let severity = if k % 3 == 0 { Severity::Error } else { Severity::Info };
+        assert!(ring.push(radius(severity), Some(k), None) == k);
+    }
+    assert!(ring.next_seq() == 1030);
+    let all = ring.since(0, Severity::Info);
+    assert!(all.len() == 1024 && all[0].seq == 6 && all[1023].seq == 1029 && all[0].tick == Some(6));
+    let mut seq = 6;
+    for e in all.iter() {
+        assert!(e.seq == seq);
+        seq = seq.wrapping_add(1);
+    }
+    // From the middle, and only errors: 1020, 1023, 1026, 1029.
+    let errors = ring.since(1020, Severity::Error);
+    assert!(errors.len() == 4 && errors[0].seq == 1020 && errors[3].seq == 1029);
+    assert!(ring.since(1030, Severity::Info).len() == 0 && ring.since(5000, Severity::Info).len() == 0);
+}
+
+#[test]
+#[partial]
+fn a_ring_that_isnt_full_gives_everything_from_0() {
+    let mut ring = Ring::new();
+    ring.push(radius(Severity::Warning), None, Some((1, 2)));
+    ring.push(radius(Severity::Info), None, None);
+    let warnings = ring.since(0, Severity::Warning);
+    assert!(warnings.len() == 1 && warnings[0].seq == 0 && warnings[0].entity == Some((1, 2)));
+    assert!(ring.since(1, Severity::Info).len() == 1);
+    // A warning is less severe than an error.
+    assert!(ring.since(0, Severity::Error).len() == 0);
+}
