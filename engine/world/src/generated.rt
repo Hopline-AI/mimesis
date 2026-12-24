@@ -3,4 +3,5 @@
 
 //! What tools/schemagen writes.
 
+pub mod scene_io;
 pub mod world;

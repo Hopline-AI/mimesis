@@ -4,7 +4,8 @@
 #![dialect(Rust)]
 
 //! `schemagen [--list engine/schema/schema.list] [--root DIR] [--check]` reads the schema files that the list names
-//! and writes engine/components' generated files, engine/schema/gen's JSON Schemas and engine/world's `World`, or with
+//! and writes engine/components' generated files, engine/schema/gen's JSON Schemas and engine/world's `World` and scene
+//! text, or with
 //! `--check` only reports those that are out of date (specs/0009-assets-schema.md). `--root` defaults to the workspace
 //! that `bazel run` started in.
 //!
@@ -14,6 +15,7 @@
 mod emit;
 mod json;
 mod schema;
+mod text;
 mod world;
 
 use std::io::Write;

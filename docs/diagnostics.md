@@ -24,6 +24,8 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="cli002"></a>CLI002 | error | unknown flag |
 | <a id="cli003"></a>CLI003 | error | command not implemented yet |
 | <a id="cli900"></a>CLI900 | error | internal fault |
+| <a id="ecs001"></a>ECS001 | error | component set full |
+| <a id="ecs002"></a>ECS002 | error | entity beyond the world's capacity |
 | <a id="gam020"></a>GAM020 | error | race replay never finished |
 | <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |
 | <a id="inp001"></a>INP001 | error | input map header is not mimesis-input 1 |
@@ -84,6 +86,11 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="scn006"></a>SCN006 | error | name over 31 bytes |
 | <a id="scn007"></a>SCN007 | error | value out of range |
 | <a id="scn008"></a>SCN008 | error | capacity, component or field given twice |
+| <a id="scn009"></a>SCN009 | error | unknown component |
+| <a id="scn010"></a>SCN010 | error | unknown field |
+| <a id="scn011"></a>SCN011 | error | value of the wrong kind for its field |
+| <a id="scn012"></a>SCN012 | error | required field missing |
+| <a id="scn013"></a>SCN013 | error | component not held in scene files |
 | <a id="sty001"></a>STY001 | error | unknown preset key |
 | <a id="sty010"></a>STY010 | error | golden image differs |
 | <a id="sty011"></a>STY011 | error | renderer driver differs from the golden |

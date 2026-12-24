@@ -46,7 +46,8 @@ for name in base spaced changed; do
   "$gen" --root "$root" --list schema.list --check > /dev/null || fail "$name.txt: not current right after writing"
 done
 types=engine/components/src/generated/types.rt specs=engine/components/specs/Gen.antt
-for f in $types $specs engine/schema/gen/components.schema.json engine/world/src/generated/world.rt; do
+for f in $types $specs engine/schema/gen/components.schema.json engine/world/src/generated/world.rt \
+  engine/components/src/generated/text.rt engine/world/src/generated/scene_io.rt; do
   cmp -s "$work/hash-base/$f" "$work/hash-spaced/$f" || fail "spaced.txt gives another $f than base.txt"
 done
 hash() { grep -m1 'Schema hash' "$work/hash-$1/$types"; }

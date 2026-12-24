@@ -89,6 +89,55 @@ enum Code {
     Long,
     Range,
     Twice,
+    UnknownComponent,
+    UnknownField,
+    WrongKind,
+    Missing,
+    NotWritten,
+    SetFull,
+    Beyond,
+}
+
+/// What a component line can get wrong once the schema is known, and once it is put into a world: the problems that
+/// the generated text codecs of engine/components and engine/world report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LineProblem {
+    /// A value outside its field's range: SCN007.
+    Range,
+    /// A field given twice: SCN008.
+    Twice,
+    /// A component that the schema doesn't have: SCN009.
+    UnknownComponent,
+    /// A field that its component doesn't have: SCN010.
+    UnknownField,
+    /// A value of the wrong kind for its field: SCN011.
+    WrongKind,
+    /// A required field left out: SCN012.
+    Missing,
+    /// A component that scene files don't hold, such as a derived one: SCN013.
+    NotWritten,
+    /// A component whose set is full: ECS001.
+    SetFull,
+    /// An entity past the world's capacity: ECS002.
+    Beyond,
+}
+
+/// The diagnostic for `problem` at `line` and `col`, with its message and fix joined from parts, any byte that isn't
+/// printable ASCII shown as `?`.
+#[total]
+pub fn line_problem(problem: LineProblem, line: u32, col: u32, message: &[&[u8]], fix: &[&[u8]]) -> Diagnostic {
+    let code = match problem {
+        LineProblem::Range => Code::Range,
+        LineProblem::Twice => Code::Twice,
+        LineProblem::UnknownComponent => Code::UnknownComponent,
+        LineProblem::UnknownField => Code::UnknownField,
+        LineProblem::WrongKind => Code::WrongKind,
+        LineProblem::Missing => Code::Missing,
+        LineProblem::NotWritten => Code::NotWritten,
+        LineProblem::SetFull => Code::SetFull,
+        LineProblem::Beyond => Code::Beyond,
+    };
+    diagnostic(code, line, col, text(message), text(fix))
 }
 
 #[total]
@@ -102,6 +151,13 @@ fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> 
         Code::Long => *b"SCN006",
         Code::Range => *b"SCN007",
         Code::Twice => *b"SCN008",
+        Code::UnknownComponent => *b"SCN009",
+        Code::UnknownField => *b"SCN010",
+        Code::WrongKind => *b"SCN011",
+        Code::Missing => *b"SCN012",
+        Code::NotWritten => *b"SCN013",
+        Code::SetFull => *b"ECS001",
+        Code::Beyond => *b"ECS002",
     };
     Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
 }
@@ -985,16 +1041,22 @@ pub fn write(doc: &SceneDoc) -> Vec<u8> {
         }
         out.push(b'\n');
         for c in e.comps.iter() {
-            out.extend_from_slice(b"  ");
-            out.extend_from_slice(c.name.as_slice());
-            for f in c.fields.iter() {
-                out.push(b' ');
-                out.extend_from_slice(f.name.as_slice());
-                out.push(b'=');
-                write_value(&mut out, &f.value);
-            }
-            out.push(b'\n');
+            write_line(&mut out, c);
         }
     }
     out
+}
+
+/// A component line in canonical form: a two-space indent, the component and each field as `name=value`.
+#[total]
+pub fn write_line(out: &mut Vec<u8>, c: &CompLine) {
+    out.extend_from_slice(b"  ");
+    out.extend_from_slice(c.name.as_slice());
+    for f in c.fields.iter() {
+        out.push(b' ');
+        out.extend_from_slice(f.name.as_slice());
+        out.push(b'=');
+        write_value(out, &f.value);
+    }
+    out.push(b'\n');
 }

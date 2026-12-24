@@ -10,6 +10,8 @@ CLI001 error usage error
 CLI002 error unknown flag
 CLI003 error command not implemented yet
 CLI900 error internal fault
+ECS001 error component set full
+ECS002 error entity beyond the world's capacity
 GAM020 error race replay never finished
 GAM021 error unknown track or tuning hash
 INP001 error input map header is not mimesis-input 1
@@ -70,6 +72,11 @@ SCN005 error capacity line after the first entity
 SCN006 error name over 31 bytes
 SCN007 error value out of range
 SCN008 error capacity, component or field given twice
+SCN009 error unknown component
+SCN010 error unknown field
+SCN011 error value of the wrong kind for its field
+SCN012 error required field missing
+SCN013 error component not held in scene files
 STY001 error unknown preset key
 STY010 error golden image differs
 STY011 error renderer driver differs from the golden

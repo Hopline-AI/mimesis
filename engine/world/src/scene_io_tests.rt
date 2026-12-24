@@ -1,0 +1,196 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use components::{AssetRef, GlobalTransform, Name, Parent, Str32, Transform};
+use diag::Diagnostic;
+use ecs::{Entity, SparseSet};
+use fixed::{Angle, Fx, Vec3};
+use fixed_geom::Quat;
+use scene_doc::{CompLine, Field, RawValue, read};
+use std::vec::Vec;
+
+ghost { from Rattle.ecs.specs use All };
+
+/// The component line `text`, read as the only line of a scene's only entity, so its columns are a scene's.
+fn line(text: &[u8]) -> CompLine {
+    let mut scene = b"mimesis-scene 1\nentity e\n".to_vec();
+    scene.extend_from_slice(text);
+    scene.push(b'\n');
+    let mut doc = read(&scene).unwrap();
+    let mut e = doc.entities.pop().unwrap();
+    e.comps.pop().unwrap()
+}
+
+/// A refusal's code, line and column, or `no err`.
+fn code_at(r: Result<(), Diagnostic>) -> ([u8; 6], u32, u32) {
+    match r {
+        Ok(()) => (*b"no err", 0, 0),
+        Err(d) => (d.code, d.line, d.col),
+    }
+}
+
+/// The code and column that `apply_comp` refuses `text` with, on a fresh entity of an 8-entity world.
+fn refusal(text: &[u8]) -> ([u8; 6], u32) {
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    let (code, _, col) = code_at(apply_comp(&mut w, e, &line(text)));
+    (code, col)
+}
+
+#[test]
+fn apply_comp_refuses_each_problem_with_its_code_at_its_column() {
+    // Columns count from the line's first byte; component lines are indented by two spaces.
+    assert!(refusal(b"  Bike speed=1") == (*b"SCN009", 3));
+    assert!(refusal(b"  Transform tilt=1") == (*b"SCN010", 13));
+    assert!(refusal(b"  Transform pos=true") == (*b"SCN011", 13));
+    assert!(refusal(b"  Transform scale=(1,2,3)") == (*b"SCN011", 13));
+    assert!(refusal(b"  Camera near=0.1 fov=Wide") == (*b"SCN011", 19));
+    assert!(refusal(b"  MeshRenderer material=2") == (*b"SCN012", 3));
+    assert!(refusal(b"  GlobalTransform") == (*b"SCN013", 3));
+    assert!(refusal(b"  Parent") == (*b"SCN013", 3));
+    // scale is in 0.0625..64, fov in 10..120 degrees, material in 0..65535 and a name at most 31 bytes.
+    assert!(refusal(b"  Transform scale=64.5") == (*b"SCN007", 13));
+    assert!(refusal(b"  Transform scale=0.06") == (*b"SCN007", 13));
+    assert!(refusal(b"  Transform scale=100000") == (*b"SCN007", 13));
+    assert!(refusal(b"  Camera fov=9deg") == (*b"SCN007", 10));
+    assert!(refusal(b"  Camera fov=121deg") == (*b"SCN007", 10));
+    assert!(refusal(b"  MeshRenderer mesh=asset:\"m\" material=65536") == (*b"SCN007", 31));
+    assert!(refusal(b"  MeshRenderer mesh=asset:\"m\" material=-1") == (*b"SCN007", 31));
+    assert!(refusal(b"  Transform pos=(16384.1,0,0)") == (*b"SCN007", 13));
+    assert!(refusal(b"  Velocity linear=(0,0,-16384.1)") == (*b"SCN007", 12));
+    assert!(refusal(b"  Name text=\"12345678901234567890123456789012\"") == (*b"SCN007", 8));
+    assert!(refusal(b"  MeshRenderer mesh=asset:\"\"") == (*b"SCN011", 16));
+    // Edges are inside.
+    assert!(refusal(b"  Transform scale=64 pos=(16384,-16384,0)") == (*b"no err", 0));
+    assert!(refusal(b"  Camera fov=120deg near=0.01 far=4000") == (*b"no err", 0));
+    assert!(refusal(b"  Name text=\"1234567890123456789012345678901\"") == (*b"no err", 0));
+}
+
+#[test]
+fn a_field_given_twice_is_refused_at_its_second_column() {
+    // The scene reader refuses this itself; a line built in code reaches the codec.
+    let mut c = line(b"  Transform scale=2");
+    c.fields.push(Field { name: b"scale".to_vec(), value: RawValue::Decimal(Fx { raw: 65536 }), col: 21 });
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    assert!(code_at(apply_comp(&mut w, e, &c)) == (*b"SCN008", 3, 21));
+    assert!(w.transform.get(e).is_none());
+}
+
+#[test]
+fn a_full_set_or_an_entity_past_capacity_is_refused() {
+    let mut c = Capacities::new(8);
+    c.camera = 1;
+    let mut w = World::new(&c).unwrap();
+    let a = w.entities.spawn().unwrap();
+    let b = w.entities.spawn().unwrap();
+    assert!(apply_comp(&mut w, a, &line(b"  Camera")).is_ok());
+    assert!(code_at(apply_comp(&mut w, b, &line(b"  Camera"))) == (*b"ECS001", 3, 3));
+    // Setting it again on the entity that has it still fits.
+    assert!(apply_comp(&mut w, a, &line(b"  Camera fov=90deg")).is_ok());
+    assert!(w.camera.get(a).unwrap().fov == Angle { bam: 16384 });
+    let far = Entity { index: 8, generation: 0 };
+    assert!(code_at(apply_comp(&mut w, far, &line(b"  Name"))) == (*b"ECS002", 3, 3));
+}
+
+#[test]
+fn fields_left_out_take_their_defaults() {
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    apply_comp(&mut w, e, &line(b"  Transform pos=(1,2.5,-3)")).unwrap();
+    let t = *w.transform.get(e).unwrap();
+    let mut want = Transform::default();
+    want.pos = Vec3 { x: Fx { raw: 65536 }, y: Fx { raw: 163840 }, z: Fx { raw: -196608 } };
+    assert!(t == want && t.scale == Fx { raw: 65536 } && t.rot == Quat::IDENTITY);
+    // A whole number reads as a decimal where the field is one, and an angle rounds to the nearest step.
+    apply_comp(&mut w, e, &line(b"  Camera near=1 fov=60deg")).unwrap();
+    let cam = *w.camera.get(e).unwrap();
+    assert!(cam.near == Fx { raw: 65536 } && cam.fov == Angle { bam: 10923 });
+    // An asset is its path's hash, or the hash itself after `#`.
+    apply_comp(&mut w, e, &line(b"  MeshRenderer mesh=asset:\"#00000000000000ff\"")).unwrap();
+    assert!(w.mesh_renderer.get(e).unwrap().mesh == AssetRef(255));
+    apply_comp(&mut w, e, &line(b"  MeshRenderer mesh=asset:\"#00000000000000FF\"")).unwrap();
+    assert!(w.mesh_renderer.get(e).unwrap().mesh != AssetRef(255));
+}
+
+/// `e`'s lines, as `write_entity` writes them.
+fn written(w: &World, e: Entity) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_entity(w, e, &mut out);
+    out
+}
+
+/// Sets on `e` each component that `text`, the lines under an entity line, gives.
+fn apply_lines(w: &mut World, e: Entity, text: &[u8]) {
+    let mut scene = b"mimesis-scene 1\nentity e\n".to_vec();
+    scene.extend_from_slice(text);
+    let mut doc = read(&scene).unwrap();
+    let entity = doc.entities.pop().unwrap();
+    apply_each(w, e, &entity.comps, 0);
+}
+
+fn apply_each(w: &mut World, e: Entity, comps: &Vec<CompLine>, at: usize) {
+    if at < comps.len() {
+        apply_comp(w, e, &comps[at]).unwrap();
+        apply_each(w, e, comps, at + 1);
+    }
+}
+
+/// Inserts `v` if it is in range, as `apply_comp` does.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+#[test]
+fn write_entity_writes_canonical_lines_that_read_back() {
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    let f = w.entities.spawn().unwrap();
+    let lines: &[u8] = b"  Transform pos=(0,2.5,6) rot=(0,0.5,0,-0.75)
+  Name text=\"rider \\\"one\\\"\"
+  Velocity linear=(0,0,-1)
+  MeshRenderer mesh=asset:\"#0123456789abcdef\" material=3 tint=255
+  Camera fov=90deg near=0.5 far=1000
+";
+    apply_lines(&mut w, e, lines);
+    // Neither the derived GlobalTransform nor Parent, which a scene gives on the entity line, is written.
+    put(&mut w.global_transform, e, GlobalTransform::default());
+    put(&mut w.parent, e, Parent { entity: f });
+    assert!(w.global_transform.get(e).is_some() && w.parent.get(e).is_some());
+    assert!(written(&w, e) == lines.to_vec());
+    // An entity with only defaults still writes its line, and one with no components writes nothing.
+    apply_comp(&mut w, f, &line(b"  Transform")).unwrap();
+    assert!(written(&w, f) == b"  Transform\n".to_vec());
+    let g = w.entities.spawn().unwrap();
+    assert!(written(&w, g).len() == 0);
+    // What it wrote sets the same values on another entity.
+    let mut copy = World::new(&Capacities::new(8)).unwrap();
+    let h = copy.entities.spawn().unwrap();
+    apply_lines(&mut copy, h, &written(&w, e));
+    assert!(*copy.transform.get(h).unwrap() == *w.transform.get(e).unwrap());
+    assert!(*copy.name.get(h).unwrap() == *w.name.get(e).unwrap());
+    assert!(*copy.velocity.get(h).unwrap() == *w.velocity.get(e).unwrap());
+    assert!(*copy.mesh_renderer.get(h).unwrap() == *w.mesh_renderer.get(e).unwrap());
+    assert!(*copy.camera.get(h).unwrap() == *w.camera.get(e).unwrap() && copy.parent.get(h).is_none());
+}
+
+#[test]
+fn a_name_keeps_every_byte_it_was_given() {
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    apply_comp(&mut w, e, &line(b"  Name text=\"a#b\\\\c\"")).unwrap();
+    let mut want = Str32::EMPTY;
+    want.len = 5;
+    want.bytes[0] = b'a';
+    want.bytes[1] = b'#';
+    want.bytes[2] = b'b';
+    want.bytes[3] = b'\\';
+    want.bytes[4] = b'c';
+    assert!(*w.name.get(e).unwrap() == Name { text: want });
+}

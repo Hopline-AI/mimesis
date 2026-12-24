@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 101] = [
+pub static CODES: [Entry; 108] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -25,6 +25,8 @@ pub static CODES: [Entry; 101] = [
     Entry { code: *b"CLI002", severity: Some(Severity::Error), meaning: "unknown flag" },
     Entry { code: *b"CLI003", severity: Some(Severity::Error), meaning: "command not implemented yet" },
     Entry { code: *b"CLI900", severity: Some(Severity::Error), meaning: "internal fault" },
+    Entry { code: *b"ECS001", severity: Some(Severity::Error), meaning: "component set full" },
+    Entry { code: *b"ECS002", severity: Some(Severity::Error), meaning: "entity beyond the world's capacity" },
     Entry { code: *b"GAM020", severity: Some(Severity::Error), meaning: "race replay never finished" },
     Entry { code: *b"GAM021", severity: Some(Severity::Error), meaning: "unknown track or tuning hash" },
     Entry { code: *b"INP001", severity: Some(Severity::Error), meaning: "input map header is not mimesis-input 1" },
@@ -85,6 +87,11 @@ pub static CODES: [Entry; 101] = [
     Entry { code: *b"SCN006", severity: Some(Severity::Error), meaning: "name over 31 bytes" },
     Entry { code: *b"SCN007", severity: Some(Severity::Error), meaning: "value out of range" },
     Entry { code: *b"SCN008", severity: Some(Severity::Error), meaning: "capacity, component or field given twice" },
+    Entry { code: *b"SCN009", severity: Some(Severity::Error), meaning: "unknown component" },
+    Entry { code: *b"SCN010", severity: Some(Severity::Error), meaning: "unknown field" },
+    Entry { code: *b"SCN011", severity: Some(Severity::Error), meaning: "value of the wrong kind for its field" },
+    Entry { code: *b"SCN012", severity: Some(Severity::Error), meaning: "required field missing" },
+    Entry { code: *b"SCN013", severity: Some(Severity::Error), meaning: "component not held in scene files" },
     Entry { code: *b"STY001", severity: Some(Severity::Error), meaning: "unknown preset key" },
     Entry { code: *b"STY010", severity: Some(Severity::Error), meaning: "golden image differs" },
     Entry { code: *b"STY011", severity: Some(Severity::Error), meaning: "renderer driver differs from the golden" },
