@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 64] = [
+pub static CODES: [Entry; 74] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -35,6 +35,16 @@ pub static CODES: [Entry; 64] = [
     Entry { code: *b"PAK007", severity: Some(Severity::Error), meaning: "a texture's pixels don't match its size" },
     Entry { code: *b"PAK008", severity: Some(Severity::Error), meaning: "an asset is over its limits" },
     Entry { code: *b"PAK009", severity: Some(Severity::Error), meaning: "two assets have the same path hash" },
+    Entry { code: *b"PNG001", severity: Some(Severity::Error), meaning: "not a PNG file" },
+    Entry { code: *b"PNG002", severity: Some(Severity::Error), meaning: "the PNG ends early or has bytes after its end" },
+    Entry { code: *b"PNG003", severity: Some(Severity::Error), meaning: "a PNG chunk's CRC-32 doesn't match" },
+    Entry { code: *b"PNG004", severity: Some(Severity::Error), meaning: "the PNG's header is invalid" },
+    Entry { code: *b"PNG005", severity: Some(Severity::Error), meaning: "a PNG bit depth the decoder doesn't read" },
+    Entry { code: *b"PNG006", severity: Some(Severity::Error), meaning: "an interlaced PNG" },
+    Entry { code: *b"PNG007", severity: Some(Severity::Error), meaning: "the PNG is over 2048 pixels on a side" },
+    Entry { code: *b"PNG008", severity: Some(Severity::Error), meaning: "the PNG's image data is corrupt" },
+    Entry { code: *b"PNG009", severity: Some(Severity::Error), meaning: "the PNG's palette is missing or too short" },
+    Entry { code: *b"PNG010", severity: Some(Severity::Error), meaning: "a critical PNG chunk the decoder doesn't know" },
     Entry { code: *b"RND001", severity: Some(Severity::Error), meaning: "scene singleton given more than once" },
     Entry { code: *b"RND002", severity: Some(Severity::Error), meaning: "mesh larger than the upload limit" },
     Entry { code: *b"RND003", severity: Some(Severity::Error), meaning: "no free resource slot" },

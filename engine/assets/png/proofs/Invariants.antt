@@ -1,0 +1,15 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌
+from RattleGenerated.Prelude use length
+from Rattle.png.crate.given use decode_png-given
+
+-- The walk never passes the end of the file.
+abbrev pub decode_png {𝓁} : decode_png-given {𝓁, _}
+decode_png = record {
+  loop-len = λ now. now.at ≤ length now.args.bytes.now;
+}

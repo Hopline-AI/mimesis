@@ -1,0 +1,119 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{decode_png, header, predict};
+use asset_pack::{AssetErr, diagnostic};
+
+// Made with Python's zlib and struct: a 1×1 RGBA pixel (10, 20, 30, 40).
+const RGBA: [u8; 70] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+    137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 224, 18, 145, 211, 0, 0, 0, 205, 0, 101, 106, 153, 132, 66, 0, 0,
+    0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+// 2×1, 1-bit palette (red, blue), red fully transparent by tRNS, pixels 0 then 1.
+const PALETTE: [u8; 98] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 1, 3, 0, 0, 0, 206, 236, 237,
+    201, 0, 0, 0, 6, 80, 76, 84, 69, 255, 0, 0, 0, 0, 255, 108, 161, 253, 142, 0, 0, 0, 1, 116, 82, 78, 83, 0, 64, 230,
+    216, 102, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 112, 0, 0, 0, 66, 0, 65, 41, 55, 244, 239, 0, 0, 0, 0, 73, 69,
+    78, 68, 174, 66, 96, 130,
+];
+
+// 2×1, 8-bit grey 7 then 8, with grey 7 transparent by tRNS.
+const GREY: [u8; 82] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 0, 0, 0, 0, 209, 73, 32,
+    86, 0, 0, 0, 2, 116, 82, 78, 83, 0, 7, 232, 247, 88, 155, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 231, 0, 0,
+    0, 25, 0, 16, 142, 29, 232, 75, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+fn code(e: AssetErr) -> [u8; 6] {
+    diagnostic(e).code
+}
+
+fn header_code(width: u32, height: u32, depth: u8, colour: u8, method: u8, interlace: u8) -> [u8; 6] {
+    let mut d = Vec::new();
+    d.extend_from_slice(&width.to_be_bytes());
+    d.extend_from_slice(&height.to_be_bytes());
+    d.extend_from_slice(&[depth, colour, method, 0, interlace]);
+    match header(d.as_slice()) {
+        Ok(_) => *b"ok    ",
+        Err(e) => code(e),
+    }
+}
+
+#[test]
+fn decodes_rgba() {
+    let t = decode_png(&RGBA).unwrap();
+    assert!(t.width == 1 && t.height == 1 && t.pixels.as_slice() == [10, 20, 30, 40]);
+}
+
+#[test]
+fn palette_takes_its_alpha_from_trns() {
+    let t = decode_png(&PALETTE).unwrap();
+    assert!(t.width == 2 && t.height == 1);
+    assert!(t.pixels.as_slice() == [255, 0, 0, 0, 0, 0, 255, 255]);
+}
+
+#[test]
+fn grey_key_is_transparent() {
+    let t = decode_png(&GREY).unwrap();
+    assert!(t.pixels.as_slice() == [7, 7, 7, 0, 8, 8, 8, 255]);
+}
+
+#[test]
+fn paeth_picks_the_nearest_neighbour() {
+    // p = a + b - c; ties go to a, then b.
+    assert!(predict(4, 10, 20, 10) == 20);
+    assert!(predict(4, 20, 10, 10) == 20);
+    assert!(predict(4, 10, 10, 10) == 10);
+    assert!(predict(4, 100, 50, 200) == 50);
+    assert!(predict(4, 50, 100, 200) == 50);
+    assert!(predict(4, 0, 255, 255) == 0);
+    assert!(predict(3, 255, 255, 0) == 255);
+    assert!(predict(3, 255, 0, 0) == 127);
+    assert!(predict(1, 9, 8, 7) == 9 && predict(2, 9, 8, 7) == 8 && predict(0, 9, 8, 7) == 0);
+}
+
+#[test]
+fn header_checks_validity_then_depth_then_interlace_then_size() {
+    assert!(header_code(4, 4, 8, 2, 0, 0) == *b"ok    ");
+    assert!(header_code(2048, 2048, 8, 6, 0, 0) == *b"ok    ");
+    assert!(header_code(4, 4, 1, 3, 0, 0) == *b"ok    ");
+    assert!(header_code(0, 4, 8, 2, 0, 0) == *b"PNG004");
+    assert!(header_code(4, 0, 8, 2, 0, 0) == *b"PNG004");
+    assert!(header_code(4, 4, 16, 3, 0, 0) == *b"PNG004");
+    assert!(header_code(4, 4, 4, 2, 0, 0) == *b"PNG004");
+    assert!(header_code(4, 4, 8, 5, 0, 0) == *b"PNG004");
+    assert!(header_code(4, 4, 8, 2, 1, 0) == *b"PNG004");
+    assert!(header_code(4, 4, 8, 2, 0, 2) == *b"PNG004");
+    assert!(header_code(2147483648, 4, 8, 2, 0, 0) == *b"PNG004");
+    assert!(header_code(4, 4, 16, 2, 0, 1) == *b"PNG005");
+    assert!(header_code(4, 4, 4, 0, 0, 0) == *b"PNG005");
+    assert!(header_code(4, 4, 8, 2, 0, 1) == *b"PNG006");
+    assert!(header_code(4000, 4, 8, 2, 0, 1) == *b"PNG006");
+    assert!(header_code(2049, 4, 8, 2, 0, 0) == *b"PNG007");
+    assert!(header_code(4, 2049, 8, 2, 0, 0) == *b"PNG007");
+}
+
+#[test]
+fn cut_files_are_truncated() {
+    let mut cut: u32 = 8;
+    while cut < 70 {
+        let r = decode_png(match RGBA.get(..cut as usize) {
+            Some(s) => s,
+            None => &[],
+        });
+        assert!(match r {
+            Ok(_) => false,
+            Err(e) => code(e) == *b"PNG002",
+        });
+        cut = cut.wrapping_add(1);
+    }
+    assert!(match decode_png(match RGBA.get(..7) {
+        Some(s) => s,
+        None => &[],
+    }) {
+        Ok(_) => false,
+        Err(e) => code(e) == *b"PNG001",
+    });
+}

@@ -1,0 +1,314 @@
+// Copyright (c) 2026 Rattle Image contributors
+// SPDX-License-Identifier: MIT
+// Modified by Hopline Private Limited: the decode path of https://github.com/Zulut30/rattle-image codecs/src/png.rt at
+// 59852df6c4b823ec94b6bfaf487216107cc77c73 (the chunk walk, `predict` and the unfiltering of `rows`), made total, with
+// palettes, grey with alpha, tRNS and RGBA8 output added, and errors as asset_pack's PNG codes.
+
+//! The PNG decoder (specs/0009-assets-schema.md, "PNG"): non-interlaced colour type 0 (8-bit), 2 (8-bit), 3 (1, 2, 4
+//! or 8-bit palette, with `tRNS`), 4 (8-bit) and 6 (8-bit), filters 0 to 4, up to 2048 pixels a side, to RGBA8. The
+//! image data inflates through upstream Rattle's zlib into a buffer of exactly its size.
+
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests;
+
+use asset_pack::{AssetErr, TextureData};
+
+/// The most pixels on a side: enough for screenshots (0011, 0014). The import driver allows less for textures.
+pub const MAX_SIDE: u32 = 2048;
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// A big-endian word at `at`, or 0 past the end.
+#[total]
+fn word(b: &[u8], at: usize) -> u32 {
+    let mut v: u32 = 0;
+    for k in 0..4 {
+        let byte = match b.get(at.saturating_add(k)) {
+            Some(x) => *x,
+            None => 0,
+        };
+        v = (v << 8) | byte as u32;
+    }
+    v
+}
+
+#[total]
+fn byte_at(b: &[u8], at: usize) -> u8 {
+    match b.get(at) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+/// The PNG predictor of filter `mode` from the left, upper and upper-left bytes.
+#[total]
+fn predict(mode: u8, a: u8, b: u8, c: u8) -> u8 {
+    match mode {
+        0 => 0,
+        1 => a,
+        2 => b,
+        3 => ((a as u32 + b as u32) / 2) as u8,
+        _ => {
+            let p = a as i32 + b as i32 - c as i32;
+            let da = (p - a as i32).abs();
+            let db = (p - b as i32).abs();
+            let dc = (p - c as i32).abs();
+            if da <= db && da <= dc {
+                a
+            } else if db <= dc {
+                b
+            } else {
+                c
+            }
+        }
+    }
+}
+
+/// What the header says.
+#[derive(Clone, Copy)]
+struct Header {
+    width: u32,
+    height: u32,
+    depth: u32,
+    colour: u8,
+}
+
+/// Samples per pixel of a colour type the decoder reads.
+#[total]
+fn channels(colour: u8) -> u32 {
+    match colour {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    }
+}
+
+/// The header from the 13 bytes of `IHDR`, checked in the order: valid PNG, a depth the decoder reads, not interlaced,
+/// not too large.
+#[total]
+fn header(d: &[u8]) -> Result<Header, AssetErr> {
+    let width = word(d, 0);
+    let height = word(d, 4);
+    let depth = byte_at(d, 8) as u32;
+    let colour = byte_at(d, 9);
+    let valid_depth = match colour {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    };
+    if d.len() != 13
+        || width == 0
+        || height == 0
+        || width > 2147483647
+        || height > 2147483647
+        || !valid_depth
+        || byte_at(d, 10) != 0
+        || byte_at(d, 11) != 0
+        || byte_at(d, 12) > 1
+    {
+        return Err(AssetErr::PngHeader);
+    }
+    if depth == 16 || (colour == 0 && depth != 8) {
+        return Err(AssetErr::PngDepth);
+    }
+    if byte_at(d, 12) == 1 {
+        return Err(AssetErr::PngInterlaced);
+    }
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(AssetErr::PngSize);
+    }
+    Ok(Header { width, height, depth, colour })
+}
+
+/// The colour that `tRNS` makes transparent, for grey and RGB.
+#[derive(Clone, Copy)]
+struct Key {
+    set: bool,
+    rgb: [u8; 3],
+}
+
+/// Decodes a PNG to RGBA8, rows top first.
+#[total]
+pub fn decode_png(bytes: &[u8]) -> Result<TextureData, AssetErr>
+    ensures { (t : _) → result ≡ Ok t → length t.pixels ≡ t.width * t.height * 4 }
+{
+    if bytes.get(0..8) != Some(SIGNATURE.as_slice()) {
+        return Err(AssetErr::PngSignature);
+    }
+    let len = bytes.len();
+    let mut at: usize = 8;
+    let mut head: Option<Header> = None;
+    let mut palette: Vec<u8> = Vec::new();
+    let mut alpha: Vec<u8> = Vec::new();
+    let mut key = Key { set: false, rgb: [0, 0, 0] };
+    let mut data: Vec<u8> = Vec::new();
+    let mut in_data = false;
+    let mut after_data = false;
+    // Every chunk takes at least 12 bytes, so the walk ends within len / 12 + 1 steps.
+    for _ in 0..len / 12 + 1 {
+        if len - at < 12 {
+            return Err(AssetErr::PngTruncated);
+        }
+        let n = word(bytes, at) as usize;
+        if n > len - at - 12 {
+            return Err(AssetErr::PngTruncated);
+        }
+        let (Some(typed), Some(name)) = (bytes.get(at + 4..at + 8 + n), bytes.get(at + 4..at + 8)) else {
+            return Err(AssetErr::PngTruncated);
+        };
+        if fixed::crc32(typed) != word(bytes, at + 8 + n) {
+            return Err(AssetErr::PngCrc);
+        }
+        let Some(d) = typed.get(4..) else {
+            return Err(AssetErr::PngTruncated);
+        };
+        at = at + 12 + n;
+        let h = match head {
+            None => {
+                if name != b"IHDR" {
+                    return Err(AssetErr::PngHeader);
+                }
+                head = Some(header(d)?);
+                continue;
+            }
+            Some(h) => h,
+        };
+        if name == b"IDAT" {
+            if after_data {
+                return Err(AssetErr::PngData);
+            }
+            data.extend_from_slice(d);
+            in_data = true;
+            continue;
+        }
+        if in_data {
+            after_data = true;
+        }
+        // An `IEND` without `IDAT` leaves no data, which doesn't inflate: PNG008.
+        if name == b"IEND" {
+            if n != 0 || at != len {
+                return Err(AssetErr::PngTruncated);
+            }
+            return pixels(h, data.as_slice(), palette.as_slice(), alpha.as_slice(), key);
+        }
+        if name == b"PLTE" {
+            if h.colour == 3 {
+                if n == 0 || n % 3 != 0 || n > 768 || in_data {
+                    return Err(AssetErr::PngPalette);
+                }
+                palette = Vec::new();
+                palette.extend_from_slice(d);
+            }
+        } else if name == b"tRNS" {
+            match h.colour {
+                3 => {
+                    if n > palette.len() / 3 {
+                        return Err(AssetErr::PngPalette);
+                    }
+                    alpha = Vec::new();
+                    alpha.extend_from_slice(d);
+                }
+                // A 16-bit sample; an 8-bit image's key is below 256.
+                0 if n == 2 => key = Key { set: byte_at(d, 0) == 0, rgb: [byte_at(d, 1), byte_at(d, 1), byte_at(d, 1)] },
+                2 if n == 6 => {
+                    let small = byte_at(d, 0) == 0 && byte_at(d, 2) == 0 && byte_at(d, 4) == 0;
+                    key = Key { set: small, rgb: [byte_at(d, 1), byte_at(d, 3), byte_at(d, 5)] };
+                }
+                _ => {}
+            }
+        } else if byte_at(name, 0) & 32 == 0 {
+            return Err(AssetErr::PngChunk);
+        }
+    }
+    Err(AssetErr::PngTruncated)
+}
+
+/// Inflates, unfilters and expands the image data to RGBA8.
+#[total]
+fn pixels(h: Header, data: &[u8], palette: &[u8], alpha: &[u8], key: Key) -> Result<TextureData, AssetErr>
+    ensures { (t : _) → result ≡ Ok t → length t.pixels ≡ t.width * t.height * 4 }
+{
+    if h.width > MAX_SIDE || h.height > MAX_SIDE || h.depth > 8 {
+        return Err(AssetErr::PngData);
+    }
+    let (w, ht) = (h.width as usize, h.height as usize);
+    let bits = channels(h.colour) as usize * h.depth as usize;
+    // Bytes in a row, and between a byte and the same byte of the pixel to its left (at least 1).
+    let line = (w * bits + 7) / 8;
+    let step = if bits < 8 { 1 } else { bits / 8 };
+    let mut raw: Vec<u8> = Vec::new();
+    raw.resize(ht * (line + 1), 0);
+    match zip::decompress(data, raw.as_mut_slice()) {
+        Ok(n) if n == ht * (line + 1) => {}
+        _ => return Err(AssetErr::PngData),
+    }
+    let mut img: Vec<u8> = Vec::new();
+    img.resize(ht * line, 0);
+    for y in 0..ht {
+        let mode = byte_at(raw.as_slice(), y * (line + 1));
+        if mode > 4 {
+            return Err(AssetErr::PngData);
+        }
+        for x in 0..line {
+            let i = y * line + x;
+            let a = if x < step { 0 } else { byte_at(img.as_slice(), i - step) };
+            let b = if y == 0 { 0 } else { byte_at(img.as_slice(), i - line) };
+            let c = if x < step || y == 0 { 0 } else { byte_at(img.as_slice(), i - line - step) };
+            let v = byte_at(raw.as_slice(), i + y + 1).wrapping_add(predict(mode, a, b, c));
+            if let Some(slot) = img.get_mut(i) {
+                *slot = v;
+            }
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for y in 0..ht {
+        let row = y * line;
+        for x in 0..w {
+            let rgba = match h.colour {
+                0 => {
+                    let g = byte_at(img.as_slice(), row + x);
+                    [g, g, g, if key.set && g == key.rgb[0] { 0 } else { 255 }]
+                }
+                2 => {
+                    let p = row + 3 * x;
+                    let rgb = [byte_at(img.as_slice(), p), byte_at(img.as_slice(), p + 1), byte_at(img.as_slice(), p + 2)];
+                    let clear = key.set && rgb[0] == key.rgb[0] && rgb[1] == key.rgb[1] && rgb[2] == key.rgb[2];
+                    [rgb[0], rgb[1], rgb[2], if clear { 0 } else { 255 }]
+                }
+                3 => {
+                    let depth = h.depth as usize;
+                    let bit = x * depth;
+                    let packed = byte_at(img.as_slice(), row + bit / 8) as u32;
+                    // A multiple of `depth` below 8: 7 - x % 8 for 1 bit, down to 0 for 8 bits.
+                    let shift = (8 - depth).saturating_sub(bit % 8) as u32;
+                    let index = ((packed >> shift) & ((1u32 << depth as u32) - 1)) as usize;
+                    if index >= palette.len() / 3 {
+                        return Err(AssetErr::PngPalette);
+                    }
+                    let a = match alpha.get(index) {
+                        Some(v) => *v,
+                        None => 255,
+                    };
+                    [byte_at(palette, 3 * index), byte_at(palette, 3 * index + 1), byte_at(palette, 3 * index + 2), a]
+                }
+                4 => {
+                    let g = byte_at(img.as_slice(), row + 2 * x);
+                    [g, g, g, byte_at(img.as_slice(), row + 2 * x + 1)]
+                }
+                _ => {
+                    let p = row + 4 * x;
+                    [byte_at(img.as_slice(), p), byte_at(img.as_slice(), p + 1), byte_at(img.as_slice(), p + 2), byte_at(img.as_slice(), p + 3)]
+                }
+            };
+            out.extend_from_slice(&rgba);
+        }
+    }
+    if out.len() != w * ht * 4 {
+        return Err(AssetErr::PngData);
+    }
+    Ok(TextureData { width: h.width as u16, height: h.height as u16, pixels: out })
+}
