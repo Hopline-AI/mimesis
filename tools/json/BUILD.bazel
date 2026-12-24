@@ -1,0 +1,30 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# JSON for tool arguments and results: coilson's proved reader and writer, with object building and typed field
+# access on top (specs/0010-agent-interface.md, "Crates and binaries").
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "json",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//third_party/coilson",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":json",
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":unit",
+        "//tools/json/tests/suite",
+    ],
+)

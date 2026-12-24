@@ -1,0 +1,134 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{
+    FieldError, Found, Json, ObjectBuilder, Want, get_array, get_bool, get_i64, get_object, get_str, get_u64, present,
+    read, string, write,
+};
+
+#[partial]
+fn arguments() -> Json {
+    match read(b"{\"ticks\": 600, \"name\": \"gilt\", \"fast\": true, \"dx\": -3, \"at\": {\"x\": 1.5}, \"ids\": [1, 2], \"big\": 18446744073709551615, \"none\": null}") {
+        Some(json) => json,
+        None => panic!(),
+    }
+}
+
+#[partial]
+fn is_error(result: Result<u64, FieldError>, path: &str, want: Want, found: Found) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(error) => error.path.as_str() == path && error.want == want && error.found == found,
+    }
+}
+
+#[test]
+#[partial]
+fn reads_typed_members() {
+    let args = arguments();
+    assert!(matches_u64(get_u64(&args, "arguments", "ticks"), 600));
+    assert!(matches_u64(get_u64(&args, "arguments", "big"), 18446744073709551615));
+    assert!(match get_i64(&args, "arguments", "dx") { Ok(value) => value == -3, Err(_) => false });
+    assert!(match get_str(&args, "arguments", "name") { Ok(value) => value == "gilt", Err(_) => false });
+    assert!(match get_bool(&args, "arguments", "fast") { Ok(value) => value, Err(_) => false });
+    assert!(match get_array(&args, "arguments", "ids") { Ok(items) => items.len() == 2, Err(_) => false });
+    assert!(present(&args, "none"));
+    assert!(!present(&args, "absent"));
+}
+
+#[partial]
+fn matches_u64(result: Result<u64, FieldError>, expected: u64) -> bool {
+    match result {
+        Ok(value) => value == expected,
+        Err(_) => false,
+    }
+}
+
+#[test]
+#[partial]
+fn names_the_path_of_a_wrong_type() {
+    let args = arguments();
+    assert!(is_error(get_u64(&args, "arguments", "name"), "arguments.name", Want::Unsigned, Found::String));
+    assert!(is_error(get_u64(&args, "arguments", "dx"), "arguments.dx", Want::Unsigned, Found::Number));
+    assert!(is_error(get_u64(&args, "arguments", "none"), "arguments.none", Want::Unsigned, Found::Null));
+    assert!(is_error(get_u64(&args, "arguments", "absent"), "arguments.absent", Want::Unsigned, Found::Missing));
+    assert!(match get_i64(&args, "arguments", "big") {
+        Ok(_) => false,
+        Err(error) => error.path.as_str() == "arguments.big" && error.want == Want::Integer && error.found == Found::Number,
+    });
+    assert!(match get_str(&args, "arguments", "ticks") {
+        Ok(_) => false,
+        Err(error) => error.path.as_str() == "arguments.ticks" && error.found == Found::Number,
+    });
+    assert!(match get_bool(&args, "arguments", "ids") {
+        Ok(_) => false,
+        Err(error) => error.want == Want::Bool && error.found == Found::Array,
+    });
+    assert!(match get_array(&args, "arguments", "at") {
+        Ok(_) => false,
+        Err(error) => error.want == Want::Array && error.found == Found::Object,
+    });
+}
+
+#[test]
+#[partial]
+fn names_nested_paths_and_non_objects() {
+    let args = arguments();
+    let at = match get_object(&args, "arguments", "at") {
+        Ok(at) => at,
+        Err(_) => panic!(),
+    };
+    // 1.5 has a fraction, so it is no integer.
+    assert!(is_error(get_u64(at, "arguments.at", "x"), "arguments.at.x", Want::Unsigned, Found::Number));
+    assert!(is_error(get_u64(at, "arguments.at", "y"), "arguments.at.y", Want::Unsigned, Found::Missing));
+    // Asking a non-object for a member names the non-object.
+    let ids = match args.get("ids") {
+        Some(ids) => ids,
+        None => panic!(),
+    };
+    assert!(is_error(get_u64(ids, "arguments.ids", "x"), "arguments.ids", Want::Object, Found::Array));
+    assert!(match get_object(&args, "arguments", "ticks") {
+        Ok(_) => false,
+        Err(error) => error.path.as_str() == "arguments.ticks" && error.want == Want::Object && error.found == Found::Number,
+    });
+    // An empty path names the member alone.
+    assert!(is_error(get_u64(&args, "", "name"), "name", Want::Unsigned, Found::String));
+}
+
+#[test]
+#[partial]
+fn writes_one_line_messages() {
+    let args = arguments();
+    match get_u64(&args, "arguments", "name") {
+        Ok(_) => panic!(),
+        Err(error) => assert!(error.message().as_str() == "arguments.name: wanted an unsigned integer, found a string"),
+    }
+    match get_bool(&args, "arguments", "absent") {
+        Ok(_) => panic!(),
+        Err(error) => assert!(error.message().as_str() == "arguments.absent: wanted true or false, found nothing"),
+    }
+}
+
+#[test]
+#[partial]
+fn builds_objects_in_order() {
+    let mut inner = ObjectBuilder::new();
+    inner.i64("x", -2);
+    let mut result = ObjectBuilder::new();
+    result.str("name", "say \"hi\"\n");
+    result.u64("tick", 18446744073709551615);
+    result.bool("done", false);
+    result.null("error");
+    result.value("at", inner.finish());
+    let mut tags = Vec::new();
+    tags.push(string("a"));
+    tags.push(string("b"));
+    result.value("tags", Json::Array(tags));
+    result.u64("tick", 7);
+    let json = result.finish();
+    assert!(write(&json).as_slice() == b"{\"name\":\"say \\\"hi\\\"\\n\",\"tick\":18446744073709551615,\"done\":false,\"error\":null,\"at\":{\"x\":-2},\"tags\":[\"a\",\"b\"],\"tick\":7}");
+    // The last of a repeated name wins, as in coilson's `get`.
+    assert!(matches_u64(get_u64(&json, "result", "tick"), 7));
+    // What it writes reads back as the same tree.
+    assert!(match read(write(&json).as_slice()) { Some(again) => again == json, None => false });
+}

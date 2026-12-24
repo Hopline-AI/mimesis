@@ -35,3 +35,12 @@ This repository includes third-party material:
   and library/heap/proofs/Alloc/Methods.antt at
   3237c1496bb7566637d2bacf51c67d8c984d4e56), Copyright 2026 Anthropic PBC,
   licensed under the Apache License, Version 2.0.
+
+- third_party/coilson/: vendored from https://github.com/iluebbe/coilson
+  (coilson/ at 7d95ef46106dbd015ae643afe3d5c097ca1f6acd), Copyright 2026 the
+  coilson authors, licensed under the Apache License, Version 2.0
+  (third_party/coilson/LICENSE and NOTICE). Its BUILD.bazel is modified.
+
+- tools/json/tests/suite/cases/: the y_ and n_ files of test_parsing from
+  https://github.com/nst/JSONTestSuite at 1ef36fa, Copyright (c) 2016 Nicolas
+  Seriot, licensed under the MIT License (tools/json/tests/suite/cases/LICENSE).

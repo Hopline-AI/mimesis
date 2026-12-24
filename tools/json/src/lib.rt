@@ -1,0 +1,19 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! JSON for tool arguments and results (specs/0010-agent-interface.md). Reading and writing are coilson's, proved
+//! total against its specs; this crate adds building objects member by member and reading typed members, with
+//! errors that name the member's path.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod build;
+mod get;
+
+pub use build::{ObjectBuilder, string};
+pub use coilson::{Json, MAX_DEPTH, Number, read, write};
+pub use get::{FieldError, Found, Want, get_array, get_bool, get_i64, get_object, get_str, get_u64, present};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,24 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The JSONTestSuite's y_ cases, which a parser must take, and n_ cases, which it must refuse
+# (https://github.com/nst/JSONTestSuite at 1ef36fa, MIT, cases/LICENSE). The proofs are about MIR and the front end
+# that writes MIR is trusted, so this runs the built program on each file.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "accepts",
+    deps = [
+        "//tools/json",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "suite",
+    size = "small",
+    srcs = ["suite_test.sh"],
+    data = [":accepts"] + glob(["cases/*.json"]),
+)

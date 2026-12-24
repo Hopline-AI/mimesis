@@ -1,0 +1,52 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Building a result object member by member.
+
+use coilson::{Json, Number};
+
+/// The string as a JSON value.
+pub fn string(value: &str) -> Json {
+    Json::String(String::from(value))
+}
+
+/// An object, in the order its members are added. A name added twice is kept twice, as JSON allows; `get` and the
+/// getters of this crate take the last.
+#[derive(Drop)]
+pub struct ObjectBuilder {
+    members: Vec<(String, Json)>,
+}
+
+impl ObjectBuilder {
+    pub fn new() -> ObjectBuilder {
+        ObjectBuilder { members: Vec::new() }
+    }
+
+    pub fn value(&mut self, name: &str, value: Json) {
+        self.members.push((String::from(name), value));
+    }
+
+    pub fn str(&mut self, name: &str, value: &str) {
+        self.value(name, string(value));
+    }
+
+    pub fn u64(&mut self, name: &str, value: u64) {
+        self.value(name, Json::Number(Number::from(value)));
+    }
+
+    pub fn i64(&mut self, name: &str, value: i64) {
+        self.value(name, Json::Number(Number::from(value)));
+    }
+
+    pub fn bool(&mut self, name: &str, value: bool) {
+        self.value(name, Json::Bool(value));
+    }
+
+    pub fn null(&mut self, name: &str) {
+        self.value(name, Json::Null);
+    }
+
+    pub fn finish(self) -> Json {
+        Json::Object(self.members)
+    }
+}

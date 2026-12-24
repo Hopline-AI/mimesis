@@ -1,0 +1,16 @@
+# From iluebbe/coilson, coilson/BUILD.bazel at 7d95ef46106dbd015ae643afe3d5c097ca1f6acd (Apache-2.0, LICENSE).
+# Modified by Hopline Private Limited: made visible to the rest of the repo, for //tools/json.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "coilson",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "coilson_test",
+    size = "small",
+    crate = ":coilson",
+)

@@ -1,0 +1,24 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Reads one text from stdin. Exits with 0 if it is JSON and what `write` makes of it reads back as the same tree,
+//! 1 if it is no JSON, and 2 if the round trip changed it.
+
+use std::io::{self, Read};
+
+// Reading stdin may do any IO, so `main` has to be unconfined, and then it can't promise anything. What it calls,
+// `read` and `write`, are proved.
+#[unconfined]
+fn main() -> u8 {
+    let mut text = Vec::new();
+    if io::stdin().read_to_end(&mut text).is_err() {
+        return 3;
+    }
+    let Some(tree) = json::read(text.as_slice()) else {
+        return 1;
+    };
+    match json::read(json::write(&tree).as_slice()) {
+        Some(again) if again == tree => 0,
+        _ => 2,
+    }
+}
