@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 55] = [
+pub static CODES: [Entry; 64] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -26,6 +26,15 @@ pub static CODES: [Entry; 55] = [
     Entry { code: *b"CLI900", severity: Some(Severity::Error), meaning: "internal fault" },
     Entry { code: *b"GAM020", severity: Some(Severity::Error), meaning: "race replay never finished" },
     Entry { code: *b"GAM021", severity: Some(Severity::Error), meaning: "unknown track or tuning hash" },
+    Entry { code: *b"PAK001", severity: Some(Severity::Error), meaning: "the pack is shorter than its header says" },
+    Entry { code: *b"PAK002", severity: Some(Severity::Error), meaning: "not an .mpak file" },
+    Entry { code: *b"PAK003", severity: Some(Severity::Error), meaning: "a pack version or flags this build doesn't read" },
+    Entry { code: *b"PAK004", severity: Some(Severity::Error), meaning: "the pack's CRC-32 doesn't match its bytes" },
+    Entry { code: *b"PAK005", severity: Some(Severity::Error), meaning: "the pack's table of entries is invalid" },
+    Entry { code: *b"PAK006", severity: Some(Severity::Error), meaning: "a mesh breaks the mesh invariants" },
+    Entry { code: *b"PAK007", severity: Some(Severity::Error), meaning: "a texture's pixels don't match its size" },
+    Entry { code: *b"PAK008", severity: Some(Severity::Error), meaning: "an asset is over its limits" },
+    Entry { code: *b"PAK009", severity: Some(Severity::Error), meaning: "two assets have the same path hash" },
     Entry { code: *b"RND001", severity: Some(Severity::Error), meaning: "scene singleton given more than once" },
     Entry { code: *b"RND002", severity: Some(Severity::Error), meaning: "mesh larger than the upload limit" },
     Entry { code: *b"RND003", severity: Some(Severity::Error), meaning: "no free resource slot" },

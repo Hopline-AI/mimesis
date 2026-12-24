@@ -25,6 +25,15 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="cli900"></a>CLI900 | error | internal fault |
 | <a id="gam020"></a>GAM020 | error | race replay never finished |
 | <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |
+| <a id="pak001"></a>PAK001 | error | the pack is shorter than its header says |
+| <a id="pak002"></a>PAK002 | error | not an .mpak file |
+| <a id="pak003"></a>PAK003 | error | a pack version or flags this build doesn't read |
+| <a id="pak004"></a>PAK004 | error | the pack's CRC-32 doesn't match its bytes |
+| <a id="pak005"></a>PAK005 | error | the pack's table of entries is invalid |
+| <a id="pak006"></a>PAK006 | error | a mesh breaks the mesh invariants |
+| <a id="pak007"></a>PAK007 | error | a texture's pixels don't match its size |
+| <a id="pak008"></a>PAK008 | error | an asset is over its limits |
+| <a id="pak009"></a>PAK009 | error | two assets have the same path hash |
 | <a id="rnd001"></a>RND001 | error | scene singleton given more than once |
 | <a id="rnd002"></a>RND002 | error | mesh larger than the upload limit |
 | <a id="rnd003"></a>RND003 | error | no free resource slot |

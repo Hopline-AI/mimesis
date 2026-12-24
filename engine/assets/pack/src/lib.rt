@@ -1,0 +1,114 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Asset data and the `.mpak` pack (specs/0009-assets-schema.md, "engine/assets"): `MeshData` and `TextureData`, their
+//! blob codecs, the pack writer and reader, and SHA-256 content keys. Everything is fixed point and little-endian,
+//! so the same inputs give the same bytes on every machine.
+
+#![targets("x86_64-linux")]
+
+mod blob;
+mod pack;
+#[cfg(test)]
+mod tests;
+
+use diag::{Diagnostic, Severity};
+
+pub use blob::{decode_mesh, decode_texture, encode_mesh, encode_texture};
+pub use pack::{Entry, Pack, content_key, path_ref, write_pack};
+
+pub const KIND_MESH: u8 = 1;
+pub const KIND_TEXTURE: u8 = 2;
+pub const KIND_SOUND: u8 = 3;
+
+/// The most vertices a mesh entry has, so that every index fits render's `u16` (specs/0007-render-audio.md).
+pub const MAX_VERTICES: usize = 65535;
+
+/// An asset by the FNV-1a 64 of its normalized path, such as `models/bike.glb#mesh/0`.
+#[derive(Clone, Copy)]
+pub struct AssetRef(pub u64);
+
+#[derive(Drop)]
+pub struct MeshData {
+    /// `Fx` raw.
+    pub positions: Vec<[i32; 3]>,
+    /// snorm.
+    pub normals: Vec<[i16; 3]>,
+    /// `Fx` raw.
+    pub uvs: Vec<[i32; 2]>,
+    pub colors: Vec<[u8; 4]>,
+    pub indices: Vec<u32>,
+    pub submeshes: Vec<Submesh>,
+    pub materials: Vec<Material>,
+    pub aabb_min: [i32; 3],
+    pub aabb_max: [i32; 3],
+}
+
+#[derive(Clone, Copy)]
+pub struct Submesh {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub material: u16,
+}
+
+#[derive(Clone, Copy)]
+pub struct Material {
+    pub base_color: [u8; 4],
+    pub texture: Option<AssetRef>,
+    /// Bit 0 alpha-test, bit 1 unlit.
+    pub flags: u16,
+}
+
+/// RGBA8, row-major, top row first.
+#[derive(Drop)]
+pub struct TextureData {
+    pub width: u16,
+    pub height: u16,
+    pub pixels: Vec<u8>,
+}
+
+/// Why bytes are not a pack or a blob, or why data can't be written as one.
+#[derive(Clone, Copy)]
+pub enum AssetErr {
+    /// Shorter than its header, table or names say.
+    Truncated,
+    /// No `MPAK` magic.
+    NotAPack,
+    /// A version other than 1, or flags or reserved bytes that aren't 0.
+    Version,
+    /// The CRC-32 trailer doesn't match.
+    Crc,
+    /// Table entries not sorted by path hash, a blob outside the blob area or not 16-byte aligned, an unknown kind,
+    /// or names that don't end where the trailer starts.
+    Toc,
+    /// A mesh blob or mesh that breaks the mesh invariants.
+    Mesh,
+    /// A texture blob whose pixels aren't width · height · 4 bytes.
+    Texture,
+    /// Over a limit: more than 65,535 vertices, a texture side other than a power of two from 1 to 256, or a size
+    /// too large for its field.
+    Limit,
+    /// Two entries with the same path hash.
+    Duplicate,
+}
+
+/// The error as a PAK diagnostic.
+#[total]
+pub fn diagnostic(e: AssetErr) -> Diagnostic {
+    let (code, message, fix): ([u8; 6], &str, &str) = match e {
+        AssetErr::Truncated => (*b"PAK001", "the pack is shorter than its header says", "rebuild it with mimesis import"),
+        AssetErr::NotAPack => (*b"PAK002", "not an .mpak file", "pass a pack written by mimesis import"),
+        AssetErr::Version => (*b"PAK003", "a pack version or flags this build doesn't read", "rebuild it with this build"),
+        AssetErr::Crc => (*b"PAK004", "the pack's CRC-32 doesn't match its bytes", "rebuild it with mimesis import"),
+        AssetErr::Toc => (*b"PAK005", "the pack's table of entries is invalid", "rebuild it with mimesis import"),
+        AssetErr::Mesh => (*b"PAK006", "a mesh breaks the mesh invariants", "re-export the mesh"),
+        AssetErr::Texture => (*b"PAK007", "a texture's pixels don't match its size", "re-export the texture"),
+        AssetErr::Limit => (*b"PAK008", "an asset is over its limits", "split the mesh, or make each texture side a power of two from 1 to 256"),
+        AssetErr::Duplicate => (*b"PAK009", "two assets have the same path hash", "rename one of them"),
+    };
+    let mut m = String::new();
+    m.push_str(message);
+    let mut f = String::new();
+    f.push_str(fix);
+    Diagnostic { code, severity: Severity::Error, file: String::new(), line: 0, col: 0, message: m, fix: f, edits: Vec::new() }
+}

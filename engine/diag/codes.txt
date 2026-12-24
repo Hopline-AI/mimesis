@@ -11,6 +11,15 @@ CLI002 error unknown flag
 CLI900 error internal fault
 GAM020 error race replay never finished
 GAM021 error unknown track or tuning hash
+PAK001 error the pack is shorter than its header says
+PAK002 error not an .mpak file
+PAK003 error a pack version or flags this build doesn't read
+PAK004 error the pack's CRC-32 doesn't match its bytes
+PAK005 error the pack's table of entries is invalid
+PAK006 error a mesh breaks the mesh invariants
+PAK007 error a texture's pixels don't match its size
+PAK008 error an asset is over its limits
+PAK009 error two assets have the same path hash
 RND001 error scene singleton given more than once
 RND002 error mesh larger than the upload limit
 RND003 error no free resource slot

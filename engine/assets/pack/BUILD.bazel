@@ -1,0 +1,32 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Asset data and the .mpak pack (specs/0009-assets-schema.md, "engine/assets"): MeshData and TextureData, their blob
+# codecs, the pack writer and reader, and SHA-256 content keys.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "asset_pack",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/assets/pack/sha256",
+        "//engine/diag",
+        "//engine/fixed",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":asset_pack",
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":unit",
+        "//engine/assets/pack/sha256:tests",
+    ],
+)

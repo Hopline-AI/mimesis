@@ -1,0 +1,334 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The mesh and texture blobs, little-endian:
+//!
+//! ```text
+//! mesh    : counts of positions, normals, uvs, colors, indices, submeshes, materials (7 × u32)
+//!           aabb_min, aabb_max (6 × i32)
+//!           positions (3 × i32 each), normals (3 × i16), uvs (2 × i32), colors (4 × u8), indices (u32),
+//!           submeshes (first_index u32, index_count u32, material u16, pad u16 = 0),
+//!           materials (base_color 4 × u8, flags u16, has_texture u8, pad u8 = 0, texture u64)
+//! texture : width u16, height u16, pixels (width · height · 4 bytes)
+//! ```
+//!
+//! A blob is exactly as long as its counts say. Decoding checks every invariant of the data, so a decoded mesh can
+//! go to render without further checks, and encoding refuses data that would not decode.
+
+use crate::{AssetErr, AssetRef, MAX_VERTICES, Material, MeshData, Submesh, TextureData};
+
+/// A cursor over bytes. A read past the end gives zeros and sets `short`, so a decoder reads every field and checks
+/// once at the end.
+#[derive(Drop)]
+pub(crate) struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    pub(crate) short: bool,
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    pub(crate) fn new(bytes: &'a [u8], at: usize) -> Reader<'a> {
+        Reader { bytes, at, short: false }
+    }
+
+    #[total]
+    pub(crate) fn byte(&mut self) -> u8 {
+        match self.bytes.get(self.at) {
+            Some(b) => {
+                self.at = self.at.saturating_add(1);
+                *b
+            }
+            None => {
+                self.short = true;
+                0
+            }
+        }
+    }
+
+    #[total]
+    pub(crate) fn u16(&mut self) -> u16 {
+        u16::from_le_bytes([self.byte(), self.byte()])
+    }
+
+    #[total]
+    fn i16(&mut self) -> i16 {
+        i16::from_le_bytes([self.byte(), self.byte()])
+    }
+
+    #[total]
+    pub(crate) fn u32(&mut self) -> u32 {
+        u32::from_le_bytes([self.byte(), self.byte(), self.byte(), self.byte()])
+    }
+
+    #[total]
+    fn i32(&mut self) -> i32 {
+        i32::from_le_bytes([self.byte(), self.byte(), self.byte(), self.byte()])
+    }
+
+    #[total]
+    pub(crate) fn u64(&mut self) -> u64 {
+        let lo = self.u32() as u64;
+        let hi = self.u32() as u64;
+        lo | (hi << 32)
+    }
+}
+
+/// Every index names a vertex.
+#[total]
+fn all_below(xs: &[u32], n: usize) -> bool
+    ensures { result ≡ true → specs.AllBelow n xs.now }
+{
+    for i in 0..xs.len() {
+        if xs[i] as usize >= n {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every submesh's range lies inside the indices, and its material is one of the mesh's.
+#[total]
+fn submeshes_inside(subs: &[Submesh], indices: usize, materials: usize) -> bool
+    ensures { result ≡ true → specs.SubmeshesInside indices materials subs.now }
+{
+    for i in 0..subs.len() {
+        let s = subs[i];
+        if s.first_index as usize + s.index_count as usize > indices || s.material as usize >= materials {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn same_or_empty(k: usize, n: usize) -> bool
+    ensures { result ≡ true → specs.SameOrEmpty k n }
+{
+    k == 0 || k == n
+}
+
+/// Every position lies inside the box.
+#[total]
+fn inside_box(positions: &[[i32; 3]], lo: [i32; 3], hi: [i32; 3]) -> bool {
+    for p in positions {
+        for k in 0..3 {
+            if p[k] < lo[k] || p[k] > hi[k] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the mesh keeps every invariant and limit.
+#[total]
+fn mesh_ok(m: &MeshData) -> bool
+    ensures { result ≡ true → specs.MeshOk m.now }
+{
+    let n = m.positions.len();
+    n <= MAX_VERTICES
+        && same_or_empty(m.normals.len(), n)
+        && same_or_empty(m.uvs.len(), n)
+        && same_or_empty(m.colors.len(), n)
+        && all_below(m.indices.as_slice(), n)
+        && submeshes_inside(m.submeshes.as_slice(), m.indices.len(), m.materials.len())
+}
+
+/// A mesh blob, or `Limit` past the limits, or `Mesh` for data that breaks the invariants or whose box doesn't hold
+/// its positions.
+#[total]
+pub fn encode_mesh(m: &MeshData) -> Result<Vec<u8>, AssetErr> {
+    if m.positions.len() > MAX_VERTICES
+        || m.indices.len() > 4294967295
+        || m.submeshes.len() > 4294967295
+        || m.materials.len() > 4294967295
+    {
+        return Err(AssetErr::Limit);
+    }
+    if !mesh_ok(m) || !inside_box(m.positions.as_slice(), m.aabb_min, m.aabb_max) {
+        return Err(AssetErr::Mesh);
+    }
+    let mut out = Vec::new();
+    let counts = [
+        m.positions.len(),
+        m.normals.len(),
+        m.uvs.len(),
+        m.colors.len(),
+        m.indices.len(),
+        m.submeshes.len(),
+        m.materials.len(),
+    ];
+    for c in counts {
+        let c = if c > 4294967295 { 4294967295 } else { c };
+        out.extend_from_slice(&(c as u32).to_le_bytes());
+    }
+    for v in m.aabb_min {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in m.aabb_max {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for p in m.positions.iter() {
+        for v in *p {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for p in m.normals.iter() {
+        for v in *p {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for p in m.uvs.iter() {
+        for v in *p {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for p in m.colors.iter() {
+        out.extend_from_slice(p);
+    }
+    for i in m.indices.iter() {
+        out.extend_from_slice(&i.to_le_bytes());
+    }
+    for s in m.submeshes.iter() {
+        out.extend_from_slice(&s.first_index.to_le_bytes());
+        out.extend_from_slice(&s.index_count.to_le_bytes());
+        out.extend_from_slice(&s.material.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+    }
+    for mat in m.materials.iter() {
+        out.extend_from_slice(&mat.base_color);
+        out.extend_from_slice(&mat.flags.to_le_bytes());
+        match mat.texture {
+            Some(r) => {
+                out.extend_from_slice(&[1, 0]);
+                out.extend_from_slice(&r.0.to_le_bytes());
+            }
+            None => out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        }
+    }
+    Ok(out)
+}
+
+/// A mesh from its blob: `Mesh` unless the blob is exactly as long as its counts say, its pads are 0 and the mesh
+/// keeps every invariant, `Limit` past the vertex limit.
+#[total]
+pub fn decode_mesh(blob: &[u8]) -> Result<MeshData, AssetErr>
+    ensures { (m : _) → result ≡ Ok m → specs.MeshOk m }
+{
+    let mut r = Reader::new(blob, 0);
+    let n = r.u32() as u64;
+    let nn = r.u32() as u64;
+    let nu = r.u32() as u64;
+    let nc = r.u32() as u64;
+    let ni = r.u32() as u64;
+    let ns = r.u32() as u64;
+    let nm = r.u32() as u64;
+    if n > MAX_VERTICES as u64 {
+        return Err(AssetErr::Limit);
+    }
+    if 52 + 12 * n + 6 * nn + 8 * nu + 4 * nc + 4 * ni + 12 * ns + 16 * nm != blob.len() as u64 {
+        return Err(AssetErr::Mesh);
+    }
+    let aabb_min = [r.i32(), r.i32(), r.i32()];
+    let aabb_max = [r.i32(), r.i32(), r.i32()];
+    let mut positions: Vec<[i32; 3]> = Vec::new();
+    for _ in 0..n {
+        positions.push([r.i32(), r.i32(), r.i32()]);
+    }
+    let mut normals: Vec<[i16; 3]> = Vec::new();
+    for _ in 0..nn {
+        normals.push([r.i16(), r.i16(), r.i16()]);
+    }
+    let mut uvs: Vec<[i32; 2]> = Vec::new();
+    for _ in 0..nu {
+        uvs.push([r.i32(), r.i32()]);
+    }
+    let mut colors: Vec<[u8; 4]> = Vec::new();
+    for _ in 0..nc {
+        colors.push([r.byte(), r.byte(), r.byte(), r.byte()]);
+    }
+    let mut indices: Vec<u32> = Vec::new();
+    for _ in 0..ni {
+        indices.push(r.u32());
+    }
+    let mut pads_zero = true;
+    let mut submeshes: Vec<Submesh> = Vec::new();
+    for _ in 0..ns {
+        let first_index = r.u32();
+        let index_count = r.u32();
+        let material = r.u16();
+        pads_zero = pads_zero && r.u16() == 0;
+        submeshes.push(Submesh { first_index, index_count, material });
+    }
+    let mut materials: Vec<Material> = Vec::new();
+    for _ in 0..nm {
+        let base_color = [r.byte(), r.byte(), r.byte(), r.byte()];
+        let flags = r.u16();
+        let has = r.byte();
+        pads_zero = pads_zero && r.byte() == 0;
+        let key = r.u64();
+        let texture = if has == 1 {
+            Some(AssetRef(key))
+        } else {
+            pads_zero = pads_zero && has == 0 && key == 0;
+            None
+        };
+        materials.push(Material { base_color, texture, flags });
+    }
+    let m = MeshData { positions, normals, uvs, colors, indices, submeshes, materials, aabb_min, aabb_max };
+    if r.short || !pads_zero || !mesh_ok(&m) || !inside_box(m.positions.as_slice(), m.aabb_min, m.aabb_max) {
+        return Err(AssetErr::Mesh);
+    }
+    Ok(m)
+}
+
+/// Whether `v` is a power of two from 1 to 256.
+#[total]
+fn is_side(v: u16) -> bool {
+    v == 1 || v == 2 || v == 4 || v == 8 || v == 16 || v == 32 || v == 64 || v == 128 || v == 256
+}
+
+/// A texture blob, or `Limit` for a side that isn't a power of two from 1 to 256, or `Texture` for pixels that
+/// aren't width · height · 4 bytes.
+#[total]
+pub fn encode_texture(t: &TextureData) -> Result<Vec<u8>, AssetErr> {
+    if !is_side(t.width) || !is_side(t.height) {
+        return Err(AssetErr::Limit);
+    }
+    if t.pixels.len() != t.width as usize * t.height as usize * 4 {
+        return Err(AssetErr::Texture);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&t.width.to_le_bytes());
+    out.extend_from_slice(&t.height.to_le_bytes());
+    out.extend_from_slice(t.pixels.as_slice());
+    Ok(out)
+}
+
+/// A texture from its blob, under the same rules as `encode_texture`.
+#[total]
+pub fn decode_texture(blob: &[u8]) -> Result<TextureData, AssetErr>
+    ensures { (t : _) → result ≡ Ok t → length t.pixels ≡ t.width * t.height * 4 }
+{
+    let mut r = Reader::new(blob, 0);
+    let width = r.u16();
+    let height = r.u16();
+    if r.short {
+        return Err(AssetErr::Texture);
+    }
+    if !is_side(width) || !is_side(height) {
+        return Err(AssetErr::Limit);
+    }
+    let size = width as usize * height as usize * 4;
+    let rest = match blob.get(4..) {
+        Some(rest) => rest,
+        None => return Err(AssetErr::Texture),
+    };
+    if rest.len() != size {
+        return Err(AssetErr::Texture);
+    }
+    let mut pixels = Vec::new();
+    pixels.extend_from_slice(rest);
+    Ok(TextureData { width, height, pixels })
+}

@@ -1,0 +1,19 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# FIPS 180-4 SHA-256, vendored from apenugon/rattle-seeds sha256/ (Apache-2.0), for asset content keys
+# (specs/0009-assets-schema.md, "engine/assets").
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "sha256",
+    visibility = ["//engine/assets:__subpackages__"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":sha256",
+)

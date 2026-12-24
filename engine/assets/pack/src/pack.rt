@@ -1,0 +1,305 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The `.mpak` pack, little-endian (specs/0009-assets-schema.md, "Pack format"):
+//!
+//! ```text
+//! header 32 B : magic "MPAK" | version u16 = 1 | flags u16 = 0 | entry_count u32 | toc_offset u64 | names_offset u64
+//!               | reserved u32 = 0
+//! blobs       : each starts 16-byte aligned, zero padding between
+//! toc         : entry_count × 40 B, sorted by path_hash ascending, unique:
+//!               path_hash u64 | content_key [u8; 16] | kind u8 | pad [u8; 3] | offset u64 | len u32
+//! names       : entry_count × (len u16, UTF-8 path), in toc order
+//! trailer     : crc32 u32 of every preceding byte
+//! ```
+//!
+//! The writer puts the blobs in toc order and the toc at the first 16-byte boundary after them, so the same entries in
+//! any order give the same bytes.
+
+use crate::blob::Reader;
+use crate::{AssetErr, AssetRef, KIND_MESH, KIND_SOUND, KIND_TEXTURE};
+
+const HEADER: usize = 32;
+const TOC_ENTRY: usize = 40;
+
+/// One asset to write.
+#[derive(Drop)]
+pub struct Entry {
+    /// The normalized path, such as `models/bike.glb#mesh/0`; its hash is the entry's `AssetRef`.
+    pub path: String,
+    pub kind: u8,
+    pub content_key: [u8; 16],
+    pub blob: Vec<u8>,
+}
+
+/// The `AssetRef` of a normalized path: its FNV-1a 64.
+#[total]
+pub fn path_ref(path: &str) -> AssetRef {
+    let mut h = fixed::Hasher::new();
+    h.write_bytes(path.as_bytes());
+    AssetRef(h.finish())
+}
+
+/// The first 16 bytes of SHA-256 over `importer_version` (little-endian), `kind` and each input in turn: the source
+/// file, then every dependency in path order.
+#[total]
+pub fn content_key(importer_version: u32, kind: u8, inputs: &[Vec<u8>]) -> [u8; 16] {
+    let mut h = sha256::Sha256::new();
+    h.update(&importer_version.to_le_bytes());
+    h.update(&[kind]);
+    for input in inputs {
+        h.update(input.as_slice());
+    }
+    let d = h.finalize();
+    let mut key = [0u8; 16];
+    for i in 0..16 {
+        key[i] = d[i];
+    }
+    key
+}
+
+#[total]
+fn known_kind(kind: u8) -> bool {
+    kind == KIND_MESH || kind == KIND_TEXTURE || kind == KIND_SOUND
+}
+
+#[total]
+fn pad_to_16(out: &mut Vec<u8>) {
+    for _ in 0..(16 - out.len() % 16) % 16 {
+        out.push(0);
+    }
+}
+
+/// The pack of `entries`, sorted by path hash: `Duplicate` when two paths hash alike, `Toc` for an unknown kind,
+/// `Limit` for a path over 65,535 bytes, a blob over 4 GiB or more than 2^32 - 1 entries.
+#[total]
+pub fn write_pack(entries: &[Entry]) -> Result<Vec<u8>, AssetErr> {
+    let n = entries.len();
+    if n > 4294967295 {
+        return Err(AssetErr::Limit);
+    }
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let e = &entries[i];
+        if !known_kind(e.kind) {
+            return Err(AssetErr::Toc);
+        }
+        if e.path.len() > 65535 || e.blob.len() > 4294967295 {
+            return Err(AssetErr::Limit);
+        }
+        hashes.push(path_ref(e.path.as_str()).0);
+        order.push(i);
+    }
+    // Insertion sort of `order` by hash: packs hold hundreds of entries, not millions.
+    for i in 1..order.len() {
+        for k in 0..i {
+            let j = i - k;
+            let (Some(&a), Some(&b)) = (order.get(j - 1), order.get(j)) else {
+                break;
+            };
+            let (Some(&ha), Some(&hb)) = (hashes.get(a), hashes.get(b)) else {
+                break;
+            };
+            if ha <= hb {
+                break;
+            }
+            order.swap(j - 1, j);
+        }
+    }
+    for i in 1..order.len() {
+        if hashes.get(order[i - 1]) == hashes.get(order[i]) {
+            return Err(AssetErr::Duplicate);
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&[0u8; HEADER]);
+    let mut offsets: Vec<u64> = Vec::new();
+    for &i in order.iter() {
+        let Some(e) = entries.get(i) else {
+            return Err(AssetErr::Toc);
+        };
+        offsets.push(out.len() as u64);
+        out.extend_from_slice(e.blob.as_slice());
+        pad_to_16(&mut out);
+    }
+    let toc_offset = out.len() as u64;
+    for slot in 0..order.len() {
+        let (Some(&i), Some(&off)) = (order.get(slot), offsets.get(slot)) else {
+            return Err(AssetErr::Toc);
+        };
+        let (Some(e), Some(&h)) = (entries.get(i), hashes.get(i)) else {
+            return Err(AssetErr::Toc);
+        };
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&e.content_key);
+        out.extend_from_slice(&[e.kind, 0, 0, 0]);
+        out.extend_from_slice(&off.to_le_bytes());
+        let size = if e.blob.len() > 4294967295 { 4294967295 } else { e.blob.len() };
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+    }
+    let names_offset = out.len() as u64;
+    for &i in order.iter() {
+        let Some(e) = entries.get(i) else {
+            return Err(AssetErr::Toc);
+        };
+        let size = if e.path.len() > 65535 { 65535 } else { e.path.len() };
+        out.extend_from_slice(&(size as u16).to_le_bytes());
+        out.extend_from_slice(e.path.as_bytes());
+    }
+    let mut header: Vec<u8> = Vec::new();
+    header.extend_from_slice(b"MPAK");
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.extend_from_slice(&(n as u32).to_le_bytes());
+    header.extend_from_slice(&toc_offset.to_le_bytes());
+    header.extend_from_slice(&names_offset.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    for i in 0..HEADER {
+        if let (Some(dst), Some(&src)) = (out.get_mut(i), header.get(i)) {
+            *dst = src;
+        }
+    }
+    let crc = fixed::crc32(out.as_slice());
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+/// An opened pack: its bytes, checked once by `open`.
+#[derive(Drop)]
+pub struct Pack {
+    bytes: Vec<u8>,
+    count: usize,
+    toc: usize,
+}
+
+impl Pack {
+    /// Checks the header, the names' extent, the CRC, then that the toc is sorted, unique, of known kinds and that every
+    /// blob lies 16-byte aligned between the header and the toc.
+    #[total]
+    pub fn open(bytes: Vec<u8>) -> Result<Pack, AssetErr> {
+        let len = bytes.len();
+        if len < HEADER + 4 {
+            return Err(AssetErr::Truncated);
+        }
+        let body = len - 4;
+        let mut r = Reader::new(bytes.as_slice(), 0);
+        let magic = [r.byte(), r.byte(), r.byte(), r.byte()];
+        if magic != *b"MPAK" {
+            return Err(AssetErr::NotAPack);
+        }
+        let version = r.u16();
+        let flags = r.u16();
+        let count = r.u32() as u64;
+        let toc = r.u64();
+        let names = r.u64();
+        let reserved = r.u32();
+        if version != 1 || flags != 0 || reserved != 0 {
+            return Err(AssetErr::Version);
+        }
+        if toc < HEADER as u64 || toc > body as u64 || names != toc + TOC_ENTRY as u64 * count || names > body as u64 {
+            return Err(AssetErr::Truncated);
+        }
+        // The names end exactly where the trailer starts; walking them first makes a cut pack `Truncated`, not `Crc`.
+        let mut n = Reader::new(bytes.as_slice(), names as usize);
+        let mut end = names;
+        for _ in 0..count {
+            let l = n.u16() as u64;
+            end = end.saturating_add(2).saturating_add(l);
+            if end > body as u64 {
+                return Err(AssetErr::Truncated);
+            }
+            for _ in 0..l {
+                n.byte();
+            }
+        }
+        if n.short || end != body as u64 {
+            return Err(AssetErr::Toc);
+        }
+        let (Some(covered), Some(trailer)) = (bytes.get(..body), bytes.get(body..)) else {
+            return Err(AssetErr::Truncated);
+        };
+        let mut t = Reader::new(trailer, 0);
+        if fixed::crc32(covered) != t.u32() {
+            return Err(AssetErr::Crc);
+        }
+        let mut e = Reader::new(bytes.as_slice(), toc as usize);
+        let mut last: u64 = 0;
+        for i in 0..count {
+            let hash = e.u64();
+            for _ in 0..16 {
+                e.byte();
+            }
+            let kind = e.byte();
+            let pad = [e.byte(), e.byte(), e.byte()];
+            let off = e.u64();
+            let size = e.u32() as u64;
+            if (i > 0 && hash <= last)
+                || !known_kind(kind)
+                || pad != [0, 0, 0]
+                || off < HEADER as u64
+                || off % 16 != 0
+                || off > toc
+                || size > toc - off
+            {
+                return Err(AssetErr::Toc);
+            }
+            last = hash;
+        }
+        if e.short {
+            return Err(AssetErr::Toc);
+        }
+        Ok(Pack { bytes, count: count as usize, toc: toc as usize })
+    }
+
+    /// How many entries the pack holds.
+    #[total]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// The path hash of toc entry `i`.
+    #[total]
+    fn hash_at(&self, i: usize) -> u64 {
+        let mut r = Reader::new(self.bytes.as_slice(), self.toc.saturating_add(i.saturating_mul(TOC_ENTRY)));
+        r.u64()
+    }
+
+    /// The kind and blob of `r`, by binary search over the toc.
+    #[total]
+    pub fn get(&self, r: AssetRef) -> Option<(u8, &[u8])> {
+        let mut lo: usize = 0;
+        let mut hi: usize = self.count;
+        // 64 halvings cover any count that fits a `usize`.
+        for _ in 0..64 {
+            if lo >= hi {
+                return None;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let h = self.hash_at(mid);
+            if h == r.0 {
+                let mut e = Reader::new(self.bytes.as_slice(), self.toc.saturating_add(mid.saturating_mul(TOC_ENTRY)).saturating_add(24));
+                let kind = e.byte();
+                e.byte();
+                e.byte();
+                e.byte();
+                let off = e.u64();
+                let size = e.u32() as u64;
+                if e.short || off > usize::MAX as u64 || size > (usize::MAX as u64) - off {
+                    return None;
+                }
+                return match self.bytes.get(off as usize..(off + size) as usize) {
+                    Some(blob) => Some((kind, blob)),
+                    None => None,
+                };
+            }
+            if h < r.0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        None
+    }
+}
