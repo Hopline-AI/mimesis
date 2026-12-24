@@ -1,0 +1,25 @@
+mimesis-scene 1
+capacity entities 16
+capacity Camera 1
+entity player
+  Transform pos=(0,0,-5)
+  Name text="player"
+  Velocity linear=(0,0,1)
+  MeshRenderer mesh=asset:"#0a6e262db6e2c52b" tint=65280
+entity e1 parent player
+  Transform pos=(0,1,0)
+entity e2 parent player
+  Transform pos=(0,0.3,0.9)
+  MeshRenderer mesh=asset:"#04a5031745d0b851"
+entity e3
+  Transform pos=(2,0,-5)
+  Velocity linear=(0,0,1)
+  MeshRenderer mesh=asset:"#0a6e262db6e2c52b" tint=255
+entity e4 parent e3
+  Transform pos=(0,1,0)
+entity e5 parent e3
+  Transform pos=(0,0.3,0.9)
+  MeshRenderer mesh=asset:"#04a5031745d0b851"
+entity e6 parent player
+  Transform pos=(0,2.5,6)
+  Camera fov=70deg

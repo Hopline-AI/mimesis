@@ -1,0 +1,252 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::load::resolve;
+use crate::*;
+use components::{AssetRef, GlobalTransform, MeshRenderer, Name, Parent, Str32, Transform};
+use diag::Diagnostic;
+use ecs::{Entity, SparseSet};
+use fixed::{Fx, Hasher, Vec3};
+use std::vec::Vec;
+use world::{Capacities, Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+fn v3(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: Fx { raw: x }, y: Fx { raw: y }, z: Fx { raw: z } }
+}
+
+/// The asset that `asset:"<path>"` names.
+fn asset(path: &[u8]) -> AssetRef {
+    let mut h = Hasher::new();
+    h.write_bytes(path);
+    AssetRef(h.finish())
+}
+
+fn ent(index: u32) -> Entity {
+    Entity { index, generation: 0 }
+}
+
+const BIKE: &[u8] = b"mimesis-scene 1
+entity bike
+  Transform pos=(0,0,0)
+  MeshRenderer mesh=asset:\"models/bike.glb\" tint=255
+entity rider parent bike
+  Transform pos=(0,1,0)
+entity front parent bike from \"wheel.scene\"
+  Transform pos=(0,0.5,1)
+";
+
+const WHEEL: &[u8] = b"mimesis-scene 1
+entity wheel
+  Transform pos=(0,0.25,0.5) scale=2
+  MeshRenderer mesh=asset:\"models/wheel.glb\"
+";
+
+fn prefabs() -> FileMap {
+    let mut files = FileMap::new();
+    files.insert(b"prefabs/bike.scene", BIKE);
+    files.insert(b"prefabs/wheel.scene", WHEEL);
+    files
+}
+
+/// The scene `text` at `scenes/test.scene`, loaded with the prefabs.
+fn loaded(text: &[u8]) -> Result<World, Vec<Diagnostic>> {
+    load(b"scenes/test.scene", text, &prefabs())
+}
+
+/// The first diagnostic's code, file and line.
+fn first(r: Result<World, Vec<Diagnostic>>) -> ([u8; 6], Vec<u8>, u32) {
+    match r {
+        Ok(_) => (*b"loaded", Vec::new(), 0),
+        Err(ds) => match ds.first() {
+            Some(d) => (d.code, d.file.as_bytes().to_vec(), d.line),
+            None => (*b"no dia", Vec::new(), 0),
+        },
+    }
+}
+
+#[test]
+fn a_prefab_instance_takes_its_overrides_field_by_field() {
+    let w = loaded(
+        b"mimesis-scene 1
+entity player from \"../prefabs/bike.scene\"
+  Transform pos=(0,0,-5)
+  MeshRenderer tint=65280
+entity cam parent player
+  Transform pos=(0,2,6)
+",
+    )
+    .unwrap();
+    // In file order: player, player/rider, player/front (a nested prefab), cam.
+    assert!(w.entities.alive_count() == 4 && w.entities.capacity() == 4);
+    let player = *w.transform.get(ent(0)).unwrap();
+    assert!(player.pos == v3(0, 0, -327680) && player.scale == Fx { raw: 65536 });
+    let mesh = *w.mesh_renderer.get(ent(0)).unwrap();
+    assert!(mesh.mesh == asset(b"models/bike.glb") && mesh.tint == 65280 && mesh.material == 0);
+    assert!(w.parent.get(ent(0)).is_none());
+    assert!(*w.parent.get(ent(1)).unwrap() == Parent { entity: ent(0) });
+    assert!(*w.parent.get(ent(2)).unwrap() == Parent { entity: ent(0) });
+    assert!(*w.parent.get(ent(3)).unwrap() == Parent { entity: ent(0) });
+    // The nested wheel keeps its scale and mesh, and takes the bike prefab's position for it.
+    let front = *w.transform.get(ent(2)).unwrap();
+    assert!(front.pos == v3(0, 32768, 65536) && front.scale == Fx { raw: 131072 });
+    assert!(w.mesh_renderer.get(ent(2)).unwrap().mesh == asset(b"models/wheel.glb"));
+    // GlobalTransforms are computed: the rider sits 1 m above the player, 5 m back.
+    let rider: GlobalTransform = *w.global_transform.get(ent(1)).unwrap();
+    assert!(rider.pos == v3(0, 65536, -327680));
+}
+
+#[test]
+fn a_problem_is_reported_in_the_file_and_at_the_line_it_is_on() {
+    let mut files = prefabs();
+    files.insert(b"prefabs/bad.scene", b"mimesis-scene 1\nentity thing\n  Transform tilt=1\n");
+    let r = load(b"scenes/test.scene", b"mimesis-scene 1\nentity a from \"../prefabs/bad.scene\"\n", &files);
+    assert!(first(r) == (*b"SCN010", b"prefabs/bad.scene".to_vec(), 3));
+    // An override's own problem is the scene's.
+    let r = loaded(b"mimesis-scene 1\n\nentity a from \"../prefabs/bike.scene\"\n  Transform scale=99\n");
+    assert!(first(r) == (*b"SCN007", b"scenes/test.scene".to_vec(), 4));
+    // A prefab line's problem isn't blamed on the override merged with it as well.
+    let r = load(
+        b"scenes/test.scene",
+        b"mimesis-scene 1\nentity a from \"../prefabs/bad.scene\"\n  Transform pos=(1,0,0)\n",
+        &files,
+    );
+    let count = match r {
+        Ok(_) => 0,
+        Err(ds) => ds.len(),
+    };
+    assert!(count == 1);
+    // A syntax error in a prefab names the prefab.
+    files.insert(b"prefabs/broken.scene", b"mimesis-scene 1\nentity Thing\n");
+    let r = load(b"scenes/test.scene", b"mimesis-scene 1\nentity a from \"../prefabs/broken.scene\"\n", &files);
+    assert!(first(r) == (*b"SCN001", b"prefabs/broken.scene".to_vec(), 2));
+}
+
+#[test]
+fn prefab_paths_are_relative_to_their_file_and_stay_inside_the_game() {
+    assert!(resolve(b"scenes/", b"../prefabs/a.scene") == Some(b"prefabs/a.scene".to_vec()));
+    assert!(resolve(b"", b"./a/./b//c.scene") == Some(b"a/b/c.scene".to_vec()));
+    assert!(resolve(b"a/b/", b"..\\c.scene") == Some(b"a/c.scene".to_vec()));
+    assert!(resolve(b"a/", b"b/../../c.scene") == Some(b"c.scene".to_vec()));
+    assert!(resolve(b"a/", b"../../c.scene").is_none());
+    assert!(resolve(b"", b"../c.scene").is_none());
+    assert!(resolve(b"a/", b"/etc/c.scene").is_none());
+    assert!(resolve(b"a/", b"\\c.scene").is_none());
+    // The scene's own directory counts: a prefab beside the scene is found there.
+    let mut files = prefabs();
+    files.insert(b"scenes/local.scene", b"mimesis-scene 1\nentity thing\n  Transform pos=(1,0,0)\n");
+    let w = load(b"scenes/test.scene", b"mimesis-scene 1\nentity a from \"local.scene\"\n", &files).unwrap();
+    assert!(w.transform.get(ent(0)).unwrap().pos == v3(65536, 0, 0));
+}
+
+#[test]
+fn capacities_come_from_the_scene_or_its_entity_count() {
+    let w = loaded(b"mimesis-scene 1\nentity a\nentity b\n").unwrap();
+    assert!(w.entities.capacity() == 2 && w.camera.capacity() == 2);
+    let w = loaded(b"mimesis-scene 1\ncapacity entities 100\ncapacity Camera 1\nentity a\n").unwrap();
+    assert!(w.entities.capacity() == 100 && w.camera.capacity() == 1 && w.transform.capacity() == 100);
+    let w = loaded(b"mimesis-scene 1\n").unwrap();
+    assert!(w.entities.capacity() == 0);
+    // One more than the renderer can sort is refused before anything is allocated.
+    assert!(first(loaded(b"mimesis-scene 1\ncapacity entities 16777216\n")).0 == *b"ECS003");
+}
+
+/// A world with `n` entities, all alive.
+fn spawned(n: u32) -> World {
+    let mut w = World::new(&Capacities::new(n)).unwrap();
+    spawn_n(&mut w, n);
+    w
+}
+
+fn spawn_n(w: &mut World, n: u32) {
+    if n > 0 {
+        w.entities.spawn().unwrap();
+        spawn_n(w, n - 1);
+    }
+}
+
+/// Inserts `v` if it is in range, as `load` does.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+fn named(text: &[u8]) -> Name {
+    let mut s = Str32::EMPTY;
+    let mut i: usize = 0;
+    while i < text.len() && i < 31 {
+        s.bytes[i] = text[i];
+        i += 1;
+    }
+    s.len = if text.len() <= 31 { text.len() as u8 } else { 31 };
+    Name { text: s }
+}
+
+#[test]
+fn save_labels_entities_by_their_names_when_it_can() {
+    let mut w = spawned(5);
+    put(&mut w.name, ent(0), named(b"lamp"));
+    put(&mut w.name, ent(1), named(b"lamp"));
+    put(&mut w.name, ent(2), named(b"Lamp Two"));
+    put(&mut w.name, ent(3), named(b"e0"));
+    put(&mut w.parent, ent(4), Parent { entity: ent(0) });
+    let text = save(&w);
+    let want: &[u8] = b"mimesis-scene 1
+capacity entities 5
+entity lamp
+  Name text=\"lamp\"
+entity e1
+  Name text=\"lamp\"
+entity e2
+  Name text=\"Lamp Two\"
+entity e3
+  Name text=\"e0\"
+entity e4 parent lamp
+";
+    assert!(text == want.to_vec());
+}
+
+#[test]
+fn save_writes_a_parent_before_its_child_and_drops_links_it_cannot_write() {
+    let mut w = spawned(6);
+    // 0's parent is 2, whose parent is 3: 3, 2 and 0 go first, then 1.
+    put(&mut w.parent, ent(0), Parent { entity: ent(2) });
+    put(&mut w.parent, ent(2), Parent { entity: ent(3) });
+    // 4 and 5 are each other's parent, which set_parent refuses but a raw insert allows: one link is dropped.
+    put(&mut w.parent, ent(4), Parent { entity: ent(5) });
+    put(&mut w.parent, ent(5), Parent { entity: ent(4) });
+    put(&mut w.transform, ent(1), Transform::default());
+    let text = save(&w);
+    let want: &[u8] = b"mimesis-scene 1
+capacity entities 6
+entity e3
+entity e2 parent e3
+entity e0 parent e2
+entity e1
+  Transform
+entity e5
+entity e4 parent e5
+";
+    assert!(text == want.to_vec());
+    let back = load(b"x.scene", &text, &FileMap::new()).unwrap();
+    assert!(back.entities.alive_count() == 6);
+    // In the loaded world, e2 (now slot 1) is under e3 (slot 0).
+    assert!(*back.parent.get(ent(1)).unwrap() == Parent { entity: ent(0) });
+    // Dead slots are left out, and a world with them still saves and loads.
+    assert!(w.despawn(ent(3)));
+    let back = load(b"x.scene", &save(&w), &FileMap::new()).unwrap();
+    assert!(back.entities.alive_count() == 5 && back.entities.capacity() == 6);
+}
+
+#[test]
+fn despawn_recursive_works_on_a_world() {
+    let mut w = loaded(b"mimesis-scene 1\nentity a from \"../prefabs/bike.scene\"\nentity b\n").unwrap();
+    let mut h = Hierarchy::with_capacity(w.entities.capacity()).unwrap();
+    assert!(despawn_recursive(&mut h, &mut w, ent(0)) == 3);
+    assert!(w.entities.alive_count() == 1 && w.transform.get(ent(1)).is_none());
+}

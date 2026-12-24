@@ -1,8 +1,8 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# Scenes (specs/0005-ecs-scene.md, "engine/scene"): the transform hierarchy, and the text format's generic part,
-# re-exported from engine/scene/doc.
+# Scenes (specs/0005-ecs-scene.md, "engine/scene"): load and save between scene files and a World, prefabs included;
+# the transform hierarchy; and the text format's generic part, re-exported from engine/scene/doc.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -12,10 +12,13 @@ rattle_library(
     visibility = ["//visibility:public"],
     deps = [
         "//engine/components",
+        "//engine/diag",
         "//engine/ecs",
         "//engine/fixed",
         "//engine/fixed/geom:fixed_geom",
         "//engine/scene/doc:scene_doc",
+        "//engine/textio",
+        "//engine/world",
         "@rattle//library/std",
     ],
 )
@@ -28,7 +31,7 @@ rattle_test(
 
 # scenecheck prints a file's canonical text or its diagnostics: every file in testdata/good/ must give its
 # testdata/canonical/ twin, which must read back as itself, and every file in testdata/bad/ must fail with the code
-# its name starts with.
+# its name starts with. The same goes for scenes loaded into a world, in testdata/load/.
 sh_test(
     name = "fixtures",
     size = "small",
@@ -55,7 +58,14 @@ test_suite(
     tests = [
         ":fixtures",
         ":unit",
+        ":roundtrip",
         "//engine/scene/doc:unit",
         "//engine/scene/tests/no_alloc:tests",
     ],
+)
+
+# For 500 random worlds, load(save(w)) has w's state hash and save is canonical.
+test_suite(
+    name = "roundtrip",
+    tests = ["//engine/scene/tests/roundtrip"],
 )

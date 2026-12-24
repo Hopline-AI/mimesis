@@ -1,15 +1,31 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Scenes (specs/0005-ecs-scene.md, "engine/scene"): the transform hierarchy (`set_parent`, `despawn_recursive` and
-//! `propagate`), and the text format's generic part (`read`, `write` and `SceneDoc`), re-exported from
-//! engine/scene/doc.
+//! Scenes (specs/0005-ecs-scene.md, "engine/scene"): `load` and `save` between scene files and a `World`, prefabs
+//! included; the transform hierarchy (`set_parent`, `despawn_recursive` and `propagate`); and the text format's
+//! generic part (`read`, `write` and `SceneDoc`), re-exported from engine/scene/doc.
 
 #![targets("x86_64-linux")]
 
 mod hierarchy;
 #[cfg(test)]
 mod hierarchy_tests;
+mod load;
+#[cfg(test)]
+mod load_tests;
+mod save;
 
 pub use scene_doc::{Capacity, CompLine, EntityDoc, Field, NAME_MAX, RawValue, SceneDoc, read, write};
 pub use hierarchy::{Hierarchy, MAX_DEPTH, SceneErr, Tree, compose, despawn_recursive, propagate, set_parent};
+pub use load::{ENTITY_CAP_MAX, FileMap, Files, PREFAB_DEPTH, load};
+pub use save::save;
+
+impl Tree for world::World {
+    fn parents(&self) -> &ecs::SparseSet<components::Parent> {
+        &self.parent
+    }
+
+    fn despawn(&mut self, e: ecs::Entity) -> bool {
+        world::World::despawn(self, e)
+    }
+}

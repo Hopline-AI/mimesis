@@ -12,6 +12,7 @@ use ecs::{EcsError, Entities, Entity, Events, SparseSet};
 use fixed::WordHasher;
 use scene_doc::{CompLine, LineProblem, line_problem};
 use std::vec::Vec;
+use textio::write_int;
 
 ghost { from Rattle.ecs.specs use All };
 
@@ -154,6 +155,18 @@ pub fn put_line<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T, line: &CompL
             &[b"the entity is past the world's capacity"],
             &[b"raise it with a `capacity entities <n>` line at the top of the scene"],
         )),
+    }
+}
+
+/// `capacity <name> <cap>` unless `cap` is `default`.
+#[total]
+pub fn capacity_line(out: &mut Vec<u8>, name: &[u8], cap: u32, default: u32) {
+    if cap != default {
+        out.extend_from_slice(b"capacity ");
+        out.extend_from_slice(name);
+        out.push(b' ');
+        write_int(out, cap as i64);
+        out.push(b'\n');
     }
 }
 

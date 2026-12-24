@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 108] = [
+pub static CODES: [Entry; 117] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -27,6 +27,8 @@ pub static CODES: [Entry; 108] = [
     Entry { code: *b"CLI900", severity: Some(Severity::Error), meaning: "internal fault" },
     Entry { code: *b"ECS001", severity: Some(Severity::Error), meaning: "component set full" },
     Entry { code: *b"ECS002", severity: Some(Severity::Error), meaning: "entity beyond the world's capacity" },
+    Entry { code: *b"ECS003", severity: Some(Severity::Error), meaning: "entity capacity over 16,777,215" },
+    Entry { code: *b"ECS004", severity: Some(Severity::Error), meaning: "world too large to allocate" },
     Entry { code: *b"GAM020", severity: Some(Severity::Error), meaning: "race replay never finished" },
     Entry { code: *b"GAM021", severity: Some(Severity::Error), meaning: "unknown track or tuning hash" },
     Entry { code: *b"INP001", severity: Some(Severity::Error), meaning: "input map header is not mimesis-input 1" },
@@ -92,6 +94,13 @@ pub static CODES: [Entry; 108] = [
     Entry { code: *b"SCN011", severity: Some(Severity::Error), meaning: "value of the wrong kind for its field" },
     Entry { code: *b"SCN012", severity: Some(Severity::Error), meaning: "required field missing" },
     Entry { code: *b"SCN013", severity: Some(Severity::Error), meaning: "component not held in scene files" },
+    Entry { code: *b"SCN014", severity: Some(Severity::Error), meaning: "prefab file not found" },
+    Entry { code: *b"SCN015", severity: Some(Severity::Error), meaning: "prefab includes itself" },
+    Entry { code: *b"SCN016", severity: Some(Severity::Error), meaning: "prefabs nested more than 4 deep" },
+    Entry { code: *b"SCN017", severity: Some(Severity::Error), meaning: "prefab path outside the game directory" },
+    Entry { code: *b"SCN018", severity: Some(Severity::Error), meaning: "prefab without an entity" },
+    Entry { code: *b"SCN019", severity: Some(Severity::Error), meaning: "capacity line in a prefab" },
+    Entry { code: *b"SCN020", severity: Some(Severity::Error), meaning: "parent chain more than 16 deep" },
     Entry { code: *b"STY001", severity: Some(Severity::Error), meaning: "unknown preset key" },
     Entry { code: *b"STY010", severity: Some(Severity::Error), meaning: "golden image differs" },
     Entry { code: *b"STY011", severity: Some(Severity::Error), meaning: "renderer driver differs from the golden" },

@@ -1,0 +1,10 @@
+mimesis-scene 1
+# A bike with its rider, and a front wheel from another prefab.
+entity bike
+  Transform pos=(0,0,0)
+  MeshRenderer mesh=asset:"models/bike.glb#mesh/0" tint=255
+  Velocity linear=(0,0,1)
+entity rider parent bike
+  Transform pos=(0,1,0)
+entity front parent bike from "wheel.scene"
+  Transform pos=(0,0.3,0.9)

@@ -1,0 +1,25 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{hash, random_world};
+use fixed::Rng;
+use scene::{FileMap, load, save};
+
+#[test]
+fn load_of_save_is_the_same_world_and_save_is_canonical_for_500_random_worlds() {
+    let mut rng = Rng::from_seed(82);
+    let mut k: u32 = 0;
+    let mut entities: u32 = 0;
+    while k < 500 {
+        let w = random_world(&mut rng);
+        let text = save(&w);
+        let back = load(b"random.scene", &text, &FileMap::new()).unwrap();
+        assert!(hash(&back) == hash(&w));
+        assert!(save(&back) == text);
+        assert!(back.entities.alive_count() == w.entities.alive_count());
+        entities = entities.saturating_add(w.entities.alive_count());
+        k += 1;
+    }
+    // The worlds weren't all empty.
+    assert!(entities > 5000);
+}

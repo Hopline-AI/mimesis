@@ -1,0 +1,27 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The scene text round trip (specs/0005-ecs-scene.md, "Verification"): for 500 random worlds, load(save(w)) has the
+# same state as w, and save is canonical. `bazel test //engine/scene:roundtrip` runs it.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "roundtrip_lib",
+    deps = [
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "//engine/scene",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "roundtrip",
+    size = "small",
+    crate = ":roundtrip_lib",
+    visibility = ["//engine/scene:__pkg__"],
+)

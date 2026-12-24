@@ -1,0 +1,560 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `load` turns a scene file into a `World` (specs/0005-ecs-scene.md, "engine/scene"). It expands prefabs, gives the
+//! entities slots in file order, links each to its parent, sets each component through the generated `apply_comp`,
+//! and computes every `GlobalTransform`.
+//!
+//! Entity names only label entities inside a file: they name parents and prefab entities, and a world doesn't keep
+//! them. A `Name` component is set by its own line, like any other.
+
+use crate::hierarchy::{Hierarchy, MAX_DEPTH, propagate};
+use components::Parent;
+use diag::Diagnostic;
+use ecs::{Entity, SparseSet};
+use scene_doc::{CompLine, EntityDoc, LineProblem, NAME_MAX, line_problem, read};
+use std::string::String;
+use std::vec::Vec;
+use world::{Capacities, Stored, World, apply_comp, set_capacity};
+
+ghost { from Rattle.ecs.specs use All };
+
+/// How deep prefabs nest: a prefab that a scene names is at depth 1.
+pub const PREFAB_DEPTH: usize = 4;
+
+/// The most entities a world may have room for: the renderer sorts by an entity index of 24 bits (specs/0007).
+pub const ENTITY_CAP_MAX: u32 = 16777215;
+
+/// The files that prefab paths name, by their path inside the game directory, such as `prefabs/bike.scene`.
+pub trait Files {
+    /// The file at `path`, or `None` if there is none.
+    fn read(&self, path: &[u8]) -> Option<Vec<u8>>;
+}
+
+#[derive(Drop)]
+struct File {
+    path: Vec<u8>,
+    text: Vec<u8>,
+}
+
+/// Files held in memory, for tests, tools and the MCP server.
+#[derive(Drop)]
+pub struct FileMap {
+    files: Vec<File>,
+}
+
+impl FileMap {
+    pub fn new() -> FileMap {
+        FileMap { files: Vec::new() }
+    }
+
+    /// Adds the file at `path`, or replaces it.
+    pub fn insert(&mut self, path: &[u8], text: &[u8]) {
+        for f in self.files.iter_mut() {
+            if f.path.as_slice() == path {
+                f.text = text.to_vec();
+                return;
+            }
+        }
+        self.files.push(File { path: path.to_vec(), text: text.to_vec() });
+    }
+}
+
+impl Files for FileMap {
+    fn read(&self, path: &[u8]) -> Option<Vec<u8>> {
+        for f in self.files.iter() {
+            if f.path.as_slice() == path {
+                return Some(f.text.clone());
+            }
+        }
+        None
+    }
+}
+
+/// A component line, and the file it is in as an index into `Load::paths`.
+#[derive(Drop)]
+struct Set {
+    comp: CompLine,
+    file: usize,
+}
+
+/// An entity once prefabs are expanded: its full name, its parent's, where its `entity` line is, and its component
+/// lines in the order they apply. An override comes after the line it overrides, merged with it.
+#[derive(Drop)]
+struct Flat {
+    name: Vec<u8>,
+    parent: Option<Vec<u8>>,
+    file: usize,
+    line: u32,
+    sets: Vec<Set>,
+}
+
+/// What `load` keeps while it expands prefabs.
+#[derive(Drop)]
+struct Load {
+    /// Every file read, the scene first.
+    paths: Vec<Vec<u8>>,
+    /// The scene and the prefabs being expanded, outermost first.
+    stack: Vec<Vec<u8>>,
+    diags: Vec<Diagnostic>,
+}
+
+impl Load {
+    fn report(&mut self, mut d: Diagnostic, file: usize) {
+        d.file = match self.paths.get(file) {
+            Some(p) => utf8(p.as_slice()),
+            None => String::new(),
+        };
+        self.diags.push(d);
+    }
+
+    fn path(&self, file: usize) -> Vec<u8> {
+        match self.paths.get(file) {
+            Some(p) => p.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// `entities`, read from `file`, with every prefab instance among them expanded, onto `out`.
+    fn expand<F: Files>(&mut self, files: &F, entities: Vec<EntityDoc>, file: usize, out: &mut Vec<Flat>) {
+        for e in entities {
+            let mut sets = Vec::new();
+            for comp in e.comps {
+                sets.push(Set { comp, file });
+            }
+            match e.prefab {
+                None => out.push(Flat { name: e.name, parent: e.parent, file, line: e.line, sets }),
+                Some(path) => {
+                    let at = Instance { name: e.name, parent: e.parent, file, line: e.line };
+                    self.instance(files, at, path.as_slice(), sets, out);
+                }
+            }
+        }
+    }
+
+    /// The prefab at `path` as the entity `at`: its root takes `at`'s name and parent and the component lines under
+    /// the instance line as overrides, and its other entities are named `<at's name>/<their name>`.
+    fn instance<F: Files>(&mut self, files: &F, at: Instance, path: &[u8], overrides: Vec<Set>, out: &mut Vec<Flat>) {
+        let here = self.path(at.file);
+        let Some(target) = resolve(dir_of(here.as_slice()), path) else {
+            let d = line_problem(
+                LineProblem::PrefabOutside,
+                at.line,
+                1,
+                &[b"the prefab \"", path, b"\" is outside the game directory"],
+                &[b"name a .scene file inside the game directory, relative to this file"],
+            );
+            return self.report(d, at.file);
+        };
+        if self.stack.iter().any(|p| p.as_slice() == target.as_slice()) {
+            let d = line_problem(
+                LineProblem::PrefabCycle,
+                at.line,
+                1,
+                &[b"the prefab \"", target.as_slice(), b"\" includes itself"],
+                &[b"remove the `from` that leads back to this file"],
+            );
+            return self.report(d, at.file);
+        }
+        if self.stack.len() > PREFAB_DEPTH {
+            let d = line_problem(
+                LineProblem::PrefabDeep,
+                at.line,
+                1,
+                &[b"prefabs are nested more than 4 deep here"],
+                &[b"copy the innermost prefab's entities into its parent prefab"],
+            );
+            return self.report(d, at.file);
+        }
+        let Some(text) = files.read(target.as_slice()) else {
+            let d = line_problem(
+                LineProblem::PrefabMissing,
+                at.line,
+                1,
+                &[b"no prefab file at \"", target.as_slice(), b"\""],
+                &[b"check the path; it is relative to this file"],
+            );
+            return self.report(d, at.file);
+        };
+        let file = self.paths.len();
+        self.paths.push(target.clone());
+        let doc = match read(text.as_slice()) {
+            Ok(doc) => doc,
+            Err(diags) => {
+                for d in diags {
+                    self.report(d, file);
+                }
+                return;
+            }
+        };
+        if let Some(c) = doc.capacities.first() {
+            let d = line_problem(
+                LineProblem::PrefabCapacity,
+                c.line,
+                1,
+                &[b"a prefab can't set capacities"],
+                &[b"move the capacity line to the scene that uses the prefab"],
+            );
+            return self.report(d, file);
+        }
+        if doc.entities.is_empty() {
+            let d = line_problem(
+                LineProblem::PrefabEmpty,
+                at.line,
+                1,
+                &[b"the prefab \"", target.as_slice(), b"\" has no entity"],
+                &[b"give the prefab an entity line: its first entity is the root"],
+            );
+            return self.report(d, at.file);
+        }
+        let before = self.diags.len();
+        self.stack.push(target);
+        let mut inner = Vec::new();
+        self.expand(files, doc.entities, file, &mut inner);
+        self.stack.pop();
+        if self.diags.len() != before {
+            return;
+        }
+        if inner.is_empty() {
+            return;
+        }
+        let root = inner.remove(0);
+        let mut sets = root.sets;
+        for o in overrides {
+            merge(&mut sets, o);
+        }
+        out.push(Flat { name: at.name.clone(), parent: at.parent.clone(), file: at.file, line: at.line, sets });
+        for f in inner {
+            let name = prefixed(at.name.as_slice(), f.name.as_slice());
+            if name.len() > NAME_MAX {
+                let d = line_problem(
+                    LineProblem::Long,
+                    at.line,
+                    1,
+                    &[b"the prefab entity `", name.as_slice(), b"` has a name over 31 bytes"],
+                    &[b"shorten the instance's name or the prefab entity's"],
+                );
+                self.report(d, at.file);
+                continue;
+            }
+            let parent = match f.parent {
+                Some(p) if p == root.name => Some(at.name.clone()),
+                Some(p) => Some(prefixed(at.name.as_slice(), p.as_slice())),
+                None => None,
+            };
+            out.push(Flat { name, parent, file: f.file, line: f.line, sets: f.sets });
+        }
+    }
+}
+
+/// A prefab instance's `entity` line.
+#[derive(Drop)]
+struct Instance {
+    name: Vec<u8>,
+    parent: Option<Vec<u8>>,
+    file: usize,
+    line: u32,
+}
+
+/// Adds the override `o` after the last line of the same component, with that line's fields that `o` doesn't set,
+/// so applying the lines in order gives the component the override's fields and the rest from the prefab.
+fn merge(sets: &mut Vec<Set>, o: Set) {
+    let mut base: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < sets.len() {
+        if sets[i].comp.name == o.comp.name {
+            base = Some(i);
+        }
+        i += 1;
+    }
+    let Some(b) = base else {
+        sets.push(o);
+        return;
+    };
+    let mut comp = CompLine { name: o.comp.name.clone(), fields: Vec::new(), line: o.comp.line, col: o.comp.col };
+    if let Some(base) = sets.get(b) {
+        for f in base.comp.fields.iter() {
+            if !o.comp.fields.iter().any(|g| g.name == f.name) {
+                comp.fields.push(f.clone());
+            }
+        }
+    }
+    for f in o.comp.fields {
+        comp.fields.push(f);
+    }
+    sets.push(Set { comp, file: o.file });
+}
+
+/// `<instance>/<name>`.
+fn prefixed(instance: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out = instance.to_vec();
+    out.push(b'/');
+    out.extend_from_slice(name);
+    out
+}
+
+/// The directory part of `path`, with its trailing `/`.
+fn dir_of(path: &[u8]) -> &[u8] {
+    let mut cut: usize = 0;
+    let mut i: usize = 0;
+    while i < path.len() {
+        if path[i] == b'/' {
+            cut = i + 1;
+        }
+        i += 1;
+    }
+    match path.get(..cut) {
+        Some(d) => d,
+        None => path,
+    }
+}
+
+/// `rel` inside `dir`, with `\` read as `/` and `.` and `..` resolved, or `None` if it leaves the game directory:
+/// an absolute path, or a `..` past the top. Adapted from engine/assets/obj's `join`.
+pub(crate) fn resolve(dir: &[u8], rel: &[u8]) -> Option<Vec<u8>> {
+    if rel.first() == Some(&b'/') || rel.first() == Some(&b'\\') {
+        return None;
+    }
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut part = Vec::new();
+    let mut all = dir.to_vec();
+    all.extend_from_slice(rel);
+    all.push(b'/');
+    for b in all {
+        if b != b'/' && b != b'\\' {
+            part.push(b);
+            continue;
+        }
+        if part.as_slice() == b".." {
+            parts.pop()?;
+        } else if !part.is_empty() && part.as_slice() != b"." {
+            parts.push(part);
+        }
+        part = Vec::new();
+    }
+    let mut out = Vec::new();
+    for p in parts {
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(p.as_slice());
+    }
+    Some(out)
+}
+
+fn utf8(bytes: &[u8]) -> String {
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// An entity's name and its index in the expanded list, sorted by name to find parents.
+#[derive(Drop)]
+struct Named {
+    name: Vec<u8>,
+    index: usize,
+}
+
+/// Inserts `v`, refusing one out of range, so every value that `set` holds stays in range.
+#[total]
+fn insert_checked<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T) -> bool
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if !v.valid() {
+        return false;
+    }
+    match set.insert(e, v) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+/// The scene file `text` at `path` in the game directory, with its prefabs from `files`, as a world. Every problem
+/// is a diagnostic naming its file, line and column, and none leaves a half-loaded world.
+///
+/// The world has room for the `capacity entities` line's count of entities, or the scene's own count without one,
+/// and each set has `Capacities::new`'s room unless a `capacity` line names it.
+pub fn load<F: Files>(path: &[u8], text: &[u8], files: &F) -> Result<World, Vec<Diagnostic>> {
+    let mut ld = Load { paths: Vec::new(), stack: Vec::new(), diags: Vec::new() };
+    ld.paths.push(path.to_vec());
+    ld.stack.push(path.to_vec());
+    let doc = match read(text) {
+        Ok(doc) => doc,
+        Err(diags) => {
+            for d in diags {
+                ld.report(d, 0);
+            }
+            return Err(ld.diags);
+        }
+    };
+    let mut flats = Vec::new();
+    ld.expand(files, doc.entities, 0, &mut flats);
+    if !ld.diags.is_empty() {
+        return Err(ld.diags);
+    }
+    // Names are unique within a file; an instance's entities may still clash with names elsewhere.
+    let mut named: Vec<Named> = Vec::new();
+    for (index, f) in flats.iter().enumerate() {
+        named.push(Named { name: f.name.clone(), index });
+    }
+    named.sort_unstable_by(|a, b| a.name.as_slice().cmp(b.name.as_slice()).then(a.index.cmp(&b.index)));
+    for pair in named.windows(2) {
+        let (Some(a), Some(b)) = (pair.get(0), pair.get(1)) else {
+            continue;
+        };
+        if a.name == b.name {
+            if let Some(f) = flats.get(b.index) {
+                let d = line_problem(
+                    LineProblem::Duplicate,
+                    f.line,
+                    1,
+                    &[b"the name `", f.name.as_slice(), b"` is given to two entities once prefabs are expanded"],
+                    &[b"rename one of them"],
+                );
+                ld.report(d, f.file);
+            }
+        }
+    }
+    let count = flats.len();
+    let mut entity_cap = if count <= ENTITY_CAP_MAX as usize { count as u32 } else { ENTITY_CAP_MAX + 1 };
+    let mut cap_line: u32 = 1;
+    for c in doc.capacities.iter() {
+        if c.name.as_slice() == b"entities" {
+            entity_cap = c.count;
+            cap_line = c.line;
+        }
+    }
+    if entity_cap > ENTITY_CAP_MAX {
+        let d = line_problem(
+            LineProblem::TooMany,
+            cap_line,
+            1,
+            &[b"a world has room for at most 16777215 entities"],
+            &[b"lower `capacity entities` to 16777215 or less"],
+        );
+        ld.report(d, 0);
+        return Err(ld.diags);
+    }
+    if count > entity_cap as usize {
+        if let Some(f) = flats.get(entity_cap as usize) {
+            let d = line_problem(
+                LineProblem::Beyond,
+                f.line,
+                1,
+                &[b"the scene has more entities than its `capacity entities` line gives room for"],
+                &[b"raise `capacity entities` to the number of entities, prefab entities included"],
+            );
+            ld.report(d, f.file);
+        }
+    }
+    let mut caps = Capacities::new(entity_cap);
+    for c in doc.capacities.iter() {
+        if c.name.as_slice() != b"entities" && !set_capacity(&mut caps, c.name.as_slice(), c.count) {
+            let d = line_problem(
+                LineProblem::UnknownComponent,
+                c.line,
+                10,
+                &[b"no component is called ", c.name.as_slice()],
+                &[b"use `entities` or a component's name"],
+            );
+            ld.report(d, 0);
+        }
+    }
+    if !ld.diags.is_empty() {
+        return Err(ld.diags);
+    }
+    let Ok(mut w) = World::new(&caps) else {
+        let d = line_problem(
+            LineProblem::NoMemory,
+            cap_line,
+            1,
+            &[b"there isn't memory for a world this large"],
+            &[b"lower the capacity lines"],
+        );
+        ld.report(d, 0);
+        return Err(ld.diags);
+    };
+    fill(&mut w, &flats, &named, &mut ld);
+    if !ld.diags.is_empty() {
+        return Err(ld.diags);
+    }
+    let Ok(mut h) = Hierarchy::with_capacity(entity_cap) else {
+        let d = line_problem(
+            LineProblem::NoMemory,
+            cap_line,
+            1,
+            &[b"there isn't memory for the hierarchy"],
+            &[b"lower `capacity entities`"],
+        );
+        ld.report(d, 0);
+        return Err(ld.diags);
+    };
+    propagate(&mut h, &w.transform, &w.parent, &mut w.global_transform);
+    Ok(w)
+}
+
+/// Spawns an entity for each of `flats`, in order, links each to its parent and applies its component lines.
+fn fill(w: &mut World, flats: &Vec<Flat>, named: &Vec<Named>, ld: &mut Load) {
+    let mut slots: Vec<Entity> = Vec::new();
+    let mut depth: Vec<usize> = Vec::new();
+    for f in flats.iter() {
+        let mut d: usize = 0;
+        let mut parent: Option<Entity> = None;
+        if let Some(p) = &f.parent {
+            if let Ok(at) = named.binary_search_by(|n| n.name.as_slice().cmp(p.as_slice())) {
+                if let Some(n) = named.get(at) {
+                    if let (Some(pe), Some(pd)) = (slots.get(n.index), depth.get(n.index)) {
+                        d = pd.saturating_add(1);
+                        if d > MAX_DEPTH as usize {
+                            let diag = line_problem(
+                                LineProblem::TooDeep,
+                                f.line,
+                                1,
+                                &[b"`", f.name.as_slice(), b"` is more than 16 parents deep"],
+                                &[b"give it a parent nearer the root"],
+                            );
+                            ld.report(diag, f.file);
+                        } else {
+                            parent = Some(*pe);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(e) = spawn_under(w, parent) else {
+            return;
+        };
+        slots.push(e);
+        depth.push(d);
+    }
+    for (f, e) in flats.iter().zip(slots.iter()) {
+        apply_all(w, *e, &f.sets, ld);
+    }
+}
+
+/// Spawns an entity, the child of `parent` if there is one.
+fn spawn_under(w: &mut World, parent: Option<Entity>) -> Option<Entity> {
+    let e = w.entities.spawn().ok()?;
+    if let Some(p) = parent {
+        insert_checked(&mut w.parent, e, Parent { entity: p });
+    }
+    Some(e)
+}
+
+/// Applies each of an entity's lines in order. Once a component's line fails, its later lines are skipped, so an
+/// override isn't blamed for its prefab line's problem.
+fn apply_all(w: &mut World, e: Entity, sets: &Vec<Set>, ld: &mut Load) {
+    let mut failed: Vec<&[u8]> = Vec::new();
+    for s in sets.iter() {
+        let name = s.comp.name.as_slice();
+        if failed.iter().any(|n| *n == name) {
+            continue;
+        }
+        if let Err(d) = apply_comp(w, e, &s.comp) {
+            ld.report(d, s.file);
+            failed.push(name);
+        }
+    }
+}

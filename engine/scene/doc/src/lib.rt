@@ -13,6 +13,6 @@ mod doc;
 mod tests;
 
 pub use doc::{
-    Capacity, CompLine, EntityDoc, Field, LineProblem, NAME_MAX, RawValue, SceneDoc, line_problem, read, write,
-    write_line,
+    Capacity, CompLine, EntityDoc, Field, LineProblem, NAME_MAX, RawValue, SceneDoc, is_name, line_problem, read,
+    write, write_line,
 };

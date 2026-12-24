@@ -1,0 +1,4 @@
+mimesis-scene 1
+entity wheel
+  Transform pos=(0,0.3,0.6)
+  MeshRenderer mesh=asset:"models/wheel.glb#mesh/0"

@@ -6,7 +6,8 @@
 //! Scene text for a `World`: `apply_comp` sets the component that a line names, and `write_entity` writes an
 //! entity's component lines, each through engine/components' `read_T` and `write_T`.
 
-use crate::generated::world::World;
+use crate::generated::world::{Capacities, World};
+use crate::stored::capacity_line;
 use crate::stored::put_line;
 use components::{
     read_camera, read_mesh_renderer, read_name, read_transform, read_velocity, write_camera, write_mesh_renderer,
@@ -60,6 +61,51 @@ pub fn apply_comp(w: &mut World, e: Entity, line: &CompLine) -> Result<(), Diagn
         &[b"no component is called ", name],
         &[b"use one of Transform, Name, Velocity, MeshRenderer, Camera"],
     ))
+}
+
+/// Sets the room of the component called `name`; false if no component is called that.
+pub fn set_capacity(c: &mut Capacities, name: &[u8], n: u32) -> bool {
+    if name == b"Transform" {
+        c.transform = n;
+        return true;
+    }
+    if name == b"GlobalTransform" {
+        c.global_transform = n;
+        return true;
+    }
+    if name == b"Parent" {
+        c.parent = n;
+        return true;
+    }
+    if name == b"Name" {
+        c.name = n;
+        return true;
+    }
+    if name == b"Velocity" {
+        c.velocity = n;
+        return true;
+    }
+    if name == b"MeshRenderer" {
+        c.mesh_renderer = n;
+        return true;
+    }
+    if name == b"Camera" {
+        c.camera = n;
+        return true;
+    }
+    false
+}
+
+/// A `capacity` line for each component whose set's room isn't what `Capacities::new` gives.
+pub fn write_capacities(w: &World, out: &mut Vec<u8>) {
+    let d = Capacities::new(w.entities.capacity());
+    capacity_line(out, b"Transform", w.transform.capacity(), d.transform);
+    capacity_line(out, b"GlobalTransform", w.global_transform.capacity(), d.global_transform);
+    capacity_line(out, b"Parent", w.parent.capacity(), d.parent);
+    capacity_line(out, b"Name", w.name.capacity(), d.name);
+    capacity_line(out, b"Velocity", w.velocity.capacity(), d.velocity);
+    capacity_line(out, b"MeshRenderer", w.mesh_renderer.capacity(), d.mesh_renderer);
+    capacity_line(out, b"Camera", w.camera.capacity(), d.camera);
 }
 
 /// `e`'s component lines, in schema order, for each component it has that scene files hold.

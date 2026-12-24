@@ -1,0 +1,144 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `save` writes a `World` as a scene file that `load` reads back into the same world (specs/0005-ecs-scene.md,
+//! "engine/scene"): the capacities, then each live entity with its component lines.
+//!
+//! Entities go in ascending index, except that an entity's parent goes before it when its index is higher, since a
+//! scene names a parent only above its child. A world that `load` made never needs that. Each entity is labelled by
+//! its `Name` when that is a valid entity name that no earlier entity took and doesn't look like `e<digits>`, and
+//! otherwise `e<index>`.
+
+use components::Name;
+use ecs::Entity;
+use scene_doc::{NAME_MAX, is_name};
+use std::vec::Vec;
+use textio::write_int;
+use world::{World, write_capacities, write_entity};
+
+/// The live entity in slot `i`.
+fn alive(w: &World, i: u32) -> Option<Entity> {
+    match w.entities.slot(i) {
+        Some((generation, true)) => Some(Entity { index: i, generation }),
+        _ => None,
+    }
+}
+
+/// `e`'s parent, when it is alive and isn't `e`.
+fn parent_of(w: &World, e: Entity) -> Option<Entity> {
+    let p = w.parent.get(e)?.entity;
+    if p.index != e.index && w.entities.is_alive(p) { Some(p) } else { None }
+}
+
+/// Whether `t` looks like the label `e<index>` that `save` makes up.
+fn made_up(t: &[u8]) -> bool {
+    t.len() > 1 && t[0] == b'e' && t[1..].iter().all(|b| b'0' <= *b && *b <= b'9')
+}
+
+/// The `Name` text that labels `e`, if it can.
+fn usable(n: &Name) -> Option<&[u8]> {
+    let t = n.text.bytes.get(..n.text.len as usize)?;
+    if t.len() <= NAME_MAX && is_name(t) && !made_up(t) { Some(t) } else { None }
+}
+
+/// A slot and the label its `Name` offers, sorted to find which slot takes a label first.
+#[derive(Drop)]
+struct Offer {
+    label: Vec<u8>,
+    index: u32,
+}
+
+/// Each slot's label, or an empty one for a dead slot.
+fn labels(w: &World, cap: u32) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut offers: Vec<Offer> = Vec::new();
+    let mut i: u32 = 0;
+    while i < cap {
+        let mut label = Vec::new();
+        if let Some(e) = alive(w, i) {
+            label.push(b'e');
+            write_int(&mut label, i as i64);
+            if let Some(t) = w.name.get(e).and_then(usable) {
+                offers.push(Offer { label: t.to_vec(), index: i });
+            }
+        }
+        out.push(label);
+        i += 1;
+    }
+    offers.sort_unstable_by(|a, b| a.label.as_slice().cmp(b.label.as_slice()).then(a.index.cmp(&b.index)));
+    let mut k: usize = 0;
+    while k < offers.len() {
+        if k == 0 || offers[k].label != offers[k - 1].label {
+            let index = offers[k].index as usize;
+            if let Some(slot) = out.get_mut(index) {
+                *slot = offers[k].label.clone();
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+/// The live slots in the order to write them: ascending, each preceded by its ancestors that aren't written yet.
+fn order(w: &World, cap: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut done: Vec<bool> = Vec::new();
+    done.resize(cap as usize, false);
+    let mut i: u32 = 0;
+    while i < cap {
+        let mut chain: Vec<u32> = Vec::new();
+        let mut cur = alive(w, i);
+        while let Some(e) = cur {
+            if done.get(e.index as usize) != Some(&false) || chain.contains(&e.index) {
+                break;
+            }
+            chain.push(e.index);
+            cur = parent_of(w, e);
+        }
+        while let Some(index) = chain.pop() {
+            if let Some(d) = done.get_mut(index as usize) {
+                *d = true;
+            }
+            out.push(index);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The canonical scene text of `w`: `load` reads it back into a world with the same live entities, in order, the same
+/// values and capacities, and the same parents, and `save` of that world is the same text.
+pub fn save(w: &World) -> Vec<u8> {
+    let cap = w.entities.capacity();
+    let mut out = b"mimesis-scene 1\ncapacity entities ".to_vec();
+    write_int(&mut out, cap as i64);
+    out.push(b'\n');
+    write_capacities(w, &mut out);
+    let labels = labels(w, cap);
+    let order = order(w, cap);
+    let mut written: Vec<bool> = Vec::new();
+    written.resize(cap as usize, false);
+    for index in order {
+        let Some(e) = alive(w, index) else {
+            continue;
+        };
+        out.extend_from_slice(b"entity ");
+        if let Some(l) = labels.get(index as usize) {
+            out.extend_from_slice(l.as_slice());
+        }
+        if let Some(p) = parent_of(w, e) {
+            if written.get(p.index as usize) == Some(&true) {
+                if let Some(l) = labels.get(p.index as usize) {
+                    out.extend_from_slice(b" parent ");
+                    out.extend_from_slice(l.as_slice());
+                }
+            }
+        }
+        out.push(b'\n');
+        write_entity(w, e, &mut out);
+        if let Some(d) = written.get_mut(index as usize) {
+            *d = true;
+        }
+    }
+    out
+}

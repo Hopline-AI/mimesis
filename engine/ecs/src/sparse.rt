@@ -101,6 +101,14 @@ impl<T: Copy> SparseSet<T> {
         Ok(())
     }
 
+    /// How many values the set has room for.
+    #[total]
+    pub fn capacity(&self) -> u32
+        ensures { result ≡ self.now.cap }
+    {
+        self.cap
+    }
+
     /// Takes `e`'s value out, moving the last value into its place.
     #[total]
     pub fn remove(&mut self, e: Entity) -> Option<T>

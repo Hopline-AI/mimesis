@@ -1,0 +1,9 @@
+mimesis-scene 1
+entity lamp
+  Transform pos=(1,4,-2) scale=0.5
+  Name text="lamp"
+entity lamp_2 parent lamp
+  Transform pos=(0,1,0)
+  Name text="lamp"
+entity e7
+  Name text="e7"

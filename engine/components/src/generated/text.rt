@@ -218,7 +218,7 @@ pub fn write_camera(x: &Camera, out: &mut Vec<u8>) {
         put(&mut c.fields, b"target", RawValue::Vec3(x.target.x, x.target.y, x.target.z));
     }
     if x.fov != d.fov {
-        put(&mut c.fields, b"fov", RawValue::Angle(x.fov.to_deg()));
+        put_angle(&mut c.fields, b"fov", x.fov);
     }
     if x.near != d.near {
         put(&mut c.fields, b"near", RawValue::Decimal(x.near));

@@ -145,7 +145,7 @@ fn writer(ty: Ty, name: &str, schema: &Schema) -> String {
         Ty::Fx => format!("RawValue::Decimal(x.{name})"),
         Ty::Vec3 => format!("RawValue::Vec3(x.{name}.x, x.{name}.y, x.{name}.z)"),
         Ty::Quat => format!("RawValue::Quat(x.{name}.x, x.{name}.y, x.{name}.z, x.{name}.w)"),
-        Ty::Angle => format!("RawValue::Angle(x.{name}.to_deg())"),
+        Ty::Angle => return format!("put_angle(&mut c.fields, b\"{name}\", x.{name});"),
         Ty::Bool => format!("RawValue::Bool(x.{name})"),
         Ty::Str32 => return format!("put_str32(&mut c.fields, b\"{name}\", &x.{name});"),
         Ty::Asset => return format!("put_asset(&mut c.fields, b\"{name}\", x.{name});"),
@@ -392,7 +392,8 @@ pub fn scene_io(schema: &Schema, list: &str) -> String {
 //! entity's component lines, each through engine/components' `read_T` and `write_T`.
 
 ");
-    out.push_str("use crate::generated::world::World;\n");
+    out.push_str("use crate::generated::world::{Capacities, World};\n");
+    out.push_str("use crate::stored::capacity_line;\n");
     if !defs.is_empty() {
         out.push_str("use crate::stored::put_line;\n");
         let mut fns: Vec<String> = Vec::new();
@@ -443,6 +444,24 @@ use std::vec::Vec;
 ",
         names.join(", ")
     ));
+    out.push_str("\n/// Sets the room of the component called `name`; false if no component is called that.\n");
+    out.push_str("pub fn set_capacity(c: &mut Capacities, name: &[u8], n: u32) -> bool {\n");
+    for d in &comps {
+        out.push_str(&format!(
+            "    if name == b\"{}\" {{\n        c.{} = n;\n        return true;\n    }}\n",
+            d.name,
+            member(Kind::Component, &d.name)
+        ));
+    }
+    out.push_str("    false\n}\n");
+    out.push_str("\n/// A `capacity` line for each component whose set's room isn't what `Capacities::new` gives.\n");
+    out.push_str("pub fn write_capacities(w: &World, out: &mut Vec<u8>) {\n");
+    out.push_str("    let d = Capacities::new(w.entities.capacity());\n");
+    for d in &comps {
+        let snake = member(Kind::Component, &d.name);
+        out.push_str(&format!("    capacity_line(out, b\"{}\", w.{snake}.capacity(), d.{snake});\n", d.name));
+    }
+    out.push_str("}\n");
     out.push_str("\n/// `e`'s component lines, in schema order, for each component it has that scene files hold.\n");
     out.push_str(&format!("pub fn write_entity(w: &World, e: Entity, out: &mut Vec<u8>) {{\n"));
     for d in &defs {
