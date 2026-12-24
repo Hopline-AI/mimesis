@@ -1,0 +1,318 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::rpc::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR};
+use crate::server::bad_arguments;
+use crate::*;
+use diag::{Diagnostic, Severity};
+use json::{get_array, get_bool, get_i64, get_object, get_str, get_u64, Json};
+use std::string::String;
+use std::vec::Vec;
+
+fn answer(s: &mut Server, line: &str) -> Json {
+    let Some(bytes) = s.handle(line.as_bytes()) else {
+        panic!("the line should be answered");
+    };
+    // One line: a newline at the end and nowhere else.
+    assert!(bytes.last() == Some(&b'\n'));
+    assert!(bytes.iter().filter(|b| **b == b'\n').count() == 1);
+    match json::read(&bytes) {
+        Some(j) => j,
+        None => panic!("an answer is JSON"),
+    }
+}
+
+fn obj<'a>(j: &'a Json, name: &str) -> &'a Json {
+    match get_object(j, "", name) {
+        Ok(o) => o,
+        Err(_) => panic!("no such object"),
+    }
+}
+
+fn text<'a>(j: &'a Json, name: &str) -> &'a str {
+    match get_str(j, "", name) {
+        Ok(s) => s,
+        Err(_) => panic!("no such string"),
+    }
+}
+
+fn number(j: &Json, name: &str) -> u64 {
+    match get_u64(j, "", name) {
+        Ok(n) => n,
+        Err(_) => panic!("no such number"),
+    }
+}
+
+fn flag(j: &Json, name: &str) -> bool {
+    match get_bool(j, "", name) {
+        Ok(b) => b,
+        Err(_) => panic!("no such flag"),
+    }
+}
+
+fn list<'a>(j: &'a Json, name: &str) -> &'a [Json] {
+    match get_array(j, "", name) {
+        Ok(a) => a,
+        Err(_) => panic!("no such array"),
+    }
+}
+
+/// The answer's `id`, written as JSON.
+fn id(a: &Json) -> Vec<u8> {
+    match a.get("id") {
+        Some(id) => json::write(id),
+        None => panic!("an answer has an id"),
+    }
+}
+
+fn error_code(a: &Json) -> i64 {
+    assert!(a.get("result").is_none());
+    match get_i64(obj(a, "error"), "", "code") {
+        Ok(c) => c,
+        Err(_) => panic!("an error has a code"),
+    }
+}
+
+fn request(id: u32, method: &str, params: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}")
+}
+
+fn initialized(version: &str) -> Server {
+    let mut s = Server::new("9.9.9");
+    let a = answer(&mut s, &request(1, "initialize", &format!("{{\"protocolVersion\":\"{version}\"}}")));
+    assert!(text(obj(&a, "result"), "protocolVersion") == s.protocol());
+    s
+}
+
+fn call(s: &mut Server, args: &str) -> Json {
+    let a = answer(s, &request(7, "tools/call", &format!("{{\"name\":\"diagnostics_list\",\"arguments\":{args}}}")));
+    let r = obj(&a, "result");
+    r.clone()
+}
+
+#[test]
+fn every_line_is_answered_with_one_line_and_blank_lines_with_none() {
+    let mut s = Server::new("9.9.9");
+    assert!(s.handle(b"").is_none() && s.handle(b"\n").is_none() && s.handle(b" \t\r\n").is_none());
+    let a = answer(&mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n");
+    assert!(id(&a) == b"1" && obj(&a, "result").get("x").is_none());
+    let a = answer(&mut s, "  {\"method\":\"ping\",\"id\":\"p\",\"jsonrpc\":\"2.0\"}\n");
+    assert!(id(&a) == b"\"p\"");
+}
+
+#[test]
+fn text_that_is_not_json_is_a_parse_error() {
+    let mut s = Server::new("9.9.9");
+    for line in ["{", "ping", "{\"jsonrpc\":\"2.0\",}", "{} {}"] {
+        let a = answer(&mut s, line);
+        assert!(error_code(&a) == PARSE_ERROR && id(&a) == b"null");
+    }
+    let Some(bytes) = s.handle(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\"}") else {
+        panic!("bad UTF-8 is answered");
+    };
+    assert!(json::read(&bytes).map(|a| error_code(&a)) == Some(PARSE_ERROR));
+}
+
+#[test]
+fn json_that_is_not_one_request_is_an_invalid_request() {
+    let mut s = Server::new("9.9.9");
+    // Batches, other values and null ids are answered with a null id.
+    for line in ["[]", "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]", "3", "\"ping\"",
+                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
+                 "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}"] {
+        let a = answer(&mut s, line);
+        assert!(error_code(&a) == INVALID_REQUEST && id(&a) == b"null");
+    }
+    // Once the id is read, the answer keeps it.
+    for line in ["{\"id\":4,\"method\":\"ping\"}", "{\"jsonrpc\":\"1.0\",\"id\":4,\"method\":\"ping\"}",
+                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":7}", "{\"jsonrpc\":\"2.0\",\"id\":4}",
+                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"params\":3}"] {
+        let a = answer(&mut s, line);
+        assert!(error_code(&a) == INVALID_REQUEST && id(&a) == b"4");
+    }
+}
+
+#[test]
+fn an_unknown_method_is_method_not_found() {
+    let mut s = Server::new("9.9.9");
+    for method in ["resources/list", "prompts/list", "Ping", ""] {
+        let a = answer(&mut s, &format!("{{\"jsonrpc\":\"2.0\",\"id\":\"m\",\"method\":\"{method}\"}}"));
+        assert!(error_code(&a) == METHOD_NOT_FOUND && id(&a) == b"\"m\"");
+    }
+}
+
+#[test]
+fn wrong_params_are_invalid_params() {
+    let mut s = Server::new("9.9.9");
+    let lines = [
+        request(2, "initialize", "{}"),
+        request(2, "initialize", "{\"protocolVersion\":20251125}"),
+        request(2, "ping", "[]"),
+        request(2, "tools/call", "{}"),
+        request(2, "tools/call", "{\"name\":\"scene_teleport\"}"),
+        request(2, "tools/call", "{\"name\":\"diagnostics_list\",\"arguments\":[]}"),
+        request(2, "tools/call", "{\"name\":\"diagnostics_list\",\"arguments\":null}"),
+    ];
+    for line in lines {
+        let a = answer(&mut s, &line);
+        assert!(error_code(&a) == INVALID_PARAMS && id(&a) == b"2");
+    }
+    let a = answer(&mut s, &request(2, "tools/call", "{\"name\":\"scene_teleport\"}"));
+    assert!(text(obj(&a, "error"), "message") == "unknown tool `scene_teleport`: tools/list names them");
+}
+
+#[test]
+fn notifications_and_responses_are_never_answered() {
+    let mut s = Server::new("9.9.9");
+    for line in ["{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}",
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"no/such/method\",\"params\":[1]}",
+                 "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}",
+                 "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-1,\"message\":\"m\"}}"] {
+        assert!(s.handle(line.as_bytes()).is_none());
+    }
+}
+
+#[test]
+fn initialize_answers_the_clients_version_if_served_and_else_the_newest() {
+    for v in VERSIONS {
+        let s = initialized(v);
+        assert!(s.protocol() == v);
+    }
+    for (asked, agreed) in [("2024-11-05", "2025-11-25"), ("2026-01-01", "2025-11-25"), ("", "2025-11-25")] {
+        let s = initialized(asked);
+        assert!(s.protocol() == agreed);
+    }
+    let mut s = Server::new("9.9.9");
+    let a = answer(&mut s, &request(1, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}"));
+    let r = obj(&a, "result");
+    assert!(text(r, "protocolVersion") == "2025-06-18");
+    assert!(!flag(obj(obj(r, "capabilities"), "tools"), "listChanged"));
+    let info = obj(r, "serverInfo");
+    assert!(text(info, "name") == "mimesis" && text(info, "version") == "9.9.9");
+    // A second initialize agrees again.
+    let a = answer(&mut s, &request(2, "initialize", "{\"protocolVersion\":\"2025-03-26\"}"));
+    assert!(text(obj(&a, "result"), "protocolVersion") == "2025-03-26" && s.protocol() == "2025-03-26");
+}
+
+#[test]
+fn the_registry_has_valid_names_and_schemas() {
+    for t in TOOLS {
+        assert!(!t.name.is_empty() && t.name.len() <= 128);
+        assert!(t.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        assert!(!t.title.is_empty() && !t.description.is_empty());
+        for schema in [t.input, t.output] {
+            let Some(j) = json::read(schema.as_bytes()) else {
+                panic!("a schema is JSON");
+            };
+            assert!(text(&j, "type") == "object");
+        }
+    }
+}
+
+#[test]
+fn tools_list_gives_every_tool_with_the_fields_of_the_agreed_version() {
+    for v in VERSIONS {
+        let mut s = initialized(v);
+        let a = answer(&mut s, &request(3, "tools/list", "{}"));
+        let tools = list(obj(&a, "result"), "tools");
+        assert!(tools.len() == TOOLS.len());
+        let full = v != "2025-03-26";
+        for (j, t) in tools.iter().zip(TOOLS.iter()) {
+            assert!(text(j, "name") == t.name && text(j, "description") == t.description);
+            assert!(text(obj(j, "inputSchema"), "type") == "object");
+            assert!(j.get("outputSchema").is_some() == full && j.get("title").is_some() == full);
+            if full {
+                // The tool's own result, or a failure's diagnostics.
+                let either = list(obj(j, "outputSchema"), "anyOf");
+                assert!(either.len() == 2 && text(&either[0], "type") == "object");
+                let Some(failure) = either.get(1) else {
+                    panic!("a failure's schema");
+                };
+                assert!(json::write(obj(failure, "properties")) == b"{\"diagnostics\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_result_has_structured_content_and_the_same_json_as_text() {
+    let mut s = initialized("2025-11-25");
+    let r = call(&mut s, "{}");
+    assert!(!flag(&r, "isError"));
+    let content = list(&r, "content");
+    assert!(content.len() == 1 && text(&content[0], "type") == "text");
+    let structured = obj(&r, "structuredContent");
+    assert!(list(structured, "diagnostics").is_empty() && number(structured, "next_seq") == 0);
+    assert!(text(&content[0], "text").as_bytes() == json::write(structured).as_slice());
+    // 2025-03-26 has no structuredContent: the text alone carries it.
+    let mut old = initialized("2025-03-26");
+    let r = call(&mut old, "{}");
+    let Some(item) = list(&r, "content").first() else {
+        panic!("a result has content");
+    };
+    assert!(r.get("structuredContent").is_none() && text(item, "text") == "{\"diagnostics\":[],\"next_seq\":0}");
+}
+
+#[test]
+fn wrong_arguments_are_a_tool_error_with_a_diagnostic() {
+    let mut s = initialized("2025-11-25");
+    let cases = [
+        ("{\"since\":1}", "arguments.since: this tool has no such argument"),
+        ("{\"since_seq\":-1}", "arguments.since_seq: wanted an unsigned integer, found another number"),
+        ("{\"since_seq\":\"3\"}", "arguments.since_seq: wanted an unsigned integer, found a string"),
+        ("{\"min_severity\":\"fatal\"}", "arguments.min_severity: wanted \"info\", \"warning\" or \"error\", found \"fatal\""),
+    ];
+    let mut seq: u64 = 0;
+    for (args, message) in cases {
+        let r = call(&mut s, args);
+        assert!(flag(&r, "isError"));
+        let d = list(obj(&r, "structuredContent"), "diagnostics");
+        assert!(d.len() == 1 && text(&d[0], "code") == "MCP001" && text(&d[0], "severity") == "error");
+        assert!(text(&d[0], "message") == message && number(&d[0], "seq") == seq);
+        assert!(text(&d[0], "docs") == "docs/diagnostics.md#mcp001");
+        seq = seq.saturating_add(1);
+    }
+    // The failures are in the ring, where diagnostics_list finds them.
+    let r = call(&mut s, "{\"since_seq\":2,\"min_severity\":\"error\"}");
+    let structured = obj(&r, "structuredContent");
+    assert!(list(structured, "diagnostics").len() == 2 && number(structured, "next_seq") == 4);
+}
+
+fn diagnostic(severity: Severity) -> Diagnostic {
+    let mut d = bad_arguments(String::from("m"));
+    d.severity = severity;
+    d
+}
+
+#[test]
+fn diagnostics_list_pages_over_1500_diagnostics() {
+    let mut s = initialized("2025-11-25");
+    let mut k: u64 = 0;
+    while k < 1500 {
+        let severity = if k % 3 == 0 { Severity::Error } else if k % 3 == 1 { Severity::Warning } else { Severity::Info };
+        let _ = s.ring.push(diagnostic(severity), Some(k), None);
+        k += 1;
+    }
+    // The ring keeps the last 1,024: 476 to 1,499.
+    let r = call(&mut s, "{}");
+    let page = obj(&r, "structuredContent");
+    let d = list(page, "diagnostics");
+    assert!(d.len() == 1024 && number(&d[0], "seq") == 476 && number(&d[1023], "seq") == 1499);
+    assert!(number(&d[0], "tick") == 476 && number(page, "next_seq") == 1500);
+    let r = call(&mut s, "{\"since_seq\":1400}");
+    assert!(list(obj(&r, "structuredContent"), "diagnostics").len() == 100);
+    let r = call(&mut s, "{\"since_seq\":1500}");
+    assert!(list(obj(&r, "structuredContent"), "diagnostics").is_empty());
+    // Errors are every third from 477 on; warnings and errors, two in three.
+    let r = call(&mut s, "{\"min_severity\":\"error\"}");
+    let d = list(obj(&r, "structuredContent"), "diagnostics");
+    assert!(d.len() == 341 && number(&d[0], "seq") == 477);
+    let r = call(&mut s, "{\"min_severity\":\"warning\"}");
+    assert!(list(obj(&r, "structuredContent"), "diagnostics").len() == 682);
+    // Paging on: the next page holds only what came after.
+    let _ = s.ring.push(diagnostic(Severity::Info), None, None);
+    let r = call(&mut s, "{\"since_seq\":1500}");
+    let page = obj(&r, "structuredContent");
+    assert!(list(page, "diagnostics").len() == 1 && number(page, "next_seq") == 1501);
+}

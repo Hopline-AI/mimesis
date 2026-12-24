@@ -3,11 +3,12 @@
 
 //! The `mimesis` command line as a library (specs/0010-agent-interface.md, "CLI"). A game's binary calls `run_cli`
 //! with its `Game` and `GameInfo`, and //tools/mimesis:mimesis calls it with `NoGame` for the commands that need no
-//! game. Every command is a stub for now, which reports CLI003.
+//! game. `mcp` serves the MCP server (tools/mcp); every other command is a stub for now, which reports CLI003.
 //!
 //! Exit status: 0 ok, 1 an error diagnostic, 2 a usage error (CLI001, CLI002), 3 an internal fault (CLI900).
 
 pub mod args;
+mod cmd_mcp;
 
 pub use args::{distance, owner, parse, ArgError, Command, Flag, Parsed, COMMANDS, GLOBAL};
 
@@ -29,6 +30,8 @@ enum Code {
     UnknownFlag,
     /// CLI003
     NotYet,
+    /// CLI900
+    Fault,
 }
 
 pub const OK: i32 = 0;
@@ -65,6 +68,9 @@ pub struct Outcome {
     pub status: i32,
     pub out: Vec<u8>,
     pub err: Vec<u8>,
+    /// The command is `mcp`, which only `run_cli` can serve. It exits 0 when the input ends; if a stream fails, it
+    /// prints `err`, which then holds CLI900, and exits with `status`.
+    pub serve: bool,
 }
 
 /// Runs the command line `argv` (without the program's name), writes what it prints, and gives the exit status.
@@ -72,6 +78,9 @@ pub struct Outcome {
 #[unconfined]
 pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
     let o = run(game, info, argv);
+    if o.serve && cmd_mcp::serve() {
+        return OK;
+    }
     let _ = std::io::stdout().write_all(&o.out);
     let _ = std::io::stderr().write_all(&o.err);
     o.status
@@ -80,7 +89,7 @@ pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
 /// What `run_cli` does, with its output kept rather than written.
 pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> Outcome {
     let _ = game;
-    let mut o = Outcome { status: OK, out: Vec::new(), err: Vec::new() };
+    let mut o = Outcome { status: OK, out: Vec::new(), err: Vec::new(), serve: false };
     let binary = if info.name.is_empty() { "mimesis" } else { info.name };
     // Diagnostics are JSON when asked for anywhere on the line, even if it doesn't parse.
     let json = has(argv, "--json");
@@ -106,6 +115,14 @@ pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> Outcome {
         let fix = format!("run the game's own binary, such as `gilt_coast {} <game-dir>`", c.name());
         report(&mut o, p.json, Code::Usage, 0, message, fix);
         o.status = USAGE;
+        return o;
+    }
+    if c == Command::Mcp {
+        o.serve = true;
+        let message = "standard input or output failed while serving MCP".to_string();
+        let fix = format!("check that the client keeps both pipes open, then start `{binary} mcp` again");
+        report(&mut o, p.json, Code::Fault, 0, message, fix);
+        o.status = FAULT;
         return o;
     }
     let message = format!("`{binary} {}` is not implemented yet", c.name());
@@ -190,6 +207,7 @@ fn report(o: &mut Outcome, json: bool, c: Code, col: u32, message: String, fix: 
         Code::Usage => *b"CLI001",
         Code::UnknownFlag => *b"CLI002",
         Code::NotYet => *b"CLI003",
+        Code::Fault => *b"CLI900",
     };
     let d = Diagnostic {
         code,

@@ -1,0 +1,26 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `test_game`: a game binary with an empty `Game`, for tests of the commands that need a game binary, such as
+//! tools/mcp/tests/core.sh, before a real game exists (specs/0010-agent-interface.md, "Crates and binaries").
+
+use mimesis_cli::{run_cli, GameInfo, NoGame};
+use std::string::String;
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    let mut owned: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        owned.push(a);
+    }
+    let mut argv: Vec<&[u8]> = Vec::new();
+    for a in &owned {
+        argv.push(a.as_bytes());
+    }
+    let info = GameInfo { name: "test_game", input_map: "", presets: &[] };
+    let status = run_cli(&mut NoGame {}, &info, &argv);
+    if (0..=255).contains(&status) { status as u8 } else { 3 }
+}

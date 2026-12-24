@@ -1,0 +1,15 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `mcp`: the MCP server on standard input and output (specs/0010-agent-interface.md, "MCP server").
+
+/// What `initialize` reports as `serverInfo.version`.
+pub const VERSION: &str = "0.1.0";
+
+/// Serves until standard input ends: true then, false if a stream fails.
+#[partial]
+#[unconfined]
+pub fn serve() -> bool {
+    let mut server = mcp::Server::new(VERSION);
+    mcp::serve_stdio(&mut server)
+}

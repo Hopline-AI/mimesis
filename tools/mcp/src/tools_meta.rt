@@ -1,0 +1,60 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The tools about the server itself (specs/0010-agent-interface.md, "MCP server"): `diagnostics_list`.
+
+use crate::server::{bad_arguments, entry_json, only, Tool};
+use agent_diag::Ring;
+use diag::{Diagnostic, Severity};
+use json::{get_str, get_u64, present, Json, ObjectBuilder};
+use std::vec::Vec;
+
+pub const DIAGNOSTICS_LIST: Tool = Tool {
+    name: "diagnostics_list",
+    title: "List diagnostics",
+    description: "The diagnostics this server has reported, oldest first: of the last 1,024, those numbered since_seq \
+                  or later and at least min_severity severe. Pass the answer's next_seq as since_seq to get only newer \
+                  ones.",
+    input: "{\"type\":\"object\",\"properties\":{\
+            \"since_seq\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"the first seq to give; 0 if not given\"},\
+            \"min_severity\":{\"enum\":[\"info\",\"warning\",\"error\"],\"description\":\"info if not given\"}},\
+            \"additionalProperties\":false}",
+    output: "{\"type\":\"object\",\"properties\":{\
+             \"diagnostics\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\
+             \"next_seq\":{\"type\":\"integer\",\"minimum\":0}},\
+             \"required\":[\"diagnostics\",\"next_seq\"]}",
+};
+
+pub fn diagnostics_list(ring: &Ring, args: &Json) -> Result<Json, Diagnostic> {
+    only(args, &["since_seq", "min_severity"])?;
+    let since = if present(args, "since_seq") {
+        match get_u64(args, "arguments", "since_seq") {
+            Ok(n) => n,
+            Err(e) => return Err(bad_arguments(e.message())),
+        }
+    } else {
+        0
+    };
+    let min = if present(args, "min_severity") {
+        match get_str(args, "arguments", "min_severity") {
+            Ok(s) if s == "info" => Severity::Info,
+            Ok(s) if s == "warning" => Severity::Warning,
+            Ok(s) if s == "error" => Severity::Error,
+            Ok(s) => {
+                let message = format!("arguments.min_severity: wanted \"info\", \"warning\" or \"error\", found \"{s}\"");
+                return Err(bad_arguments(message));
+            }
+            Err(e) => return Err(bad_arguments(e.message())),
+        }
+    } else {
+        Severity::Info
+    };
+    let mut list = Vec::new();
+    for e in ring.since(since, min) {
+        list.push(entry_json(e));
+    }
+    let mut o = ObjectBuilder::new();
+    o.value("diagnostics", Json::Array(list));
+    o.u64("next_seq", ring.next_seq());
+    Ok(o.finish())
+}

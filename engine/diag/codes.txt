@@ -12,6 +12,7 @@ CLI003 error command not implemented yet
 CLI900 error internal fault
 GAM020 error race replay never finished
 GAM021 error unknown track or tuning hash
+MCP001 error tool arguments don't fit its input schema
 OBJ001 error OBJ or MTL syntax error: a statement with the wrong number of values, or a value that isn't one
 OBJ002 error an OBJ coordinate outside the world, 16384 m from the origin, or a number outside the fixed-point range
 OBJ003 error an OBJ face index that is 0 or names a vertex, texture coordinate or normal not defined before it

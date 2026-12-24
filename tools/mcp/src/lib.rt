@@ -1,0 +1,41 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The MCP server (specs/0010-agent-interface.md, "MCP server"): newline-delimited JSON-RPC 2.0 on standard input and
+//! output, the lifecycle, and the tool registry. Everything is proved but `serve_stdio`, the loop that moves lines.
+
+#![targets("x86_64-linux")]
+
+pub mod rpc;
+mod server;
+mod tools_meta;
+
+pub use server::{entry_json, Server, Tool, TOOLS, VERSIONS};
+
+use std::io::{BufRead, Write};
+use std::vec::Vec;
+
+/// Answers each line of standard input on standard output until the input ends. False if a stream fails.
+#[partial]
+#[unconfined]
+pub fn serve_stdio(server: &mut Server) -> bool {
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if let Some(answer) = server.handle(&line) {
+            if output.write_all(&answer).is_err() || output.flush().is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

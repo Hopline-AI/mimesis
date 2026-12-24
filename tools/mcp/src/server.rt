@@ -1,0 +1,258 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The server's lifecycle, its tool registry, and the state one process holds (specs/0010-agent-interface.md, "MCP
+//! server"). `handle` answers one line at a time, in order.
+
+use crate::rpc::{self, Fault, Message, INVALID_PARAMS, METHOD_NOT_FOUND};
+use crate::tools_meta;
+use agent_diag::{Entry, Ring};
+use diag::{Diagnostic, Severity};
+use json::{get_object, get_str, present, Json, ObjectBuilder};
+use std::string::String;
+use std::vec::Vec;
+
+/// The protocol versions served, newest first. A client that asks for another gets the newest.
+pub const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/// A tool as `tools/list` shows it. The schemas are JSON text, which the tests check.
+#[derive(Clone, Copy)]
+pub struct Tool {
+    /// The wire name: the logical name with `_` for `.`, as Claude's tool names allow no dots.
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub input: &'static str,
+    pub output: &'static str,
+}
+
+/// Every tool, in the order `tools/list` gives them.
+pub const TOOLS: [Tool; 1] = [tools_meta::DIAGNOSTICS_LIST];
+
+/// One loaded project, and the diagnostics reported to its client.
+#[derive(Drop)]
+pub struct Server {
+    /// `serverInfo.version`.
+    version: &'static str,
+    /// The index in `VERSIONS` of the version agreed on.
+    protocol: usize,
+    /// The last 1,024 diagnostics, which `diagnostics_list` reads.
+    pub ring: Ring,
+}
+
+/// The index in `VERSIONS` of the version a client asks for, or 0.
+fn agree(asked: &str) -> usize {
+    if asked == VERSIONS[1] {
+        1
+    } else if asked == VERSIONS[2] {
+        2
+    } else {
+        0
+    }
+}
+
+/// Whether the line holds only white space.
+fn blank(line: &[u8]) -> bool {
+    for b in line {
+        if *b != b' ' && *b != b'\t' && *b != b'\r' && *b != b'\n' {
+            return false;
+        }
+    }
+    true
+}
+
+/// A tool's schema as JSON.
+fn schema(text: &str) -> Json {
+    json::read(text.as_bytes()).unwrap_or(Json::Null)
+}
+
+/// What a failed call's `structuredContent` holds.
+const FAILURE: &str = "{\"type\":\"object\",\"properties\":{\"diagnostics\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\
+                       \"required\":[\"diagnostics\"]}";
+
+/// A tool's `outputSchema`: its result, or a failure. MCP has structured results conform to the schema, and some
+/// clients check failures against it too.
+fn output_schema(text: &str) -> Json {
+    let mut either = Vec::new();
+    either.push(schema(text));
+    either.push(schema(FAILURE));
+    let mut o = ObjectBuilder::new();
+    o.str("type", "object");
+    o.value("anyOf", Json::Array(either));
+    o.finish()
+}
+
+/// A diagnostic as the agent sees it (tools/agent_diag).
+pub fn entry_json(e: &Entry) -> Json {
+    let mut line = Vec::new();
+    agent_diag::write_json(e, &mut line);
+    json::read(&line).unwrap_or(Json::Null)
+}
+
+/// MCP001, for arguments that don't fit the tool's `inputSchema`.
+pub fn bad_arguments(message: String) -> Diagnostic {
+    Diagnostic {
+        code: *b"MCP001",
+        severity: Severity::Error,
+        file: String::new(),
+        line: 0,
+        col: 0,
+        message,
+        fix: String::from("call it with the arguments its inputSchema in tools/list describes"),
+        edits: Vec::new(),
+    }
+}
+
+/// MCP001 for the first member of `args` that isn't in `names`.
+pub fn only(args: &Json, names: &[&str]) -> Result<(), Diagnostic> {
+    if let Json::Object(members) = args {
+        for (name, _) in members {
+            if !names.contains(&name.as_str()) {
+                return Err(bad_arguments(format!("arguments.{name}: this tool has no such argument")));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Server {
+    pub fn new(version: &'static str) -> Server {
+        Server { version, protocol: 0, ring: Ring::new() }
+    }
+
+    /// The version agreed on, or the newest before `initialize`.
+    pub fn protocol(&self) -> &'static str {
+        match VERSIONS.get(self.protocol) {
+            Some(v) => v,
+            None => VERSIONS[0],
+        }
+    }
+
+    /// Whether the version agreed on has `structuredContent`, `outputSchema` and `title`, which 2025-03-26 lacks.
+    fn structured(&self) -> bool {
+        self.protocol != 2
+    }
+
+    /// The answer to one line from the client, as one line, or nothing for a notification, a response or a blank line.
+    pub fn handle(&mut self, line: &[u8]) -> Option<Vec<u8>> {
+        if blank(line) {
+            return None;
+        }
+        match rpc::parse(line) {
+            Err(f) => Some(rpc::error_line(f)),
+            Ok(Message::Request { id, method, params }) => Some(match self.request(method.as_str(), &params) {
+                Ok(result) => rpc::result_line(id, result),
+                Err((code, message)) => rpc::error_line(Fault { id, code, message }),
+            }),
+            Ok(_) => None,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: &Json) -> Result<Json, (i64, String)> {
+        if method == "initialize" {
+            self.initialize(params)
+        } else if method == "ping" {
+            Ok(Json::Object(Vec::new()))
+        } else if method == "tools/list" {
+            Ok(self.list())
+        } else if method == "tools/call" {
+            self.call(params)
+        } else {
+            Err((METHOD_NOT_FOUND, format!("unknown method `{method}`")))
+        }
+    }
+
+    fn initialize(&mut self, params: &Json) -> Result<Json, (i64, String)> {
+        let asked = match get_str(params, "params", "protocolVersion") {
+            Ok(v) => v,
+            Err(e) => return Err((INVALID_PARAMS, e.message())),
+        };
+        self.protocol = agree(asked);
+        let mut tools = ObjectBuilder::new();
+        tools.bool("listChanged", false);
+        let mut capabilities = ObjectBuilder::new();
+        capabilities.value("tools", tools.finish());
+        let mut info = ObjectBuilder::new();
+        info.str("name", "mimesis");
+        info.str("version", self.version);
+        let mut o = ObjectBuilder::new();
+        o.str("protocolVersion", self.protocol());
+        o.value("capabilities", capabilities.finish());
+        o.value("serverInfo", info.finish());
+        Ok(o.finish())
+    }
+
+    fn list(&self) -> Json {
+        let mut tools = Vec::new();
+        for t in TOOLS.iter() {
+            let mut o = ObjectBuilder::new();
+            o.str("name", t.name);
+            if self.structured() {
+                o.str("title", t.title);
+            }
+            o.str("description", t.description);
+            o.value("inputSchema", schema(t.input));
+            if self.structured() {
+                o.value("outputSchema", output_schema(t.output));
+            }
+            tools.push(o.finish());
+        }
+        let mut o = ObjectBuilder::new();
+        o.value("tools", Json::Array(tools));
+        o.finish()
+    }
+
+    fn call(&mut self, params: &Json) -> Result<Json, (i64, String)> {
+        let name = match get_str(params, "params", "name") {
+            Ok(n) => n,
+            Err(e) => return Err((INVALID_PARAMS, e.message())),
+        };
+        let none = Json::Object(Vec::new());
+        let args = if present(params, "arguments") {
+            match get_object(params, "params", "arguments") {
+                Ok(a) => a,
+                Err(e) => return Err((INVALID_PARAMS, e.message())),
+            }
+        } else {
+            &none
+        };
+        let outcome = if name == tools_meta::DIAGNOSTICS_LIST.name {
+            tools_meta::diagnostics_list(&self.ring, args)
+        } else {
+            return Err((INVALID_PARAMS, format!("unknown tool `{name}`: tools/list names them")));
+        };
+        Ok(match outcome {
+            Ok(value) => self.result(value, false),
+            Err(d) => {
+                let seq = self.ring.push(d, None, None);
+                let mut list = Vec::new();
+                for e in self.ring.since(seq, Severity::Info) {
+                    list.push(entry_json(e));
+                }
+                let mut o = ObjectBuilder::new();
+                o.value("diagnostics", Json::Array(list));
+                self.result(o.finish(), true)
+            }
+        })
+    }
+
+    /// A tool's result: `structuredContent`, and a text item with the same JSON for clients that read only text.
+    fn result(&self, value: Json, is_error: bool) -> Json {
+        let text = match String::from_utf8(json::write(&value)) {
+            Ok(t) => t,
+            Err(_) => String::new(),
+        };
+        let mut item = ObjectBuilder::new();
+        item.str("type", "text");
+        item.str("text", text.as_str());
+        let mut content = Vec::new();
+        content.push(item.finish());
+        let mut o = ObjectBuilder::new();
+        o.value("content", Json::Array(content));
+        if self.structured() {
+            o.value("structuredContent", value);
+        }
+        o.bool("isError", is_error);
+        o.finish()
+    }
+}
