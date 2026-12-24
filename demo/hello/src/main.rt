@@ -1,14 +1,15 @@
-//! Prints one line computed with the engine's `Vec2`.
+//! Prints one line computed with the engine's fixed-point `Vec2`.
 
-use engine_core::Vec2;
+use fixed::{Fx, Vec2};
 
 // `println!` does IO, so `main` has to be unconfined, and then it can't promise anything. The calls below
-// still have goals: `add` and `scale` require that nothing overflows, which the default tactic proves from
-// the `ensures` of `new` and `add`.
+// still have goals: `from_int`, `add` and `scale` require that nothing overflows, which the default tactic
+// proves from the constants and the `ensures` of `from_int`, `new` and `add`.
 #[unconfined]
 fn main() {
-    let start = Vec2::new(3, 4);
-    let step = Vec2::new(1, 2);
-    let end = start.add(step).scale(10);
-    println!("hello from mimesis: (3, 4) + (1, 2), times 10, is ({}, {})", end.x, end.y);
+    let start = Vec2::new(Fx::from_int(3), Fx::from_int(4));
+    let step = Vec2::new(Fx::from_int(1), Fx::from_int(2));
+    let end = start.add(step).scale(Fx::from_int(10));
+    // `Fx` is Q16.16: the whole part is the raw value over 65,536.
+    println!("hello from mimesis: (3, 4) + (1, 2), times 10, is ({}, {})", end.x.raw / 65536, end.y.raw / 65536);
 }

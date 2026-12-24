@@ -289,6 +289,37 @@ fn world_bounds_and_blends() {
     assert!(Vec3::X.scale(Fx::from_int(-3)).x.raw == -196608 && Vec2::Y.sub_sat(Vec2::Y).y.raw == 0);
 }
 
+// The tests of engine/core's Vec2, on the Vec2 that replaced it, and its two other per-coordinate operations.
+
+#[test]
+fn vec2_add_is_per_coordinate() {
+    let sum = Vec2::new(Fx::from_int(3), Fx::from_int(4)).add(Vec2::new(Fx::from_int(1), Fx { raw: -131073 }));
+    assert!(sum.x.raw == 4 * 65536 && sum.y.raw == 4 * 65536 - 131073);
+}
+
+#[test]
+fn vec2_sub_is_per_coordinate() {
+    let d = Vec2::new(Fx::from_int(3), Fx { raw: 1 }).sub(Vec2::new(Fx::from_int(5), Fx { raw: -1 }));
+    assert!(d.x.raw == -131072 && d.y.raw == 2);
+}
+
+#[test]
+fn vec2_scale_is_per_coordinate() {
+    let v = Vec2::new(Fx::from_int(4), Fx::from_int(-6));
+    let scaled = v.scale(Fx::from_int(10));
+    assert!(scaled.x.raw == 40 * 65536 && scaled.y.raw == -60 * 65536);
+    let halved = v.scale(Fx::HALF);
+    assert!(halved.x.raw == 2 * 65536 && halved.y.raw == -3 * 65536);
+}
+
+#[test]
+fn vec2_lerp_is_per_coordinate() {
+    let (a, b) = (Vec2::new(Fx::ZERO, Fx::from_int(10)), Vec2::new(Fx::from_int(4), Fx::from_int(-10)));
+    let quarter = Vec2::lerp(a, b, Fx { raw: 16384 });
+    assert!(quarter.x.raw == 65536 && quarter.y.raw == 5 * 65536);
+    assert!(Vec2::lerp(a, b, Fx::ZERO).y.raw == 10 * 65536 && Vec2::lerp(a, b, Fx::ONE).x.raw == 4 * 65536);
+}
+
 /// `sin(2π·i/65536)` in Q30, from the table's first quarter turn by `sin(π - x) = sin x` and `sin(x + π) = -sin x`.
 fn sin_q30(i: u32) -> i64
     requires { i < 65536 }
