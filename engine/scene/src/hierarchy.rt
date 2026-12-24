@@ -1,0 +1,380 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The transform hierarchy (specs/0005-ecs-scene.md, "engine/scene"). `set_parent` links an entity under another
+//! and refuses a link that would close a cycle or put an entity more than `MAX_DEPTH` steps below its root.
+//! `propagate` gives every entity with a `Transform` its `GlobalTransform`, parents before children.
+//!
+//! An entity is a root when it has no `Parent`, or its parent has no `Transform` (it may be despawned). Its depth
+//! is how many parents with a `Transform` are above it in a row, at most `MAX_DEPTH`.
+
+use components::{GlobalTransform, Parent, Transform};
+use ecs::{EcsError, Entity, SparseSet};
+use fixed::{Fx, Vec3};
+use fixed_geom::Quat;
+use std::vec::Vec;
+
+ghost { from Rattle.components.specs.Gen use GlobalTransform-InRange as GlobalTransform_InRange };
+ghost { from Rattle.ecs.specs use All };
+
+/// How many `Parent` steps an entity may be below its root.
+pub const MAX_DEPTH: u8 = 16;
+
+/// Why `set_parent` refused. The `Parent` set is as it was before the call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SceneErr {
+    /// The child would be its own ancestor.
+    Cycle,
+    /// The child, or an entity below it, would be more than `MAX_DEPTH` steps below its root.
+    TooDeep,
+    /// The child's index is beyond the `Parent` set's entity capacity.
+    Stale,
+    /// The `Parent` set is full.
+    Full,
+}
+
+/// An entity with a `Transform`, at its depth. Sorting compares the depth, then the entity's index.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Slot {
+    depth: u8,
+    entity: Entity,
+}
+
+/// The order `propagate` visits transforms in, kept between calls and rebuilt only when it is out of date.
+#[derive(Drop)]
+pub struct Hierarchy {
+    /// Every entity with a `Transform`, sorted by depth and then index, so parents come before children.
+    order: Vec<Slot>,
+    /// Each entity's depth, by index.
+    depth: Vec<u8>,
+    /// What `despawn_recursive` is about to despawn.
+    doomed: Vec<Entity>,
+    /// Set by `set_parent` and `despawn_recursive`: `order` must be rebuilt.
+    dirty: bool,
+}
+
+impl Hierarchy {
+    /// Room for entities with indices below `entity_cap`, so that rebuilding the order and despawning a subtree
+    /// allocate nothing. This is the only allocation.
+    pub fn with_capacity(entity_cap: u32) -> Result<Hierarchy, EcsError> {
+        let cap = entity_cap as usize;
+        let mut order: Vec<Slot> = Vec::new();
+        let mut depth: Vec<u8> = Vec::new();
+        let mut doomed: Vec<Entity> = Vec::new();
+        if order.try_reserve_exact(cap).is_err()
+            || depth.try_reserve_exact(cap).is_err()
+            || doomed.try_reserve_exact(cap).is_err()
+        {
+            return Err(EcsError::Alloc);
+        }
+        depth.resize(cap, 0);
+        Ok(Hierarchy { order, depth, doomed, dirty: true })
+    }
+
+    /// `e`'s depth when the order was last rebuilt.
+    fn depth_of(&self, e: Entity) -> u8 {
+        let i = e.index as usize;
+        if i < self.depth.len() { self.depth[i] } else { 0 }
+    }
+
+    /// The depth `e` has if its parent's recorded depth is right: one more than its parent's, at most
+    /// `MAX_DEPTH`, or 0 when it is a root.
+    fn expected(&self, local: &SparseSet<Transform>, parents: &SparseSet<Parent>, e: Entity) -> u8 {
+        let Some(p) = parents.get(e) else {
+            return 0;
+        };
+        if local.index_of(p.entity).is_none() {
+            return 0;
+        }
+        let d = self.depth_of(p.entity);
+        if d < MAX_DEPTH { d + 1 } else { MAX_DEPTH }
+    }
+
+    /// Whether `order` still lists exactly `local`'s entities, each at the depth `parents` gives it. The entries
+    /// are distinct, so the same count and every entry in `local` mean the same entities.
+    fn fresh(&self, local: &SparseSet<Transform>, parents: &SparseSet<Parent>) -> bool {
+        if self.dirty || self.order.len() != local.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.order.len() {
+            let s = self.order[i];
+            if local.index_of(s.entity).is_none() || s.depth != self.expected(local, parents, s.entity) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Lists `local`'s entities by depth and index.
+    fn rebuild(&mut self, local: &SparseSet<Transform>, parents: &SparseSet<Parent>) {
+        self.order.clear();
+        let mut i: usize = 0;
+        while i < local.len() {
+            let e = local.owner_at(i);
+            let d = climb(local, parents, e);
+            let at = e.index as usize;
+            if at < self.depth.len() {
+                self.depth[at] = d;
+            }
+            self.order.push(Slot { depth: d, entity: e });
+            i += 1;
+        }
+        self.order.sort_unstable();
+        self.dirty = false;
+    }
+}
+
+/// How many parents with a `Transform` are above `e` in a row, at most `MAX_DEPTH`.
+fn climb(local: &SparseSet<Transform>, parents: &SparseSet<Parent>, e: Entity) -> u8 {
+    let mut cur = e;
+    let mut d: u8 = 0;
+    while d < MAX_DEPTH {
+        let Some(p) = parents.get(cur) else {
+            return d;
+        };
+        if local.index_of(p.entity).is_none() {
+            return d;
+        }
+        cur = p.entity;
+        d += 1;
+    }
+    d
+}
+
+/// Makes `parent` the parent of `child`, or, with `None`, makes `child` a root. On success, following `Parent`
+/// from `child` reaches an entity without one within `MAX_DEPTH` steps, so the link closed no cycle; no entity
+/// below `child` ends up more than `MAX_DEPTH` steps below its root either. On failure nothing changes.
+pub fn set_parent(h: &mut Hierarchy, parents: &mut SparseSet<Parent>, child: Entity, parent: Option<Entity>)
+    -> Result<(), SceneErr>
+    ensures { result ≡ Ok tt → specs.RootWithin parents.new.owners parents.new.dense 16 child }
+{
+    let was = match parents.get(child) {
+        Some(p) => Some(*p),
+        None => None,
+    };
+    match parent {
+        Some(p) => match parents.insert(child, Parent { entity: p }) {
+            Ok(()) => {}
+            Err(EcsError::Full) => return Err(SceneErr::Full),
+            Err(_) => return Err(SceneErr::Stale),
+        },
+        None => {
+            let _ = parents.remove(child);
+        }
+    }
+    let depth = match to_root(parents, child) {
+        Ok(d) => d,
+        Err(err) => {
+            restore(parents, child, was);
+            return Err(err);
+        }
+    };
+    if deepens_past_limit(parents, child, depth) {
+        restore(parents, child, was);
+        return Err(SceneErr::TooDeep);
+    }
+    h.dirty = true;
+    Ok(())
+}
+
+/// How many `Parent` steps up from `child` the first entity without one is, if that is at most `MAX_DEPTH`.
+fn to_root(parents: &SparseSet<Parent>, child: Entity) -> Result<u8, SceneErr>
+    ensures {
+        (d : ℕ) → result ≡ Ok d → (d ≤ 16) × specs.RootWithin parents.now.owners parents.now.dense 16 child
+    }
+{
+    let mut cur = child;
+    let mut steps: u8 = 0;
+    loop {
+        let Some(p) = parents.get(cur) else {
+            return Ok(steps);
+        };
+        if p.entity == child {
+            return Err(SceneErr::Cycle);
+        }
+        if steps == MAX_DEPTH {
+            return Err(SceneErr::TooDeep);
+        }
+        cur = p.entity;
+        steps += 1;
+    }
+}
+
+/// Whether some entity `k` steps below `child`, with `child` itself `depth` steps below its root, is more than
+/// `MAX_DEPTH` steps below its root.
+// ponytail: follows every parented entity's chain, up to 17 lookups each; keep a children index if reparenting in
+// a large world every tick gets slow.
+fn deepens_past_limit(parents: &SparseSet<Parent>, child: Entity, depth: u8) -> bool {
+    let mut i: usize = 0;
+    while i < parents.len() {
+        if let Some(k) = steps_up(parents, parents.owner_at(i), child) {
+            if k as u32 + depth as u32 > MAX_DEPTH as u32 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// How many `Parent` steps up from `e` `ancestor` is, if it is at most `MAX_DEPTH`: 0 when `e` is `ancestor`.
+fn steps_up(parents: &SparseSet<Parent>, e: Entity, ancestor: Entity) -> Option<u8> {
+    let mut cur = e;
+    let mut steps: u8 = 0;
+    loop {
+        if cur == ancestor {
+            return Some(steps);
+        }
+        if steps == MAX_DEPTH {
+            return None;
+        }
+        let Some(p) = parents.get(cur) else {
+            return None;
+        };
+        cur = p.entity;
+        steps += 1;
+    }
+}
+
+/// Puts back the `Parent` that `child` had, or none.
+fn restore(parents: &mut SparseSet<Parent>, child: Entity, was: Option<Parent>) {
+    match was {
+        Some(p) => {
+            let _ = parents.insert(child, p);
+        }
+        None => {
+            let _ = parents.remove(child);
+        }
+    }
+}
+
+/// A world `despawn_recursive` can despawn from: its `Parent` set, and a despawn that drops every component.
+pub trait Tree {
+    fn parents(&self) -> &SparseSet<Parent>;
+    fn despawn(&mut self, e: Entity) -> bool;
+}
+
+/// Despawns `root` and every entity below it, and returns how many were alive. Allocates nothing while the
+/// hierarchy's capacity covers the world's.
+pub fn despawn_recursive<W: Tree>(h: &mut Hierarchy, w: &mut W, root: Entity) -> u32 {
+    h.doomed.clear();
+    h.doomed.push(root);
+    let parents = w.parents();
+    let mut i: usize = 0;
+    while i < parents.len() {
+        let e = parents.owner_at(i);
+        if e != root && steps_up(parents, e, root).is_some() {
+            h.doomed.push(e);
+        }
+        i += 1;
+    }
+    let mut despawned: u32 = 0;
+    let mut j: usize = 0;
+    while j < h.doomed.len() {
+        if w.despawn(h.doomed[j]) {
+            despawned = despawned.saturating_add(1);
+        }
+        j += 1;
+    }
+    h.dirty = true;
+    despawned
+}
+
+/// Gives every entity in `local` its `GlobalTransform` in `global`: a root's is its `Transform`, and any other's
+/// is `compose` of its parent's and its own. Drops the `GlobalTransform` of entities without a `Transform`. An
+/// entity that `global` has no room for gets none.
+pub fn propagate(
+    h: &mut Hierarchy,
+    local: &SparseSet<Transform>,
+    parents: &SparseSet<Parent>,
+    global: &mut SparseSet<GlobalTransform>,
+)
+    requires { All GlobalTransform_InRange global.old.dense }
+    ensures { All GlobalTransform_InRange global.new.dense }
+{
+    if !h.fresh(local, parents) {
+        h.rebuild(local, parents);
+        prune(local, global);
+    }
+    let mut i: usize = 0;
+    while i < h.order.len() {
+        let e = h.order[i].entity;
+        if let Some(c) = local.get(e) {
+            let g = placed(local, parents, global, e, c);
+            // Matched rather than dropped, so that each outcome's ensures is in view of the range proof.
+            match global.insert(e, g) {
+                Ok(()) => {}
+                Err(_) => {}
+            }
+        }
+        i += 1;
+    }
+}
+
+/// The `GlobalTransform` of `e`, whose `Transform` is `c`: `compose` of its parent's from `global` and `c`, or `c`'s
+/// own when it is a root.
+fn placed(
+    local: &SparseSet<Transform>,
+    parents: &SparseSet<Parent>,
+    global: &SparseSet<GlobalTransform>,
+    e: Entity,
+    c: &Transform,
+) -> GlobalTransform
+    ensures { GlobalTransform_InRange result }
+{
+    if let Some(p) = parents.get(e) {
+        if local.index_of(p.entity).is_some() {
+            if let Some(above) = global.get(p.entity) {
+                return compose(above, c);
+            }
+        }
+    }
+    root(c)
+}
+
+/// Drops the `GlobalTransform` of every entity without a `Transform`.
+fn prune(local: &SparseSet<Transform>, global: &mut SparseSet<GlobalTransform>)
+    requires { All GlobalTransform_InRange global.old.dense }
+    ensures { All GlobalTransform_InRange global.new.dense }
+{
+    let mut i: usize = 0;
+    while i < global.len() {
+        let e = global.owner_at(i);
+        if local.index_of(e).is_some() {
+            i += 1;
+        } else {
+            let _ = global.remove(e);
+        }
+    }
+}
+
+/// `c` under a parent at `p`: `pos = p.pos + p.rot.rotate(c.pos · p.scale)`, `rot = p.rot · c.rot` normalized and
+/// `scale = p.scale · c.scale`, each saturating and then clamped to `GlobalTransform`'s ranges.
+pub fn compose(p: &GlobalTransform, c: &Transform) -> GlobalTransform
+    ensures { GlobalTransform_InRange result }
+{
+    let k = p.scale;
+    let scaled = Vec3 { x: c.pos.x.mul_sat(k), y: c.pos.y.mul_sat(k), z: c.pos.z.mul_sat(k) };
+    in_range(p.pos.add_sat(p.rot.rotate(scaled)), p.rot.mul(c.rot), k.mul_sat(c.scale))
+}
+
+/// A root's `GlobalTransform`: its `Transform`, clamped to the ranges, which a stored `Transform` is already in.
+pub fn root(c: &Transform) -> GlobalTransform
+    ensures { GlobalTransform_InRange result }
+{
+    in_range(c.pos, c.rot, c.scale)
+}
+
+/// The position clamped to the world, ±16,384 m, and the scale to [1/16, 64].
+fn in_range(pos: Vec3, rot: Quat, scale: Fx) -> GlobalTransform
+    ensures { GlobalTransform_InRange result }
+{
+    let (lo, hi) = (Fx { raw: -1073741824 }, Fx { raw: 1073741824 });
+    GlobalTransform {
+        pos: Vec3 { x: pos.x.clamp(lo, hi), y: pos.y.clamp(lo, hi), z: pos.z.clamp(lo, hi) },
+        rot,
+        scale: scale.clamp(Fx { raw: 4096 }, Fx { raw: 4194304 }),
+    }
+}

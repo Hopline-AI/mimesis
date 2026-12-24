@@ -1,0 +1,45 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.components.specs.Gen use GlobalTransform-InRange
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.ecs.specs use All
+from Rattle.scene.crate.given use
+    ecs-sparse-SparseSet-is_parametric-goal, hierarchy-propagate-given, hierarchy-prune-given, hierarchy-steps_up-given,
+    hierarchy-to_root-given
+from Rattle.scene.specs use RootWithin
+from RattleGenerated.Prelude use ℕ, ◌-◌, ◌≤◌
+
+-- `SparseSet`'s invariant sees `dense` only through its length, which doesn't depend on how a value is read.
+pub ecs-sparse-SparseSet-is_parametric {𝓁} : ecs-sparse-SparseSet-is_parametric-goal {𝓁}
+ecs-sparse-SparseSet-is_parametric _ _ _ _ _ =
+  ( λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } }
+  , λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } } )
+
+-- Reaching a root from `cur` within the steps left reaches one from `child` within 16.
+abbrev pub hierarchy-to_root {𝓁} : hierarchy-to_root-given {𝓁, _}
+hierarchy-to_root = record {
+  loop-parents = λ now. (now.steps ≤ 16)
+    × (RootWithin now.parents.now.owners now.parents.now.dense (16 - now.steps) now.cur
+       → RootWithin now.parents.now.owners now.parents.now.dense 16 now.child);
+}
+
+abbrev pub hierarchy-steps_up {𝓁} : hierarchy-steps_up-given {𝓁, _}
+hierarchy-steps_up = record {
+  loop-cur = λ now. now.steps ≤ 16;
+}
+
+-- Each value inserted is in range, so the set's values stay in range.
+abbrev pub hierarchy-propagate {𝓁} : hierarchy-propagate-given {𝓁, _}
+hierarchy-propagate = record {
+  loop-i = λ now. All GlobalTransform-InRange now.global.old.dense;
+}
+
+-- Removing keeps the rest, so the set's values stay in range.
+abbrev pub hierarchy-prune {𝓁} : hierarchy-prune-given {𝓁, _}
+hierarchy-prune = record {
+  loop-i = λ now. All GlobalTransform-InRange now.global.old.dense;
+}

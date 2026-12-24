@@ -1,0 +1,17 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- What `set_parent`'s contract is stated in (specs/0005-ecs-scene.md, "engine/scene").
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.components.types use generated-types-Parent
+from Rattle.ecs.specs use Absent, HoldsAt
+from Rattle.ecs.types use entity-Entity
+from std.Logic use ◌⊎◌
+from std.List use List
+
+-- Following `Parent` from `e` at most `n` times reaches an entity that has none.
+unfoldable pub RootWithin : List entity-Entity → List generated-types-Parent → ℕ → entity-Entity → Type 0
+RootWithin os ps zero e = Absent os e
+RootWithin os ps (suc n) e =
+  Absent os e ⊎ ((p : generated-types-Parent) × HoldsAt os ps e p × RootWithin os ps n p.entity)
