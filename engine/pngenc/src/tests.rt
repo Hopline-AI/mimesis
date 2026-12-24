@@ -1,0 +1,124 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{MAX_WIDTH, PngError, adler32, encode_rgba8, fnv1a64};
+
+#[partial]
+fn byte(bytes: &[u8], at: usize) -> u32 {
+    match bytes.get(at) {
+        Some(value) => *value as u32,
+        None => panic!(),
+    }
+}
+
+#[partial]
+fn be32(bytes: &[u8], at: usize) -> u32 {
+    byte(bytes, at) << 24 | byte(bytes, at.wrapping_add(1)) << 16 | byte(bytes, at.wrapping_add(2)) << 8
+        | byte(bytes, at.wrapping_add(3))
+}
+
+#[test]
+#[partial]
+fn checksums_match_known_vectors() {
+    // CRC-32 (IEEE) and Adler-32 check values, from the zlib and RFC 1950 definitions.
+    assert!(fixed::crc32(b"") == 0);
+    assert!(fixed::crc32(b"123456789") == 0xCBF4_3926);
+    assert!(fixed::crc32(b"IEND") == 0xAE42_6082);
+    assert!(adler32(b"") == 1);
+    assert!(adler32(b"a") == 0x0062_0062);
+    assert!(adler32(b"Wikipedia") == 0x11E6_0398);
+    assert!(adler32(b"123456789") == 0x091E_01DE);
+    // FNV-1a 64 of the empty input is the offset basis.
+    assert!(fnv1a64(b"") == 0xCBF2_9CE4_8422_2325);
+    assert!(fnv1a64(b"a") == 0xAF63_DC4C_8601_EC8C);
+    assert!(fnv1a64(b"foobar") == 0x8594_4171_F739_67E8);
+}
+
+#[test]
+#[partial]
+fn refuses_sizes_png_cannot_hold_and_writes_nothing() {
+    let mut out = Vec::new();
+    out.push(7u8);
+    assert!(encode_rgba8(0, 1, &[], &mut out) == Err(PngError::BadSize));
+    assert!(encode_rgba8(1, 0, &[], &mut out) == Err(PngError::BadSize));
+    assert!(encode_rgba8(MAX_WIDTH + 1, 1, &[], &mut out) == Err(PngError::BadSize));
+    assert!(encode_rgba8(1, 0x8000_0000, &[], &mut out) == Err(PngError::BadSize));
+    assert!(encode_rgba8(2, 2, &[0; 15], &mut out) == Err(PngError::BadLength));
+    assert!(encode_rgba8(2, 2, &[0; 17], &mut out) == Err(PngError::BadLength));
+    assert!(out.len() == 1);
+}
+
+#[test]
+#[partial]
+fn one_pixel_is_the_smallest_rgba_png() {
+    let mut out = Vec::new();
+    assert!(encode_rgba8(1, 1, &[0x11, 0x22, 0x33, 0x44], &mut out) == Ok(()));
+    let o = out.as_slice();
+    // Signature, IHDR (13 bytes), IDAT (zlib: 2 + one block of 5 + 5 raw bytes + 4), IEND.
+    assert!(o.len() == 8 + 25 + 12 + 16 + 12);
+    assert!(byte(o, 0) == 0x89 && byte(o, 1) == 0x50 && byte(o, 2) == 0x4E && byte(o, 3) == 0x47);
+    assert!(be32(o, 8) == 13 && be32(o, 12) == 0x4948_4452);
+    assert!(be32(o, 16) == 1 && be32(o, 20) == 1);
+    assert!(byte(o, 24) == 8 && byte(o, 25) == 6 && byte(o, 26) == 0 && byte(o, 27) == 0 && byte(o, 28) == 0);
+    let ihdr = match o.get(12..29) {
+        Some(body) => body,
+        None => panic!(),
+    };
+    assert!(be32(o, 29) == fixed::crc32(ihdr));
+    assert!(be32(o, 33) == 16 && be32(o, 37) == 0x4944_4154);
+    // zlib header, a final stored block of LEN 5 and NLEN !5, filter 0, the pixel, Adler-32 of the raw bytes.
+    assert!(byte(o, 41) == 0x78 && byte(o, 42) == 0x01 && byte(o, 43) == 1);
+    assert!(byte(o, 44) == 5 && byte(o, 45) == 0 && byte(o, 46) == 0xFA && byte(o, 47) == 0xFF);
+    assert!(byte(o, 48) == 0 && byte(o, 49) == 0x11 && byte(o, 50) == 0x22 && byte(o, 51) == 0x33 && byte(o, 52) == 0x44);
+    assert!(be32(o, 53) == adler32(&[0, 0x11, 0x22, 0x33, 0x44]));
+    let idat = match o.get(37..57) {
+        Some(body) => body,
+        None => panic!(),
+    };
+    assert!(be32(o, 57) == fixed::crc32(idat));
+    assert!(be32(o, 61) == 0 && be32(o, 65) == 0x4945_4E44 && be32(o, 69) == 0xAE42_6082);
+}
+
+#[test]
+#[partial]
+fn appends_after_what_the_buffer_holds() {
+    let mut out = Vec::new();
+    out.push(1u8);
+    out.push(2u8);
+    assert!(encode_rgba8(1, 1, &[0, 0, 0, 0], &mut out) == Ok(()));
+    let o = out.as_slice();
+    assert!(o.len() == 2 + 73 && byte(o, 0) == 1 && byte(o, 1) == 2 && byte(o, 2) == 0x89);
+}
+
+#[test]
+#[partial]
+fn splits_rows_into_stored_blocks_of_whole_rows() {
+    // 4,000 wide: a row and its filter byte are 16,001 bytes, so a block holds 4 rows and 9 rows take 3 blocks.
+    let w = 4000;
+    let h = 9;
+    let pixels = vec![0xABu8; 4000 * 4 * 9];
+    let mut out = Vec::new();
+    assert!(encode_rgba8(w, h, pixels.as_slice(), &mut out) == Ok(()));
+    let o = out.as_slice();
+    let idat_len = be32(o, 33) as usize;
+    assert!(idat_len == 2 + 3 * 5 + 9 * 16001 + 4);
+    let mut at: usize = 43;
+    for block in 0..3 {
+        let rows = if block < 2 { 4 } else { 1 };
+        let len = rows * 16001;
+        assert!(byte(o, at) == if block == 2 { 1 } else { 0 });
+        assert!(byte(o, at.wrapping_add(1)) | byte(o, at.wrapping_add(2)) << 8 == len);
+        assert!(byte(o, at.wrapping_add(3)) | byte(o, at.wrapping_add(4)) << 8 == 0xFFFF - len);
+        // Each row starts with filter 0; the next row's filter byte follows 16,000 pixel bytes later.
+        assert!(byte(o, at.wrapping_add(5)) == 0 && byte(o, at.wrapping_add(6)) == 0xAB);
+        assert!(rows == 1 || byte(o, at.wrapping_add(5 + 16001)) == 0);
+        at = at.wrapping_add(5 + len as usize);
+    }
+    assert!(at.wrapping_add(4) == 41 + idat_len);
+    // The widest row fits one block exactly as a single row.
+    let wide = vec![0u8; MAX_WIDTH as usize * 4];
+    let mut out = Vec::new();
+    assert!(encode_rgba8(MAX_WIDTH, 1, wide.as_slice(), &mut out) == Ok(()));
+    let o = out.as_slice();
+    assert!(byte(o, 43) == 1 && (byte(o, 44) | byte(o, 45) << 8) == MAX_WIDTH * 4 + 1);
+}

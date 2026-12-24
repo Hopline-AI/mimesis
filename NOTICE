@@ -49,3 +49,9 @@ This repository includes third-party material:
 - tools/json/tests/suite/cases/: the y_ and n_ files of test_parsing from
   https://github.com/nst/JSONTestSuite at 1ef36fa, Copyright (c) 2016 Nicolas
   Seriot, licensed under the MIT License (tools/json/tests/suite/cases/LICENSE).
+
+- engine/pngenc/src/png.rt: ported from https://github.com/avias8/rpui
+  (crates/rpui/src/png.rt at ae40c408f9b067586773701397634d4dff2b9502),
+  Copyright 2026 the RPUI authors, licensed under the Apache License,
+  Version 2.0.
+  https://www.apache.org/licenses/LICENSE-2.0

@@ -1,0 +1,22 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The PNG encoder for screenshots and fnv1a64 for golden images (specs/0008-platform.md). pattern/ writes a PNG that
+# scripts/tests/check-png.py decodes with zlib.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "pngenc",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/fixed",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":pngenc",
+)

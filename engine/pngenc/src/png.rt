@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 the RPUI authors
+// Ported from avias8/rpui crates/rpui/src/png.rt at ae40c408f9b067586773701397634d4dff2b9502.
+// Modified by Hopline Private Limited: RGBA8 from a pixel slice instead of RGB from a canvas, written straight into
+// the caller's buffer, with `Err` for sizes PNG can't hold, stored blocks of whole rows, CRC-32 from engine/fixed,
+// and proved.
+
+//! A minimal PNG encoder: one IDAT of stored (uncompressed) deflate blocks, with CRC-32 and Adler-32. No compression
+//! library needed.
+
+use fixed::crc32;
+
+/// What stops an image from being encoded. Nothing is written when one is returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PngError {
+    /// The width is 0 or above `MAX_WIDTH`, or the height is 0 or above PNG's 2^31 - 1.
+    BadSize,
+    /// `pixels` isn't `w × h × 4` bytes long.
+    BadLength,
+    /// The image data doesn't fit one IDAT chunk (2^31 - 1 bytes).
+    TooLarge,
+}
+
+/// The widest image whose rows, with their filter byte, fit one stored block of 65,535 bytes.
+pub const MAX_WIDTH: u32 = 16383;
+/// PNG's limit on the height and on a chunk's length.
+const PNG_MAX: usize = 0x7FFF_FFFF;
+const STORED_MAX: usize = 65535;
+const ADLER_MOD: u32 = 65521;
+const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn push_be(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+/// Writes a chunk's length (0 for now, see `end_chunk`) and type, and returns where the type starts.
+fn begin_chunk(out: &mut Vec<u8>, kind: &[u8; 4]) -> usize {
+    push_be(out, 0);
+    let start = out.len();
+    out.extend_from_slice(kind);
+    start
+}
+
+/// Fills in the length of the chunk whose type starts at `start` and appends its CRC over type and data.
+fn end_chunk(out: &mut Vec<u8>, start: usize) {
+    let crc = match out.get(start..) {
+        Some(body) => crc32(body),
+        None => 0,
+    };
+    // encode_rgba8 refuses images whose chunks would pass 2^31 - 1 bytes, so the length always fits.
+    let len = match u32::try_from(out.len().saturating_sub(start).saturating_sub(4)) {
+        Ok(len) => len,
+        Err(_) => u32::MAX,
+    };
+    let bytes = len.to_be_bytes();
+    if start >= 4 {
+        for i in 0..4 {
+            if let Some(slot) = out.get_mut(start - 4 + i) {
+                *slot = bytes[i];
+            }
+        }
+    }
+    push_be(out, crc);
+}
+
+/// Adler-32's running sums after `bytes`. The sums are reduced on the way in as well as out, so any state is safe.
+fn adler(state: (u32, u32), bytes: &[u8]) -> (u32, u32) {
+    let (mut a, mut b) = state;
+    for byte in bytes {
+        a = (a % ADLER_MOD + *byte as u32) % ADLER_MOD;
+        b = (b % ADLER_MOD + a) % ADLER_MOD;
+    }
+    (a, b)
+}
+
+pub fn adler32(bytes: &[u8]) -> u32 {
+    let (a, b) = adler((1, 0), bytes);
+    b << 16 | a
+}
+
+/// Appends `w × h` RGBA8 pixels, top row first, to `out` as a PNG file. `pixels` must be `w × h × 4` bytes. On `Err`
+/// nothing is written.
+pub fn encode_rgba8(w: u32, h: u32, pixels: &[u8], out: &mut Vec<u8>) -> Result<(), PngError> {
+    if w == 0 || w > MAX_WIDTH || h == 0 || h as usize > PNG_MAX {
+        return Err(PngError::BadSize);
+    }
+    let stride = w as usize * 4;
+    let rows = h as usize;
+    if pixels.len() != stride * rows {
+        return Err(PngError::BadLength);
+    }
+    // The zlib stream: a 2-byte header, a 5-byte header per block of at least one row, the rows, and Adler-32.
+    if pixels.len() > PNG_MAX || 2 + pixels.len() + rows * 6 + 4 > PNG_MAX {
+        return Err(PngError::TooLarge);
+    }
+
+    out.extend_from_slice(&SIGNATURE);
+    let start = begin_chunk(out, b"IHDR");
+    push_be(out, w);
+    push_be(out, h);
+    // 8 bits per sample, colour type 6 (RGBA), deflate, filter method 0, no interlace.
+    out.extend_from_slice(&[8, 6, 0, 0, 0]);
+    end_chunk(out, start);
+
+    let start = begin_chunk(out, b"IDAT");
+    // zlib header: deflate with a 32 KiB window, no dictionary, fastest; 0x7801 is a multiple of 31.
+    out.extend_from_slice(&[0x78, 0x01]);
+    let row_len = stride + 1;
+    let rows_per_block = STORED_MAX / row_len;
+    let mut rows_left = rows;
+    let mut in_block: usize = 0;
+    let mut sums = (1, 0);
+    for row in pixels.chunks_exact(stride) {
+        if in_block == 0 {
+            // A stored block: final flag, then LEN and its complement NLEN, little-endian.
+            let count = if rows_per_block < rows_left { rows_per_block } else { rows_left };
+            rows_left -= count;
+            in_block = count;
+            let len = (count * row_len & 0xFFFF) as u16;
+            out.push(if rows_left == 0 { 1 } else { 0 });
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+        }
+        // Each row starts with filter type 0, none.
+        out.push(0);
+        out.extend_from_slice(row);
+        sums = adler(adler(sums, &[0]), row);
+        in_block = in_block.saturating_sub(1);
+    }
+    let (a, b) = sums;
+    push_be(out, b << 16 | a);
+    end_chunk(out, start);
+
+    let start = begin_chunk(out, b"IEND");
+    end_chunk(out, start);
+    Ok(())
+}
