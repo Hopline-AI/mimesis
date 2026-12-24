@@ -151,4 +151,11 @@ fn a_game_binary_runs_the_game_commands() {
     assert!(o.status == ERROR && has_text(&o.err, "`gilt_coast headless` is not implemented yet"));
     let o = run(&mut NoGame {}, &info, &line(&["--help"]));
     assert!(has_text(&o.out, "usage: gilt_coast"));
+    // `mcp` is served by run_cli; run holds only the CLI900 to print if a stream fails.
+    let o = run(&mut NoGame {}, &info, &line(&["mcp", "--json"]));
+    assert!(o.serve && o.status == FAULT && o.out.is_empty() && has_text(&o.err, "\"code\":\"CLI900\""));
+    let o = outcome(&["mcp"]);
+    assert!(!o.serve && o.status == USAGE && has_text(&o.err, "CLI001"));
+    let o = outcome(&["bench"]);
+    assert!(!o.serve);
 }

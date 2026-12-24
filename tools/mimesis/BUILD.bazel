@@ -17,6 +17,7 @@ rattle_library(
         "//engine/ecs",
         "//engine/world",
         "//tools/agent_diag",
+        "//tools/mcp",
         "@rattle//library/std",
     ],
 )

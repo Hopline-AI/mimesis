@@ -1,0 +1,42 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The MCP server (specs/0010-agent-interface.md, "MCP server"): JSON-RPC framing, the lifecycle and the tool registry,
+# served on stdio by `<game> mcp`.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_library(
+    name = "mcp",
+    const_eval = True,  # the tool table holds constant text
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/diag",
+        "//tools/agent_diag",
+        "//tools/json",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":mcp",
+)
+
+# A session through a game binary's `mcp` command: framing, initialize and tools/list over real pipes.
+sh_test(
+    name = "core",
+    size = "small",
+    srcs = ["tests/core.sh"],
+    data = ["//tools/mcp/tests/game:test_game"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":core",
+        ":unit",
+    ],
+)

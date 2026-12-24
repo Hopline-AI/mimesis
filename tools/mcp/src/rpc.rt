@@ -1,0 +1,112 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! JSON-RPC 2.0 framing for MCP's stdio transport: one message per line. A line is read into a `Message`, or into the
+//! `Fault` to answer it with; answers are written as one line each.
+
+use json::{Json, Number, ObjectBuilder};
+use std::string::String;
+use std::vec::Vec;
+
+/// The text isn't JSON.
+pub const PARSE_ERROR: i64 = -32700;
+/// The JSON isn't a request, or is a batch, which MCP doesn't allow.
+pub const INVALID_REQUEST: i64 = -32600;
+pub const METHOD_NOT_FOUND: i64 = -32601;
+pub const INVALID_PARAMS: i64 = -32602;
+
+/// One message from the client.
+#[derive(Drop)]
+pub enum Message {
+    /// A request, answered with its `id`. `params` is an object, empty when the request has none.
+    Request { id: Json, method: String, params: Json },
+    /// A notification, never answered, even when its method is unknown.
+    Notification,
+    /// A response. The server sends no requests, so there is nothing to match it to.
+    Response,
+}
+
+/// An error to answer with. `id` is the request's if it could be read, else `null`.
+#[derive(Drop)]
+pub struct Fault {
+    pub id: Json,
+    pub code: i64,
+    pub message: String,
+}
+
+fn fault(id: Option<&Json>, code: i64, message: &str) -> Fault {
+    let id = match id {
+        Some(id) => id.clone(),
+        None => Json::Null,
+    };
+    Fault { id, code, message: String::from(message) }
+}
+
+/// Reads one line, without its line ending.
+pub fn parse(line: &[u8]) -> Result<Message, Fault> {
+    let Some(json) = json::read(line) else {
+        return Err(fault(None, PARSE_ERROR, "not JSON: each line holds one JSON-RPC message"));
+    };
+    match json {
+        Json::Object(_) => {}
+        Json::Array(_) => return Err(fault(None, INVALID_REQUEST, "batches are not allowed: send one message a line")),
+        _ => return Err(fault(None, INVALID_REQUEST, "a message is a JSON object")),
+    }
+    // MCP's ids are strings or numbers, never null.
+    let id = match json.get("id") {
+        None => None,
+        Some(Json::String(s)) => Some(Json::String(s.clone())),
+        Some(Json::Number(n)) => Some(Json::Number(n.clone())),
+        Some(_) => return Err(fault(None, INVALID_REQUEST, "`id` is a string or a number")),
+    };
+    match json.get("jsonrpc") {
+        Some(Json::String(v)) if v.as_str() == "2.0" => {}
+        _ => return Err(fault(id.as_ref(), INVALID_REQUEST, "`jsonrpc` must be \"2.0\"")),
+    }
+    let method = match json.get("method") {
+        Some(Json::String(m)) => m.clone(),
+        Some(_) => return Err(fault(id.as_ref(), INVALID_REQUEST, "`method` is a string")),
+        None if id.is_some() && (json.get("result").is_some() || json.get("error").is_some()) => {
+            return Ok(Message::Response);
+        }
+        None => return Err(fault(id.as_ref(), INVALID_REQUEST, "a request has a `method`")),
+    };
+    let Some(id) = id else {
+        return Ok(Message::Notification);
+    };
+    let params = match json.get("params") {
+        None => Json::Object(Vec::new()),
+        Some(Json::Object(members)) => Json::Object(members.clone()),
+        Some(Json::Array(_)) => return Err(fault(Some(&id), INVALID_PARAMS, "`params` is an object: MCP names them")),
+        Some(_) => return Err(fault(Some(&id), INVALID_REQUEST, "`params` is an object")),
+    };
+    Ok(Message::Request { id, method, params })
+}
+
+/// `value` as one line, ending in a newline.
+fn line(value: Json) -> Vec<u8> {
+    let mut text = json::write(&value);
+    text.push(b'\n');
+    text
+}
+
+/// The answer to a request.
+pub fn result_line(id: Json, result: Json) -> Vec<u8> {
+    let mut o = ObjectBuilder::new();
+    o.str("jsonrpc", "2.0");
+    o.value("id", id);
+    o.value("result", result);
+    line(o.finish())
+}
+
+/// The error answer to a message.
+pub fn error_line(f: Fault) -> Vec<u8> {
+    let mut error = ObjectBuilder::new();
+    error.value("code", Json::Number(Number::from(f.code)));
+    error.str("message", f.message.as_str());
+    let mut o = ObjectBuilder::new();
+    o.str("jsonrpc", "2.0");
+    o.value("id", f.id);
+    o.value("error", error.finish());
+    line(o.finish())
+}

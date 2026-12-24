@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 94] = [
+pub static CODES: [Entry; 95] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -27,6 +27,7 @@ pub static CODES: [Entry; 94] = [
     Entry { code: *b"CLI900", severity: Some(Severity::Error), meaning: "internal fault" },
     Entry { code: *b"GAM020", severity: Some(Severity::Error), meaning: "race replay never finished" },
     Entry { code: *b"GAM021", severity: Some(Severity::Error), meaning: "unknown track or tuning hash" },
+    Entry { code: *b"MCP001", severity: Some(Severity::Error), meaning: "tool arguments don't fit its input schema" },
     Entry { code: *b"OBJ001", severity: Some(Severity::Error), meaning: "OBJ or MTL syntax error: a statement with the wrong number of values, or a value that isn't one" },
     Entry { code: *b"OBJ002", severity: Some(Severity::Error), meaning: "an OBJ coordinate outside the world, 16384 m from the origin, or a number outside the fixed-point range" },
     Entry { code: *b"OBJ003", severity: Some(Severity::Error), meaning: "an OBJ face index that is 0 or names a vertex, texture coordinate or normal not defined before it" },

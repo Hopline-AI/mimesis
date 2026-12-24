@@ -1,0 +1,16 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# test_game: a game binary with an empty Game, so the commands that need a game binary, such as `mcp`, can be tested
+# before a real game exists (specs/0010-agent-interface.md, "Crates and binaries").
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "test_game",
+    visibility = ["//tools/mcp:__pkg__"],
+    deps = [
+        "//tools/mimesis:mimesis_cli",
+        "@rattle//library/std",
+    ],
+)
