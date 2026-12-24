@@ -1,0 +1,28 @@
+mimesis-schema 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The engine's own components (specs/0005-ecs-scene.md, specs/0009-assets-schema.md).
+
+component Transform 1 cap=4096
+  pos   vec3 range=world
+  rot   quat
+  scale fx   range=0.0625..64 default=1
+component GlobalTransform 2 derived
+  pos   vec3 range=world
+  rot   quat
+  scale fx   range=0.0625..64 default=1
+component Parent 3
+  entity entity
+component Name 4
+  text str32
+component MeshRenderer 10
+  mesh     asset
+  material u16
+  tint     u32   default=4294967295
+component Camera 11
+  pos      vec3  range=world
+  target   vec3  range=world
+  fov      angle range=10..120 default=60
+  near     fx    range=0.01..10 default=0.1
+  far      fx    range=1..4000 default=900

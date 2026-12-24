@@ -35,6 +35,17 @@ RND002 error mesh larger than the upload limit
 RND003 error no free resource slot
 RND010 error ragged glyph rows in a font
 RND011 warning debug line limit reached
+SCH001 error a schema file doesn't start with the line mimesis-schema 1
+SCH002 error schema syntax error
+SCH003 error a schema name defined twice, or one the generated code uses
+SCH004 error a component, resource or event id used twice or retired
+SCH005 error unknown schema type or enum
+SCH006 error a range the field's type doesn't allow
+SCH007 error a default that isn't the field's type or is outside its range
+SCH008 error an option the kind doesn't take, such as derived on a resource
+SCH009 error a schema file or list that can't be read
+SCH010 error a schema number out of bounds: an id, a cap, an array length or an enum value
+SCH011 error a generated file out of date with the schema
 SCN001 error scene syntax error
 SCN002 error entity name given twice
 SCN003 error parent not an entity above

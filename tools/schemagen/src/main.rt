@@ -1,0 +1,96 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#![dialect(Rust)]
+
+//! `schemagen [--list engine/schema/schema.list] [--root DIR] [--check]` reads the schema files that the list names
+//! and writes engine/components' generated files, or with `--check` only reports those that are out of date
+//! (specs/0009-assets-schema.md). `--root` defaults to the workspace that `bazel run` started in.
+//!
+//! Exit status: 0 written or current, 1 out of date, 2 an invalid schema, 64 a bad command line, 74 a file that
+//! couldn't be written. Problems go to stdout as engine/diag JSON lines.
+
+mod emit;
+mod schema;
+
+use std::io::Write;
+
+use schema::{Code, Parser, Problem};
+
+const USAGE: &str = "usage: schemagen [--list engine/schema/schema.list] [--root DIR] [--check]";
+
+fn main() -> u8 {
+    let mut list = "engine/schema/schema.list".to_string();
+    let mut root = std::env::var("BUILD_WORKSPACE_DIRECTORY").unwrap_or(".".to_string());
+    let mut check = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--list" | "--root" => {
+                let Some(value) = args.next() else {
+                    eprintln!("{USAGE}");
+                    return 64;
+                };
+                if arg == "--list" {
+                    list = value;
+                } else {
+                    root = value;
+                }
+            }
+            _ => {
+                eprintln!("{USAGE}");
+                return 64;
+            }
+        }
+    }
+    let at = |path: &str| format!("{root}/{path}");
+    let text = match std::fs::read_to_string(at(&list)) {
+        Ok(text) => text,
+        Err(e) => {
+            let message = format!("can't read the schema list: {e}");
+            let fix = "pass the list's path with --list, relative to --root".to_string();
+            return report(vec![Problem { code: Code::Read, file: list, line: 0, col: 0, message, fix }], 2);
+        }
+    };
+    let files: Vec<String> =
+        text.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
+    let mut parser = Parser::new(&files);
+    for (i, file) in files.iter().enumerate() {
+        match std::fs::read_to_string(at(file)) {
+            Ok(text) => parser.file(i, &text),
+            Err(e) => parser.unreadable(i, e.to_string()),
+        }
+    }
+    let schema = match parser.finish() {
+        Ok(schema) => schema,
+        Err(problems) => return report(problems, 2),
+    };
+    let mut stale = Vec::new();
+    for (path, text) in emit::emit(&schema, &list) {
+        match std::fs::read(at(path)) {
+            Ok(old) if old.as_slice() == text.as_bytes() => continue,
+            _ => {}
+        }
+        if check {
+            let message = format!("{path} is out of date with the schema files");
+            let fix = "run `bazel run //tools/schemagen` and commit what it writes".to_string();
+            stale.push(Problem { code: Code::Stale, file: path.to_string(), line: 1, col: 1, message, fix });
+        } else if let Err(e) = std::fs::write(at(path), text) {
+            eprintln!("schemagen: can't write {path}: {e}");
+            return 74;
+        } else {
+            eprintln!("schemagen: wrote {path}");
+        }
+    }
+    if stale.is_empty() { 0 } else { report(stale, 1) }
+}
+
+fn report(problems: Vec<Problem>, status: u8) -> u8 {
+    let mut out = Vec::new();
+    for p in problems {
+        diag::write_json(&p.diagnostic(), &mut out);
+    }
+    let _ = std::io::stdout().write_all(&out);
+    status
+}

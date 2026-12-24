@@ -1,0 +1,4 @@
+mimesis-schema 1
+enum Mode u8
+component A 1
+  m enum:Mode

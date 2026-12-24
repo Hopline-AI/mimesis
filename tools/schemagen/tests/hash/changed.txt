@@ -1,0 +1,38 @@
+mimesis-schema 1
+enum Mode u8
+  Idle 0
+  Racing 2
+enum Surface u16
+  Asphalt 0
+  Gravel 300
+component Kitchen 1 cap=64
+  a fx range=-2.5..1
+  b fxw range=unit default=0.5
+  c i8 range=-100..100
+  d i16 default=-7
+  e i32 range=-1000000..1000000
+  f u8 range=1..200 default=4
+  g u16
+  h u32 default=4294967295
+  i u64 range=5..9 default=6
+  j bool default=true
+  k angle range=0..90
+  l vec2 range=world default=(1,-2)
+  m vec3 range=unit default=(0,1,0)
+  n quat range=unit
+  o entity
+  p asset
+  q str32 default="a \"b\" \\ c\n"
+  r rng
+  s enum:Mode default=Racing
+  t enum:Surface
+  u fx[4]
+  v u8[16]
+  w u16[1]
+  x quat default=(0,0,0.5,0.5)
+component Tag 2 derived
+resource Weather 1
+  wind vec3
+event Crash 1 cap=8
+  who entity
+retired component 9

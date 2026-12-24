@@ -1,0 +1,50 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Reads engine/schema/schema.list and writes engine/components' generated types and predicates
+# (specs/0009-assets-schema.md). `bazel run //tools/schemagen` rewrites them; `-- --check` only reports.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "schemagen",
+    deps = [
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/textio",
+        "@rattle//library/std",
+    ],
+)
+
+# A bad schema per SCH code, the schema hash's normalization, and --check on stale output.
+sh_test(
+    name = "fixtures",
+    size = "small",
+    srcs = ["tests/fixtures_test.sh"],
+    data = [":schemagen"] + glob([
+        "src/*.rt",
+        "tests/bad/*.txt",
+        "tests/hash/*.txt",
+    ]),
+)
+
+# The committed generated files are what the committed schema gives.
+sh_test(
+    name = "current",
+    size = "small",
+    srcs = ["tests/current_test.sh"],
+    data = [
+        ":schemagen",
+        "//engine/components:generated",
+        "//engine/schema",
+    ],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":current",
+        ":fixtures",
+    ],
+)

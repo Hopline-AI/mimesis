@@ -1,0 +1,3 @@
+mimesis-schema 1
+retired component 3
+component A 3
