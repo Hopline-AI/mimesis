@@ -25,6 +25,14 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="cli900"></a>CLI900 | error | internal fault |
 | <a id="gam020"></a>GAM020 | error | race replay never finished |
 | <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |
+| <a id="obj001"></a>OBJ001 | error | OBJ or MTL syntax error: a statement with the wrong number of values, or a value that isn't one |
+| <a id="obj002"></a>OBJ002 | error | an OBJ coordinate outside the world, 16384 m from the origin, or a number outside the fixed-point range |
+| <a id="obj003"></a>OBJ003 | error | an OBJ face index that is 0 or names a vertex, texture coordinate or normal not defined before it |
+| <a id="obj004"></a>OBJ004 | error | an OBJ face with fewer than 3 or more than 16 corners |
+| <a id="obj005"></a>OBJ005 | warning | an OBJ statement the importer ignores, reported once per keyword |
+| <a id="obj006"></a>OBJ006 | warning | a material library or material that isn't there, so its faces are white |
+| <a id="obj007"></a>OBJ007 | error | an OBJ file with no faces |
+| <a id="obj008"></a>OBJ008 | error | an OBJ with more than 65535 materials |
 | <a id="pak001"></a>PAK001 | error | the pack is shorter than its header says |
 | <a id="pak002"></a>PAK002 | error | not an .mpak file |
 | <a id="pak003"></a>PAK003 | error | a pack version or flags this build doesn't read |

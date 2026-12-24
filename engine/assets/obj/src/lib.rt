@@ -1,0 +1,367 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The OBJ and MTL importer (specs/0009-assets-schema.md, "OBJ"). `import_obj` reads an OBJ, with the material
+//! libraries it names, into fixed-point `MeshData`: polygons fan-triangulated, vertices de-duplicated on their
+//! `(v, vt, vn)` in first-use order, flat normals where a face has none, and a submesh per `usemtl` run. Decimals go
+//! through engine/textio's import mode, so an exporter's exponents and long fractions round exactly.
+
+#![targets("x86_64-linux")]
+
+mod mtl;
+mod obj;
+#[cfg(test)]
+mod tests;
+
+use asset_pack::{Material, MeshData};
+use diag::{Diagnostic, Severity};
+use fixed::isqrt_u64;
+use textio::{TextErr, fx_import, write_int};
+
+pub use obj::import_obj;
+
+/// A material library that an OBJ names with `mtllib`: its name as the OBJ writes it, and its bytes, which the
+/// caller reads from the OBJ's folder. `mtl_libraries` lists the names.
+#[derive(Drop)]
+pub struct MtlFile {
+    pub name: Vec<u8>,
+    pub text: Vec<u8>,
+}
+
+/// What an OBJ imports to.
+#[derive(Drop)]
+pub struct ObjImport {
+    /// One mesh, or more if the OBJ has over 65,535 vertices: the entries `#mesh/0`, `#mesh/1` and so on. Each holds
+    /// every material, so a submesh's material is the same index in all of them.
+    pub meshes: Vec<MeshData>,
+    /// The asset paths of the textures that the materials use, each once, in the order the libraries name them.
+    pub textures: Vec<Vec<u8>>,
+    /// One per ignored keyword, and one per missing library or material.
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Half the world's width, 16,384 m, in `Fx` raw units: the largest coordinate.
+const WORLD: i32 = 1073741824;
+
+/// A face's normal when its corners are in a line, so it has none: up.
+const UP: [i16; 3] = [0, 32767, 0];
+
+/// The material of faces before any `usemtl`, or after one that names no material there is.
+const WHITE: Material = Material { base_color: [255, 255, 255, 255], texture: None, flags: 0 };
+
+#[derive(Clone, Copy)]
+enum Code {
+    Syntax,
+    Range,
+    Index,
+    Corners,
+    Ignored,
+    Missing,
+    NoFaces,
+    Limit,
+}
+
+/// Where a problem is: its file and line.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    file: &'a [u8],
+    line: u32,
+}
+
+#[total]
+fn diagnostic(code: Code, at: At, col: u32, message: String, fix: &str) -> Diagnostic {
+    let (code, severity) = match code {
+        Code::Syntax => (*b"OBJ001", Severity::Error),
+        Code::Range => (*b"OBJ002", Severity::Error),
+        Code::Index => (*b"OBJ003", Severity::Error),
+        Code::Corners => (*b"OBJ004", Severity::Error),
+        Code::Ignored => (*b"OBJ005", Severity::Warning),
+        Code::Missing => (*b"OBJ006", Severity::Warning),
+        Code::NoFaces => (*b"OBJ007", Severity::Error),
+        Code::Limit => (*b"OBJ008", Severity::Error),
+    };
+    let file = text(&[at.file]);
+    Diagnostic { code, severity, file, line: at.line, col, message, fix: String::from(fix), edits: Vec::new() }
+}
+
+/// The parts joined, with any byte that isn't printable ASCII shown as `?`, so a message is always UTF-8.
+#[total]
+fn text(parts: &[&[u8]]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        for b in *part {
+            bytes.push(if *b >= 0x20 && *b < 0x7F { *b } else { b'?' });
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+#[total]
+fn number_text(v: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_int(&mut out, v);
+    out
+}
+
+#[total]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[total]
+fn blank(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\r'
+}
+
+/// The end of the run from `from` of bytes that are blank, or of bytes that aren't, as `blanks` says.
+#[total]
+fn span(text: &[u8], from: usize, blanks: bool) -> usize
+    requires { from ≤ length text.now }
+    ensures { (from ≤ result) × (result ≤ length text.now) }
+{
+    let mut i = from;
+    while i < text.len() && blank(text[i]) == blanks {
+        i += 1;
+    }
+    i
+}
+
+/// The first `stop` at or after `from`, or the end.
+#[total]
+fn until(text: &[u8], from: usize, stop: u8) -> usize
+    requires { from ≤ length text.now }
+    ensures { (from ≤ result) × (result ≤ length text.now) }
+{
+    let mut i = from;
+    while i < text.len() && text[i] != stop {
+        i += 1;
+    }
+    i
+}
+
+/// A 1-based column or line number.
+#[total]
+fn number(at: usize) -> u32 {
+    if at < 4294967295 { at as u32 + 1 } else { 4294967295 }
+}
+
+#[total]
+fn to_u32(n: usize) -> u32 {
+    if n > 4294967295 { 4294967295 } else { n as u32 }
+}
+
+/// The lines of a text, split at `\n`.
+fn lines(text: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at <= text.len() {
+        let end = until(text, at, b'\n');
+        out.push(&text[at..end]);
+        if end >= text.len() {
+            break;
+        }
+        at = end + 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct Word<'a> {
+    text: &'a [u8],
+    col: u32,
+}
+
+/// The words of a line, split at spaces and tabs, up to a word that starts with `#`.
+fn words(line: &[u8]) -> Vec<Word> {
+    let mut out = Vec::new();
+    let mut at = span(line, 0, true);
+    while at < line.len() && line[at] != b'#' {
+        let end = span(line, at + 1, false);
+        out.push(Word { text: &line[at..end], col: number(at) });
+        at = span(line, end, true);
+    }
+    out
+}
+
+/// A decimal in textio's import mode, as `Fx` raw units.
+#[total]
+fn decimal(w: Word, at: At) -> Result<i32, Diagnostic> {
+    match fx_import(w.text) {
+        Ok(x) => Ok(x.raw),
+        Err(TextErr::Range) => Err(diagnostic(
+            Code::Range,
+            at,
+            w.col,
+            text(&[b"`", w.text, b"` is outside the fixed-point range, -32768 to 32768"]),
+            "scale the model down",
+        )),
+        Err(_) => Err(diagnostic(
+            Code::Syntax,
+            at,
+            w.col,
+            text(&[b"`", w.text, b"` is not a number"]),
+            "export the file again",
+        )),
+    }
+}
+
+/// The decimals after a statement's keyword, of which there must be from `least` to `most`.
+fn decimals(ws: &[Word], least: usize, most: usize, at: At) -> Result<Vec<i32>, Diagnostic> {
+    let n = ws.len().saturating_sub(1);
+    if n < least || n > most {
+        let col = match ws.first() {
+            Some(w) => w.col,
+            None => 1,
+        };
+        let message = text(&[
+            b"this statement takes ",
+            &number_text(to_u32(least) as i64),
+            b" to ",
+            &number_text(to_u32(most) as i64),
+            b" numbers, and has ",
+            &number_text(to_u32(n) as i64),
+        ]);
+        return Err(diagnostic(Code::Syntax, at, col, message, "export the file again"));
+    }
+    let mut out = Vec::new();
+    for w in ws.iter().skip(1) {
+        match decimal(*w, at) {
+            Ok(v) => out.push(v),
+            Err(d) => return Err(d),
+        }
+    }
+    Ok(out)
+}
+
+/// `x` brought within ±2^20 by halving all three together, so that products of two stay far inside `i64`.
+#[total]
+fn small(v: [i64; 3]) -> [i64; 3] {
+    let limit: i64 = 1048576;
+    let mut v = v;
+    for _ in 0..64 {
+        if v[0] > limit || v[0] < -limit || v[1] > limit || v[1] < -limit || v[2] > limit || v[2] < -limit {
+            v = [v[0] / 2, v[1] / 2, v[2] / 2];
+        }
+    }
+    v
+}
+
+/// One component of a unit vector as snorm: `c / len` scaled to ±32767, rounded toward zero.
+#[total]
+fn snorm_part(c: i64, len: i64) -> i16 {
+    if len <= 0 {
+        return 0;
+    }
+    let x = c.saturating_mul(32767) / len;
+    if x > 32767 {
+        32767
+    } else if x < -32767 {
+        -32767
+    } else {
+        x as i16
+    }
+}
+
+/// The direction of `v` as an snorm unit vector, or `UP` if `v` is zero.
+#[total]
+fn snorm(v: [i64; 3]) -> [i16; 3] {
+    let v = small(v);
+    let sq = v[0].saturating_mul(v[0]).saturating_add(v[1].saturating_mul(v[1])).saturating_add(v[2].saturating_mul(v[2]));
+    if sq <= 0 {
+        return UP;
+    }
+    let len = isqrt_u64(sq as u64) as i64;
+    if len == 0 {
+        return UP;
+    }
+    [snorm_part(v[0], len), snorm_part(v[1], len), snorm_part(v[2], len)]
+}
+
+/// The normal of a triangle wound counter-clockwise: the cross product of its edges, as snorm.
+#[total]
+fn face_normal(a: [i32; 3], b: [i32; 3], c: [i32; 3]) -> [i16; 3] {
+    let u = small([b[0] as i64 - a[0] as i64, b[1] as i64 - a[1] as i64, b[2] as i64 - a[2] as i64]);
+    let v = small([c[0] as i64 - a[0] as i64, c[1] as i64 - a[1] as i64, c[2] as i64 - a[2] as i64]);
+    snorm([
+        u[1].saturating_mul(v[2]).saturating_sub(u[2].saturating_mul(v[1])),
+        u[2].saturating_mul(v[0]).saturating_sub(u[0].saturating_mul(v[2])),
+        u[0].saturating_mul(v[1]).saturating_sub(u[1].saturating_mul(v[0])),
+    ])
+}
+
+/// The `mtllib` names in an OBJ, each once, in order: the files the caller should read and pass to `import_obj`.
+pub fn mtl_libraries(obj: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for line in lines(obj) {
+        let ws = words(line);
+        let is_lib = match ws.first() {
+            Some(w) => same(w.text, b"mtllib"),
+            None => false,
+        };
+        if !is_lib {
+            continue;
+        }
+        for w in ws.iter().skip(1) {
+            let mut known = false;
+            for name in &out {
+                if same(name.as_slice(), w.text) {
+                    known = true;
+                }
+            }
+            if !known {
+                out.push(w.text.to_vec());
+            }
+        }
+    }
+    out
+}
+
+/// The folder of an asset path, with its final `/`, or nothing.
+#[total]
+fn folder(path: &[u8]) -> &[u8] {
+    let mut cut = 0;
+    for (i, b) in path.iter().enumerate() {
+        if *b == b'/' {
+            cut = i.saturating_add(1);
+        }
+    }
+    match path.get(..cut) {
+        Some(f) => f,
+        None => path,
+    }
+}
+
+/// `name` relative to `dir`, normalized: `\` read as `/`, and `.` and `..` segments resolved.
+fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut all = dir.to_vec();
+    all.extend_from_slice(name);
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut part = Vec::new();
+    for b in all {
+        let b = if b == b'\\' { b'/' } else { b };
+        if b != b'/' {
+            part.push(b);
+            continue;
+        }
+        if same(part.as_slice(), b"..") {
+            parts.pop();
+        } else if !part.is_empty() && !same(part.as_slice(), b".") {
+            parts.push(part);
+        }
+        part = Vec::new();
+    }
+    if !part.is_empty() && !same(part.as_slice(), b".") && !same(part.as_slice(), b"..") {
+        parts.push(part);
+    }
+    let mut out = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(p.as_slice());
+    }
+    out
+}

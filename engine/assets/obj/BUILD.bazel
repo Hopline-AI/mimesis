@@ -1,0 +1,29 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The OBJ and MTL importer (specs/0009-assets-schema.md, "OBJ"): OBJ text to fixed-point MeshData.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "obj_import",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/assets/pack:asset_pack",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/textio",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":obj_import",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)

@@ -1,0 +1,413 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! OBJ statements and the meshes they build.
+
+use std::collections::BTreeMap;
+
+use asset_pack::{MAX_VERTICES, Material, MeshData, Submesh};
+use diag::Diagnostic;
+
+use crate::mtl::{Named, read_mtl, rest};
+use crate::{
+    At, Code, MtlFile, ObjImport, UP, WHITE, WORLD, Word, decimals, diagnostic, face_normal, folder, lines, number,
+    number_text, same, snorm, text, to_u32, until, words,
+};
+
+/// The most corners a face may have.
+const MAX_CORNERS: usize = 16;
+
+/// A face corner: indices into the positions, texture coordinates and normals read before it.
+#[derive(Clone, Copy)]
+struct Corner {
+    v: usize,
+    vt: Option<usize>,
+    vn: Option<usize>,
+}
+
+/// A face index as OBJ writes it: from 1, or negative to count back from the latest.
+#[total]
+fn index(t: &[u8]) -> Option<i64> {
+    let neg = t.first() == Some(&b'-');
+    let digits = if neg {
+        match t.get(1..) {
+            Some(d) => d,
+            None => return None,
+        }
+    } else {
+        t
+    };
+    if digits.is_empty() || digits.len() > 10 {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for d in digits {
+        if *d < b'0' || *d > b'9' {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add((*d - b'0') as i64);
+    }
+    Some(if neg { 0i64.saturating_sub(n) } else { n })
+}
+
+/// Which of the `count` items read so far an index names, if any.
+#[total]
+fn resolve(i: i64, count: usize) -> Option<usize> {
+    let n = count as u64;
+    if i > 0 {
+        let k = i as u64;
+        if k <= n { Some((k - 1) as usize) } else { None }
+    } else if i < 0 {
+        let back = (-(i + 1)) as u64 + 1;
+        if back <= n { Some((n - back) as usize) } else { None }
+    } else {
+        None
+    }
+}
+
+/// One of a corner's indices, read and resolved against `count`, for the `what` it names.
+fn part(t: &[u8], count: usize, what: &[u8], w: Word, at: At) -> Result<usize, Diagnostic> {
+    let Some(i) = index(t) else {
+        let message = text(&[b"`", w.text, b"` is not a face corner: `v`, `v/vt`, `v//vn` or `v/vt/vn`"]);
+        return Err(diagnostic(Code::Syntax, at, w.col, message, "export the file again"));
+    };
+    match resolve(i, count) {
+        Some(k) => Ok(k),
+        None => {
+            let message = text(&[
+                b"index ",
+                &number_text(i),
+                b" names no ",
+                what,
+                b": ",
+                &number_text(to_u32(count) as i64),
+                b" are defined before this face",
+            ]);
+            Err(diagnostic(Code::Index, at, w.col, message, "export the file again"))
+        }
+    }
+}
+
+fn corner(w: Word, counts: [usize; 3], at: At) -> Result<Corner, Diagnostic> {
+    let t = w.text;
+    let a = until(t, 0, b'/');
+    let v = part(&t[..a], counts[0], b"vertex", w, at)?;
+    if a >= t.len() {
+        return Ok(Corner { v, vt: None, vn: None });
+    }
+    let b = until(t, a + 1, b'/');
+    let vt_text = &t[a + 1..b];
+    let vt = if vt_text.is_empty() { None } else { Some(part(vt_text, counts[1], b"texture coordinate", w, at)?) };
+    if b >= t.len() {
+        return Ok(Corner { v, vt, vn: None });
+    }
+    let vn = part(&t[b + 1..], counts[2], b"normal", w, at)?;
+    Ok(Corner { v, vt, vn: Some(vn) })
+}
+
+#[total]
+fn empty_mesh() -> MeshData {
+    MeshData {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+        submeshes: Vec::new(),
+        materials: Vec::new(),
+        aabb_min: [0, 0, 0],
+        aabb_max: [0, 0, 0],
+    }
+}
+
+/// The meshes so far, the last being filled, and its vertices by `(v, vt, vn)`.
+#[derive(Drop)]
+struct Builder {
+    meshes: Vec<MeshData>,
+    /// A vertex's key: its position's index; its texture coordinate's, or `u64::MAX`; and its normal's, or, for a
+    /// flat normal, the normal itself with the top bit set.
+    seen: BTreeMap<(u64, u64, u64), u32>,
+    any_uv: bool,
+    faces: bool,
+}
+
+/// A flat normal as a vertex key.
+#[total]
+fn biased(c: i16) -> u64 {
+    (c as i32 + 32768) as u64
+}
+
+#[total]
+fn flat_key(n: [i16; 3]) -> u64 {
+    (1 << 63) | (biased(n[0]) << 32) | (biased(n[1]) << 16) | biased(n[2])
+}
+
+impl Builder {
+    fn triangle(
+        &mut self,
+        corners: [Corner; 3],
+        material: u16,
+        positions: &[[i32; 3]],
+        uvs: &[[i32; 2]],
+        normals: &[[i16; 3]],
+    ) {
+        let full = match self.meshes.last() {
+            Some(m) => m.positions.len().saturating_add(3) > MAX_VERTICES || m.indices.len() > 4000000000,
+            None => true,
+        };
+        if full {
+            self.meshes.push(empty_mesh());
+            self.seen = BTreeMap::new();
+        }
+        let Some(mesh) = self.meshes.last_mut() else {
+            return;
+        };
+        let mut p = [[0i32; 3]; 3];
+        for k in 0..3 {
+            if let Some(at) = positions.get(corners[k].v) {
+                p[k] = *at;
+            }
+        }
+        let flat = face_normal(p[0], p[1], p[2]);
+        let first = to_u32(mesh.indices.len());
+        for k in 0..3 {
+            let c = corners[k];
+            let (uv, uv_key) = match c.vt {
+                Some(i) => {
+                    self.any_uv = true;
+                    (*uvs.get(i).unwrap_or(&[0, 0]), i as u64)
+                }
+                None => ([0, 0], u64::MAX),
+            };
+            let (normal, normal_key) = match c.vn {
+                Some(i) => (*normals.get(i).unwrap_or(&UP), i as u64),
+                None => (flat, flat_key(flat)),
+            };
+            let key = (c.v as u64, uv_key, normal_key);
+            let at = match self.seen.get(&key) {
+                Some(i) => *i,
+                None => {
+                    let i = to_u32(mesh.positions.len());
+                    mesh.positions.push(p[k]);
+                    mesh.uvs.push(uv);
+                    mesh.normals.push(normal);
+                    self.seen.insert(key, i);
+                    i
+                }
+            };
+            mesh.indices.push(at);
+        }
+        let extend = match mesh.submeshes.last() {
+            Some(s) => s.material == material,
+            None => false,
+        };
+        if extend {
+            if let Some(s) = mesh.submeshes.last_mut() {
+                s.index_count = s.index_count.saturating_add(3);
+            }
+        } else {
+            mesh.submeshes.push(Submesh { first_index: first, index_count: 3, material });
+        }
+        self.faces = true;
+    }
+}
+
+/// The smallest box around the positions, or zeros for none.
+#[total]
+fn bounds(positions: &[[i32; 3]]) -> ([i32; 3], [i32; 3]) {
+    let Some(first) = positions.first() else {
+        return ([0, 0, 0], [0, 0, 0]);
+    };
+    let (mut lo, mut hi) = (*first, *first);
+    for p in positions {
+        for k in 0..3 {
+            if p[k] < lo[k] {
+                lo[k] = p[k];
+            }
+            if p[k] > hi[k] {
+                hi[k] = p[k];
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// Imports the OBJ at asset path `path` (such as `models/bike.obj`), with the libraries it names, which the caller
+/// reads from the OBJ's folder: `mtl_libraries` lists them. A library that isn't passed, or a `usemtl` that names no
+/// material, gives a warning, and those faces use plain white.
+pub fn import_obj(path: &[u8], obj: &[u8], libraries: &[MtlFile]) -> Result<ObjImport, Diagnostic> {
+    let dir = folder(path);
+    let mut positions: Vec<[i32; 3]> = Vec::new();
+    let mut uvs: Vec<[i32; 2]> = Vec::new();
+    let mut normals: Vec<[i16; 3]> = Vec::new();
+    let mut materials: Vec<Named> = Vec::new();
+    let mut textures: Vec<Vec<u8>> = Vec::new();
+    let mut warnings: Vec<Diagnostic> = Vec::new();
+    // Libraries read, keywords and material names warned about: each only once.
+    let mut read: Vec<Vec<u8>> = Vec::new();
+    let mut ignored: Vec<Vec<u8>> = Vec::new();
+    let mut unknown: Vec<Vec<u8>> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut white: Option<usize> = None;
+    let mut out = Builder { meshes: Vec::new(), seen: BTreeMap::new(), any_uv: false, faces: false };
+    for (k, line) in lines(obj).iter().enumerate() {
+        let at = At { file: path, line: number(k) };
+        let ws = words(line);
+        let Some(key) = ws.first() else {
+            continue;
+        };
+        let key = *key;
+        if same(key.text, b"v") {
+            let v = decimals(ws.as_slice(), 3, 4, at)?;
+            let mut p = [0i32; 3];
+            for c in 0..3 {
+                let (Some(x), Some(w)) = (v.get(c), ws.get(c + 1)) else {
+                    continue;
+                };
+                if *x < -WORLD || *x > WORLD {
+                    let message = text(&[b"`", w.text, b"` is outside the world, which is 16384 m from the origin each way"]);
+                    return Err(diagnostic(Code::Range, at, w.col, message, "scale or move the model into the world"));
+                }
+                p[c] = *x;
+            }
+            positions.push(p);
+        } else if same(key.text, b"vt") {
+            let v = decimals(ws.as_slice(), 2, 3, at)?;
+            let u = match v.first() {
+                Some(u) => *u,
+                None => 0,
+            };
+            let t = match v.get(1) {
+                Some(t) => *t,
+                None => 0,
+            };
+            // OBJ's v grows upward from the bottom row; the engine's textures start at the top row.
+            uvs.push([u, 65536i32.saturating_sub(t)]);
+        } else if same(key.text, b"vn") {
+            let v = decimals(ws.as_slice(), 3, 3, at)?;
+            let mut n = [0i64; 3];
+            for c in 0..3 {
+                if let Some(x) = v.get(c) {
+                    n[c] = *x as i64;
+                }
+            }
+            normals.push(snorm(n));
+        } else if same(key.text, b"f") {
+            let n = ws.len().saturating_sub(1);
+            if n < 3 || n > MAX_CORNERS {
+                let message = text(&[b"a face with ", &number_text(to_u32(n) as i64), b" corners"]);
+                let fix = "give each face from 3 to 16 corners";
+                return Err(diagnostic(Code::Corners, at, key.col, message, fix));
+            }
+            let counts = [positions.len(), uvs.len(), normals.len()];
+            let mut corners = Vec::new();
+            for w in ws.iter().skip(1) {
+                corners.push(corner(*w, counts, at)?);
+            }
+            let material = match current {
+                Some(m) => m,
+                None => match white {
+                    Some(m) => m,
+                    None => {
+                        materials.push(Named { name: Vec::new(), material: WHITE });
+                        let m = materials.len().saturating_sub(1);
+                        white = Some(m);
+                        m
+                    }
+                },
+            };
+            if material > 65535 {
+                let message = text(&[b"more than 65535 materials"]);
+                return Err(diagnostic(Code::Limit, at, key.col, message, "use fewer materials"));
+            }
+            for i in 1..n - 1 {
+                let (Some(a), Some(b), Some(c)) = (corners.first(), corners.get(i), corners.get(i + 1)) else {
+                    continue;
+                };
+                out.triangle([*a, *b, *c], material as u16, positions.as_slice(), uvs.as_slice(), normals.as_slice());
+            }
+        } else if same(key.text, b"mtllib") {
+            for w in ws.iter().skip(1) {
+                let mut done = false;
+                for r in &read {
+                    if same(r.as_slice(), w.text) {
+                        done = true;
+                    }
+                }
+                if done {
+                    continue;
+                }
+                read.push(w.text.to_vec());
+                let mut found = false;
+                for lib in libraries {
+                    if !found && same(lib.name.as_slice(), w.text) {
+                        found = true;
+                        read_mtl(dir, lib, &mut materials, &mut textures)?;
+                    }
+                }
+                if !found {
+                    let message = text(&[b"the material library `", w.text, b"` isn't there, so its materials are white"]);
+                    let fix = "put the .mtl file next to the .obj";
+                    warnings.push(diagnostic(Code::Missing, at, w.col, message, fix));
+                }
+            }
+        } else if same(key.text, b"usemtl") {
+            let name = rest(ws.as_slice());
+            if name.is_empty() {
+                return Err(diagnostic(Code::Syntax, at, key.col, text(&[b"`usemtl` needs a name"]), "name the material"));
+            }
+            current = None;
+            for (i, m) in materials.iter().enumerate() {
+                if !m.name.is_empty() && same(m.name.as_slice(), name.as_slice()) {
+                    current = Some(i);
+                }
+            }
+            let mut warned = false;
+            for u in &unknown {
+                if same(u.as_slice(), name.as_slice()) {
+                    warned = true;
+                }
+            }
+            if current.is_none() && !warned {
+                let message = text(&[b"no material is named `", name.as_slice(), b"`, so its faces are white"]);
+                let col = match ws.get(1) {
+                    Some(w) => w.col,
+                    None => key.col,
+                };
+                warnings.push(diagnostic(Code::Missing, at, col, message, "define it in the material library"));
+                unknown.push(name);
+            }
+        } else {
+            let mut warned = false;
+            for i in &ignored {
+                if same(i.as_slice(), key.text) {
+                    warned = true;
+                }
+            }
+            if !warned {
+                let message = text(&[b"`", key.text, b"` statements are ignored"]);
+                warnings.push(diagnostic(Code::Ignored, at, key.col, message, "nothing to do, unless the mesh needs them"));
+                ignored.push(key.text.to_vec());
+            }
+        }
+    }
+    if !out.faces {
+        let at = At { file: path, line: 1 };
+        return Err(diagnostic(Code::NoFaces, at, 1, text(&[b"the file has no faces"]), "export the mesh's faces"));
+    }
+    let mut all: Vec<Material> = Vec::new();
+    for m in &materials {
+        all.push(m.material);
+    }
+    let mut meshes = out.meshes;
+    for m in meshes.iter_mut() {
+        m.materials = all.clone();
+        if !out.any_uv {
+            m.uvs = Vec::new();
+        }
+        let (lo, hi) = bounds(m.positions.as_slice());
+        m.aabb_min = lo;
+        m.aabb_max = hi;
+    }
+    Ok(ObjImport { meshes, textures, warnings })
+}

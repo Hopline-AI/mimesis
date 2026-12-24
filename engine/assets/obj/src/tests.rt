@@ -1,0 +1,279 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use asset_pack::{encode_mesh, path_ref};
+use diag::{Diagnostic, Severity};
+use textio::write_int;
+
+use crate::{MtlFile, ObjImport, import_obj, mtl_libraries};
+
+const CUBE: &[u8] = b"# a 2 m cube, quads only, no normals
+v -1 -1 -1
+v 1 -1 -1
+v 1 1 -1
+v -1 1 -1
+v -1 -1 1
+v 1 -1 1
+v 1 1 1
+v -1 1 1
+f 1 4 3 2
+f 5 6 7 8
+f 1 2 6 5
+f 4 8 7 3
+f 1 5 8 4
+f 2 3 7 6
+";
+
+const SIGN: &[u8] = b"mtllib sign.mtl\r
+v 0 0 0\r
+v 2 0 0\r
+v 2 1 0\r
+v 0 1 0\r
+vt 0 0\r
+vt 1 0\r
+vt 1 1\r
+vt 0 1\r
+vn 0 0 1\r
+usemtl paint\r
+f 1/1/1 2/2/1 3/3/1 4/4/1\r
+";
+
+const SIGN_MTL: &[u8] = b"# Ka, Ns and illum have nothing to map to
+newmtl paint
+Ka 1 1 1
+Ns 250
+Kd 1 0.5 0
+d 0.5
+illum 2
+map_Kd -s 1 1 1 tex/sign.png
+";
+
+// As Blender 4.2 writes it: six fraction digits, `-0.000000`, an exponent, `o` and `s` lines.
+const BLENDER: &[u8] = b"# Blender 4.2.0
+o Cube
+v 1.000000 -0.123457 2.500000
+v -0.333333 0.000001 1.0e-3
+v 0.707107 0.707107 -0.000000
+vn -0.0000 -1.0000 -0.0000
+vt 0.625000 0.500000
+s 0
+f 1/1/1 2/1/1 3/1/1
+o Cube.001
+s 0
+f 3/1/1 2/1/1 1/1/1
+";
+
+const TRI: &[u8] = b"v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+
+/// A triangle's three vertices, then `face`.
+fn with(face: &[u8]) -> Vec<u8> {
+    let mut obj = TRI.to_vec();
+    obj.extend_from_slice(face);
+    obj
+}
+
+fn import(obj: &[u8]) -> Result<ObjImport, Diagnostic> {
+    import_obj(b"models/t.obj", obj, &[])
+}
+
+/// The import, which must succeed with every mesh passing the pack's mesh checks.
+fn imported(obj: &[u8], libraries: &[MtlFile]) -> ObjImport {
+    match import_obj(b"models/t.obj", obj, libraries) {
+        Ok(i) => {
+            for m in &i.meshes {
+                assert!(encode_mesh(m).is_ok());
+            }
+            i
+        }
+        Err(_) => {
+            assert!(false);
+            ObjImport { meshes: Vec::new(), textures: Vec::new(), warnings: Vec::new() }
+        }
+    }
+}
+
+/// The error's code, line and column, which it must be.
+fn fails(obj: &[u8], code: &[u8; 6], line: u32, col: u32) {
+    match import(obj) {
+        Ok(_) => assert!(false),
+        Err(d) => {
+            assert!(d.code == *code);
+            assert!(d.line == line);
+            assert!(d.col == col);
+            assert!(d.severity == Severity::Error);
+        }
+    }
+}
+
+#[test]
+fn cube_gets_flat_normals_and_four_vertices_a_side() {
+    let i = imported(CUBE, &[]);
+    assert!(i.meshes.len() == 1);
+    assert!(i.warnings.is_empty());
+    let m = &i.meshes[0];
+    assert!(m.positions.len() == 24);
+    assert!(m.normals.len() == 24);
+    assert!(m.uvs.is_empty());
+    assert!(m.indices.len() == 36);
+    assert!(m.submeshes.len() == 1);
+    assert!(m.submeshes[0].first_index == 0 && m.submeshes[0].index_count == 36 && m.submeshes[0].material == 0);
+    assert!(m.materials.len() == 1);
+    assert!(m.materials[0].base_color == [255, 255, 255, 255]);
+    assert!(m.aabb_min == [-65536, -65536, -65536] && m.aabb_max == [65536, 65536, 65536]);
+    // Each normal points out of the cube along one axis.
+    for (p, n) in m.positions.iter().zip(m.normals.iter()) {
+        let axis = if n[0] != 0 { 0 } else if n[1] != 0 { 1 } else { 2 };
+        let zeros = (n[0] == 0) as u8 + (n[1] == 0) as u8 + (n[2] == 0) as u8;
+        assert!(zeros == 2);
+        assert!(n[axis] == if p[axis] > 0 { 32767 } else { -32767 });
+    }
+}
+
+#[test]
+fn textured_quad_reads_its_material_library() {
+    assert!(mtl_libraries(SIGN) == [b"sign.mtl".to_vec()].to_vec());
+    let lib = MtlFile { name: b"sign.mtl".to_vec(), text: SIGN_MTL.to_vec() };
+    let i = imported(SIGN, &[lib]);
+    assert!(i.warnings.is_empty());
+    assert!(i.textures == [b"models/tex/sign.png".to_vec()].to_vec());
+    assert!(i.meshes.len() == 1);
+    let m = &i.meshes[0];
+    assert!(m.positions == [[0, 0, 0], [131072, 0, 0], [131072, 65536, 0], [0, 65536, 0]].to_vec());
+    assert!(m.uvs == [[0, 65536], [65536, 65536], [65536, 0], [0, 0]].to_vec());
+    assert!(m.normals == [[0, 0, 32767], [0, 0, 32767], [0, 0, 32767], [0, 0, 32767]].to_vec());
+    assert!(m.indices == [0, 1, 2, 0, 2, 3].to_vec());
+    assert!(m.materials.len() == 1);
+    assert!(m.materials[0].base_color == [255, 128, 0, 128]);
+    let texture = match m.materials[0].texture {
+        Some(r) => r.0,
+        None => 0,
+    };
+    assert!(texture == path_ref("models/tex/sign.png").0);
+    assert!(m.aabb_min == [0, 0, 0] && m.aabb_max == [131072, 65536, 0]);
+}
+
+#[test]
+fn each_usemtl_run_is_a_submesh() {
+    let obj = b"mtllib m.mtl
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+usemtl red
+f 1 2 3
+usemtl blue
+f 1 3 4
+usemtl red
+f 1 2 4
+f 2 3 4
+";
+    let lib = MtlFile { name: b"m.mtl".to_vec(), text: b"newmtl red\nKd 1 0 0\nnewmtl blue\nKd 0 0 1\nTr 0.25\n".to_vec() };
+    let i = imported(obj, &[lib]);
+    assert!(i.meshes.len() == 1);
+    let m = &i.meshes[0];
+    assert!(m.materials.len() == 2);
+    assert!(m.materials[0].base_color == [255, 0, 0, 255]);
+    assert!(m.materials[1].base_color == [0, 0, 255, 191]);
+    assert!(m.submeshes.len() == 3);
+    let runs = [(0, 3, 0), (3, 3, 1), (6, 6, 0)];
+    for (s, (first, count, material)) in m.submeshes.iter().zip(runs.iter()) {
+        assert!(s.first_index == *first && s.index_count == *count && s.material == *material);
+    }
+}
+
+#[test]
+fn blender_decimals_round_exactly() {
+    let i = imported(BLENDER, &[]);
+    assert!(i.meshes.len() == 1);
+    let m = &i.meshes[0];
+    // x · 65536 rounded half away from zero: -0.123457 gives -8090.88, 1.0e-3 gives 65.536, 0.707107 gives 46341.08.
+    assert!(m.positions == [[65536, -8091, 163840], [-21845, 0, 66], [46341, 46341, 0]].to_vec());
+    assert!(m.normals == [[0, -32767, 0], [0, -32767, 0], [0, -32767, 0]].to_vec());
+    assert!(m.uvs == [[40960, 32768], [40960, 32768], [40960, 32768]].to_vec());
+    // The second face reuses all three vertices.
+    assert!(m.indices == [0, 1, 2, 2, 1, 0].to_vec());
+    // `o` and `s` each warn once.
+    assert!(i.warnings.len() == 2);
+    for w in &i.warnings {
+        assert!(w.code == *b"OBJ005" && w.severity == Severity::Warning);
+    }
+    assert!(i.warnings[0].line == 2 && i.warnings[1].line == 8);
+}
+
+#[test]
+fn normals_are_normalized_and_paths_resolved() {
+    // vn 0.6 0.8 0 is (39322, 52429) raw: length 65536 by isqrt, so 39322 · 32767 / 65536 and 52429 · 32767 / 65536,
+    // rounded toward zero. A texture path with `..` and backslashes resolves against the OBJ's folder.
+    let obj = b"mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0.6 0.8 0\nusemtl a\nf 1//1 2//1 3//1\n";
+    let lib = MtlFile { name: b"m.mtl".to_vec(), text: b"newmtl a\nmap_Kd ..\\shared\\.\\a.png\n".to_vec() };
+    let i = imported(obj, &[lib]);
+    assert!(i.meshes.len() == 1);
+    assert!(i.meshes[0].normals == [[19660, 26213, 0], [19660, 26213, 0], [19660, 26213, 0]].to_vec());
+    assert!(i.textures == [b"shared/a.png".to_vec()].to_vec());
+}
+
+#[test]
+fn negative_indices_count_back() {
+    let i = imported(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n", &[]);
+    assert!(i.meshes.len() == 1);
+    assert!(i.meshes[0].indices == [0, 1, 2].to_vec());
+    assert!(i.meshes[0].normals.first() == Some(&[0, 0, 32767]));
+}
+
+#[test]
+fn missing_library_and_material_warn_and_use_white() {
+    let i = imported(b"mtllib gone.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl x\nf 1 2 3\nusemtl x\nf 3 2 1\n", &[]);
+    assert!(i.warnings.len() == 2);
+    assert!(i.warnings[0].code == *b"OBJ006" && i.warnings[0].line == 1 && i.warnings[0].col == 8);
+    assert!(i.warnings[1].code == *b"OBJ006" && i.warnings[1].line == 5);
+    assert!(i.meshes.len() == 1);
+    assert!(i.meshes[0].materials.len() == 1);
+    assert!(i.meshes[0].materials[0].base_color == [255, 255, 255, 255]);
+}
+
+#[test]
+fn bad_files_give_obj_errors() {
+    let tri = TRI;
+    fails(b"v 20000 0 0\n", b"OBJ002", 1, 3);
+    fails(b"v 0 40000 0\n", b"OBJ002", 1, 5);
+    fails(&with(b"f 1 2 4\n"), b"OBJ003", 4, 7);
+    fails(&with(b"f 0 1 2\n"), b"OBJ003", 4, 3);
+    fails(&with(b"f -4 -2 -1\n"), b"OBJ003", 4, 3);
+    fails(&with(b"f 1/9 2 3\n"), b"OBJ003", 4, 3);
+    fails(&with(b"f 1//2 2 3\n"), b"OBJ003", 4, 3);
+    fails(&with(b"f 1 2\n"), b"OBJ004", 4, 1);
+    fails(&with(b"f 1 2 3 1 2 3 1 2 3 1 2 3 1 2 3 1 2\n"), b"OBJ004", 4, 1);
+    fails(b"v 1 2\n", b"OBJ001", 1, 1);
+    fails(b"v 1 x 3\n", b"OBJ001", 1, 5);
+    fails(&with(b"f 1/a 2 3\n"), b"OBJ001", 4, 3);
+    fails(&with(b"usemtl\n"), b"OBJ001", 4, 1);
+    fails(tri, b"OBJ007", 1, 1);
+    // An MTL statement before `newmtl`, in the library's own file.
+    let lib = MtlFile { name: b"bad.mtl".to_vec(), text: b"Kd 1 1 1\n".to_vec() };
+    match import_obj(b"models/t.obj", &with(b"mtllib bad.mtl\nf 1 2 3\n"), &[lib]) {
+        Ok(_) => assert!(false),
+        Err(d) => assert!(d.code == *b"OBJ001" && d.line == 1 && d.file.as_bytes() == b"models/bad.mtl".as_slice()),
+    }
+}
+
+#[test]
+fn over_65535_vertices_split_into_meshes() {
+    // 22,000 separate triangles: 66,000 vertices, more than one mesh entry holds.
+    let mut obj = Vec::new();
+    for t in 0..22000i64 {
+        for k in 0..3i64 {
+            obj.extend_from_slice(b"v ");
+            write_int(&mut obj, t % 16000);
+            obj.extend_from_slice(b" ");
+            write_int(&mut obj, 3 * (t / 16000) + k);
+            obj.extend_from_slice(b" 0\n");
+        }
+        obj.extend_from_slice(b"f -3 -2 -1\n");
+    }
+    let i = imported(obj.as_slice(), &[]);
+    assert!(i.meshes.len() == 2);
+    assert!(i.meshes[0].positions.len() == 65535 && i.meshes[0].indices.len() == 65535);
+    assert!(i.meshes[1].positions.len() == 465 && i.meshes[1].indices.len() == 465);
+    assert!(i.meshes[1].submeshes.len() == 1 && i.meshes[1].submeshes[0].first_index == 0);
+    assert!(i.meshes[1].aabb_min == [5845 * 65536, 3 * 65536, 0]);
+}

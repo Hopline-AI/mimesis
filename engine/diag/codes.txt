@@ -11,6 +11,14 @@ CLI002 error unknown flag
 CLI900 error internal fault
 GAM020 error race replay never finished
 GAM021 error unknown track or tuning hash
+OBJ001 error OBJ or MTL syntax error: a statement with the wrong number of values, or a value that isn't one
+OBJ002 error an OBJ coordinate outside the world, 16384 m from the origin, or a number outside the fixed-point range
+OBJ003 error an OBJ face index that is 0 or names a vertex, texture coordinate or normal not defined before it
+OBJ004 error an OBJ face with fewer than 3 or more than 16 corners
+OBJ005 warning an OBJ statement the importer ignores, reported once per keyword
+OBJ006 warning a material library or material that isn't there, so its faces are white
+OBJ007 error an OBJ file with no faces
+OBJ008 error an OBJ with more than 65535 materials
 PAK001 error the pack is shorter than its header says
 PAK002 error not an .mpak file
 PAK003 error a pack version or flags this build doesn't read
