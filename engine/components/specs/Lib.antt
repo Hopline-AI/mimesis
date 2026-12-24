@@ -1,6 +1,7 @@
 -- Copyright 2026 Hopline Private Limited
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 
--- The predicates tools/schemagen writes for each type's `range=` attributes.
+-- The predicates tools/schemagen writes for each type's `range=` attributes, and the bytes of the binary codecs.
 
+pub mod Codec
 pub mod Gen

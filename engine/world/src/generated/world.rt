@@ -205,18 +205,12 @@ impl Stored for Transform {
 
     #[total]
     fn encode(&self, out: &mut Vec<u8>) {
-        put_vec3(out, self.pos);
-        put_quat(out, self.rot);
-        put_fx(out, self.scale);
+        components::encode_transform(self, out);
     }
 
     #[total]
-    fn decode(r: &mut Reader) -> Option<Transform> {
-        Some(Transform {
-            pos: r.get_vec3()?,
-            rot: r.get_quat()?,
-            scale: r.get_fx()?,
-        })
+    fn decode(r: &mut Reader) -> Option<Self> {
+        components::decode_transform(r)
     }
 }
 
@@ -256,18 +250,12 @@ impl Stored for GlobalTransform {
 
     #[total]
     fn encode(&self, out: &mut Vec<u8>) {
-        put_vec3(out, self.pos);
-        put_quat(out, self.rot);
-        put_fx(out, self.scale);
+        components::encode_global_transform(self, out);
     }
 
     #[total]
-    fn decode(r: &mut Reader) -> Option<GlobalTransform> {
-        Some(GlobalTransform {
-            pos: r.get_vec3()?,
-            rot: r.get_quat()?,
-            scale: r.get_fx()?,
-        })
+    fn decode(r: &mut Reader) -> Option<Self> {
+        components::decode_global_transform(r)
     }
 }
 
@@ -316,14 +304,12 @@ impl Stored for Parent {
 
     #[total]
     fn encode(&self, out: &mut Vec<u8>) {
-        put_entity(out, self.entity);
+        components::encode_parent(self, out);
     }
 
     #[total]
-    fn decode(r: &mut Reader) -> Option<Parent> {
-        Some(Parent {
-            entity: r.get_entity()?,
-        })
+    fn decode(r: &mut Reader) -> Option<Self> {
+        components::decode_parent(r)
     }
 }
 
@@ -371,14 +357,12 @@ impl Stored for Name {
 
     #[total]
     fn encode(&self, out: &mut Vec<u8>) {
-        put_str32(out, self.text);
+        components::encode_name(self, out);
     }
 
     #[total]
-    fn decode(r: &mut Reader) -> Option<Name> {
-        Some(Name {
-            text: r.get_str32()?,
-        })
+    fn decode(r: &mut Reader) -> Option<Self> {
+        components::decode_name(r)
     }
 }
 
@@ -428,14 +412,12 @@ impl Stored for Velocity {
 
     #[total]
     fn encode(&self, out: &mut Vec<u8>) {
-        put_vec3(out, self.linear);
+        components::encode_velocity(self, out);
     }
 
     #[total]
-    fn decode(r: &mut Reader) -> Option<Velocity> {
-        Some(Velocity {
-            linear: r.get_vec3()?,
-        })
+    fn decode(r: &mut Reader) -> Option<Self> {
+        components::decode_velocity(r)
     }
 }
 
@@ -485,18 +467,12 @@ impl Stored for MeshRenderer {
 
     #[total]
     fn encode(&self, out: &mut Vec<u8>) {
-        put_asset(out, self.mesh);
-        put_u16(out, self.material);
-        put_u32(out, self.tint);
+        components::encode_mesh_renderer(self, out);
     }
 
     #[total]
-    fn decode(r: &mut Reader) -> Option<MeshRenderer> {
-        Some(MeshRenderer {
-            mesh: r.get_asset()?,
-            material: r.get_u16()?,
-            tint: r.get_u32()?,
-        })
+    fn decode(r: &mut Reader) -> Option<Self> {
+        components::decode_mesh_renderer(r)
     }
 }
 
@@ -552,21 +528,11 @@ impl Stored for Camera {
 
     #[total]
     fn encode(&self, out: &mut Vec<u8>) {
-        put_vec3(out, self.pos);
-        put_vec3(out, self.target);
-        put_angle(out, self.fov);
-        put_fx(out, self.near);
-        put_fx(out, self.far);
+        components::encode_camera(self, out);
     }
 
     #[total]
-    fn decode(r: &mut Reader) -> Option<Camera> {
-        Some(Camera {
-            pos: r.get_vec3()?,
-            target: r.get_vec3()?,
-            fov: r.get_angle()?,
-            near: r.get_fx()?,
-            far: r.get_fx()?,
-        })
+    fn decode(r: &mut Reader) -> Option<Self> {
+        components::decode_camera(r)
     }
 }

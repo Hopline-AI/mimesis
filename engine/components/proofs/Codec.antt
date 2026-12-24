@@ -1,0 +1,73 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- The reads every codec is built from: a byte, the end of the bytes, or a run of bytes as they are; that two writes
+-- one after the other write both; and an array's elements, written and read in turn.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.components.specs.Codec use Reads, any, enc-list, enc-u8, fits-list
+from RattleGenerated.Prelude use List, None, Option, Some, [], drop, length, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from std.List use append_assoc
+from std.Path use ap, refl
+from native.List use drop-drop, drop_left, drop_of_length-le, get_elem?, take, take_left
+
+pub read-byte : (bytes : List ℕ) (at b : ℕ) → get_elem? bytes at ≡ Some b → Reads any enc-u8 bytes at (at + 1) (Some b)
+read-byte bytes at b is v rest _ same = grind (drop_next bytes at is)
+
+pub read-end : (bytes : List ℕ) (at : ℕ) → length bytes ≤ at → Reads any enc-u8 bytes at at None
+read-end bytes at le v rest _ same = grind (drop_of_length-le bytes le)
+
+pub read-run : (bytes v rest : List ℕ) (at : ℕ) → drop at bytes ≡ v ++ rest
+    → (take (length v) (drop at bytes) ≡ v) × (drop (at + length v) bytes ≡ rest)
+read-run bytes v rest at same = grind (take_left v rest, drop_left v rest, drop-drop (length v) at bytes)
+
+pub appended : {o0 o1 o2 a b : List ℕ} → o1 ≡ o0 ++ a → o2 ≡ o1 ++ b → o2 ≡ o0 ++ (a ++ b)
+appended p q = grind (p, q, append_assoc)
+
+-- An array's bytes from element `k` on: that element's, then the rest's.
+pub enc-next : {A : Type 0} (enc : A → List ℕ) (xs : List A) (k : ℕ) {x : A}
+    → get_elem? xs k ≡ Some x → enc-list enc (drop k xs) ≡ enc x ++ enc-list enc (drop (k + 1) xs)
+enc-next enc xs k found = ap (enc-list enc) (drop_next xs k found)
+
+-- ... and none after its last.
+pub enc-end : {A : Type 0} (enc : A → List ℕ) (xs : List A) (n : ℕ)
+    → length xs ≡ n → enc-list enc (drop n xs) ≡ []
+enc-end enc xs n len = ap (enc-list enc) (drop_of_length-le xs (omega (len)))
+
+-- Reading no elements reads the empty array.
+pub read-nil : {A : Type 0} {fits : A → Type 0} {enc : A → List ℕ} {b : List ℕ} {at : ℕ}
+    → Reads (fits-list fits 0) (enc-list enc) b at at (Some [])
+read-nil [] rest fits same = (refl, same)
+read-nil (y ∷ ys) rest fits same = absurd (omega (fits.0))
+
+-- Reading an element and then `n` more reads an array of `n + 1`, as long as the bytes stay the same.
+pub read-cons : {A : Type 0} {fits : A → Type 0} {enc : A → List ℕ} {n : ℕ} {b b2 : List ℕ} {at mid next : ℕ}
+    {r : Option A} {x : A} {xs : List A}
+    → r ≡ Some x → Reads fits enc b at mid r → b2 ≡ b → Reads (fits-list fits n) (enc-list enc) b2 mid next (Some xs)
+    → Reads (fits-list fits (n + 1)) (enc-list enc) b at next (Some (x ∷ xs))
+read-cons got one kept more [] rest fits same = absurd (omega (fits.0))
+read-cons {enc = enc} got one kept more (y ∷ ys) rest fits same =
+  let a = one y (enc-list enc ys ++ rest) fits.1.0 (grind (same, append_assoc)) in
+  let c = more ys rest (omega (fits.0), fits.1.1) (grind (a.1, kept)) in
+  (grind (got, a.0, c.0), grind (c.1, kept))
+
+-- An array whose first element can't be read can't be read.
+pub read-cons-head : {A : Type 0} {fits : A → Type 0} {enc : A → List ℕ} {n : ℕ} {b : List ℕ} {at mid next : ℕ}
+    {r : Option A}
+    → r ≡ None → Reads fits enc b at mid r → Reads (fits-list fits (n + 1)) (enc-list enc) b at next None
+read-cons-head gone one [] rest fits same = absurd (omega (fits.0))
+read-cons-head {enc = enc} gone one (y ∷ ys) rest fits same =
+  let a = one y (enc-list enc ys ++ rest) fits.1.0 (grind (same, append_assoc)) in
+  absurd (grind only (gone, a.0))
+
+-- Nor one whose later elements can't be.
+pub read-cons-tail : {A : Type 0} {fits : A → Type 0} {enc : A → List ℕ} {n : ℕ} {b b2 : List ℕ}
+    {at mid next next2 : ℕ} {r : Option A} {x : A}
+    → r ≡ Some x → Reads fits enc b at mid r → b2 ≡ b → Reads (fits-list fits n) (enc-list enc) b2 mid next None
+    → Reads (fits-list fits (n + 1)) (enc-list enc) b at next2 None
+read-cons-tail got one kept more [] rest fits same = absurd (omega (fits.0))
+read-cons-tail {enc = enc} got one kept more (y ∷ ys) rest fits same =
+  let a = one y (enc-list enc ys ++ rest) fits.1.0 (grind (same, append_assoc)) in
+  let c = more ys rest (omega (fits.0), fits.1.1) (grind (a.1, kept)) in
+  absurd (grind only (c.0))

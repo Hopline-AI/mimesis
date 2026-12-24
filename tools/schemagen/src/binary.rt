@@ -1,0 +1,687 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! engine/components' generated snapshot codecs (specs/0009-assets-schema.md): `encode_T` and `decode_T` for each
+//! type, whose contracts say that decoding gives back what encoding wrote, the `enc-T` and `fits-T` specs that those
+//! contracts are stated in, the proofs of the decoders, and a test that round-trips 1,000 random values of each type.
+
+use crate::emit::header;
+use crate::schema::{member, Elem, Kind, Schema, Ty};
+
+pub const BINARY: &str = "engine/components/src/generated/binary.rt";
+pub const TESTS: &str = "engine/components/src/generated/binary_tests.rt";
+pub const PROOFS: &str = "engine/components/proofs/Gen.antt";
+
+/// The name of the codec in engine/components/src/codec.rt, and of its specs in specs/Codec.antt.
+fn codec(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Fx | Ty::Array(Elem::Fx, _) => "fx",
+        Ty::Fxw => "fxw",
+        Ty::I8 => "i8",
+        Ty::I16 => "i16",
+        Ty::I32 => "i32",
+        Ty::U8 | Ty::Array(Elem::U8, _) => "u8",
+        Ty::U16 | Ty::Array(Elem::U16, _) => "u16",
+        Ty::U32 => "u32",
+        Ty::U64 => "u64",
+        Ty::Bool => "bool",
+        Ty::Angle => "angle",
+        Ty::Vec2 => "vec2",
+        Ty::Vec3 => "vec3",
+        Ty::Quat => "quat",
+        Ty::Entity => "entity",
+        Ty::Asset => "asset",
+        Ty::Str32 => "str32",
+        Ty::Rng => "rng",
+        Ty::Enum(_) => unreachable!("an enum is written as its value"),
+    }
+}
+
+/// Whether some values of the type don't fit its bytes: a signed number outside its width, or an array of another
+/// length. Only these need a `fits-` predicate.
+fn fits(ty: Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Fx | Ty::Fxw | Ty::I8 | Ty::I16 | Ty::I32 | Ty::Vec2 | Ty::Vec3 | Ty::Quat | Ty::Str32 | Ty::Rng => {
+            Some(codec(ty))
+        }
+        _ => None,
+    }
+}
+
+/// The name of an array type's codec, which `binary` writes for each array type that a field has.
+fn list(ty: Ty) -> String {
+    match ty {
+        Ty::Array(_, n) => format!("list_{}_{n}", codec(ty)),
+        _ => unreachable!("only an array has a list codec"),
+    }
+}
+
+/// Each array type that some field has, once, in schema order.
+fn arrays(schema: &Schema) -> Vec<Ty> {
+    let mut out: Vec<Ty> = Vec::new();
+    for f in schema.defs.iter().flat_map(|d| d.fields.iter()) {
+        if matches!(f.ty, Ty::Array(..)) && !out.contains(&f.ty) {
+            out.push(f.ty);
+        }
+    }
+    out
+}
+
+/// The codec of each array type: its elements in turn, by their own codec.
+fn list_codecs(schema: &Schema, out: &mut String) {
+    for ty in arrays(schema) {
+        let Ty::Array(elem, n) = ty else { continue };
+        let (name, c) = (list(ty), codec(ty));
+        let rust = match elem {
+            Elem::Fx => "Fx",
+            Elem::U8 => "u8",
+            Elem::U16 => "u16",
+        };
+        let each = if elem == Elem::Fx { "fits_fx" } else { "any" };
+        out.push_str(&format!("
+/// {n} `{c}` values in turn.
+#[total]
+"));
+        out.push_str(&format!("pub fn put_{name}(out: &mut Vec<u8>, v: &[{rust}; {n}])
+"));
+        out.push_str(&format!("    ensures {{ out.new ≡ out.old ++ enc_list enc_{c} v.now }}
+{{
+"));
+        for i in 0..n {
+            out.push_str(&format!("    put_{c}(out, v[{i}]);
+"));
+        }
+        out.push_str(&format!("}}
+
+/// What `put_{name}` wrote, or `None` if the bytes end first.
+#[total]
+"));
+        out.push_str(&format!("pub fn get_{name}(r: &mut Reader) -> Option<[{rust}; {n}]>
+    ensures {{
+"));
+        out.push_str("        (r.new.bytes ≡ r.old.bytes)
+");
+        let reads = format!("Reads (fits_list {each} {n}) (enc_list enc_{c}) r.old.bytes.now r.old.at r.new.at result");
+        out.push_str(&format!("            × {reads}\n"));
+        let reads = vec![format!("r.get_{c}()?"); n];
+        out.push_str(&format!("    }}
+{{
+    Some({})
+}}
+", array(&reads, 4)));
+    }
+}
+
+fn wide(schema: &Schema, e: usize) -> &'static str {
+    if schema.enums[e].wide { "u16" } else { "u8" }
+}
+
+/// The specs that the codecs' contracts are stated in, for engine/components/specs/Gen.antt.
+pub fn specs(schema: &Schema, out: &mut String) {
+    for e in &schema.enums {
+        let n = &e.name;
+        out.push_str(&format!("\n-- The number that a `{n}` is written as.\n"));
+        out.push_str(&format!("abbrev pub value-{n} : generated-types-{n} → ℕ\n"));
+        for (variant, value) in &e.variants {
+            out.push_str(&format!("value-{n} Rattle.components.types.{variant} = {value}\n"));
+        }
+    }
+    for def in &schema.defs {
+        let t = &def.name;
+        let mut holds = Vec::new();
+        let mut bytes = Vec::new();
+        for f in &def.fields {
+            let x = format!("x.{}", f.name);
+            match f.ty {
+                Ty::Enum(e) => bytes.push(format!("enc-{} (value-{} {x})", wide(schema, e), schema.enums[e].name)),
+                Ty::Array(elem, n) => {
+                    let each = if elem == Elem::Fx { "fits-fx" } else { "any" };
+                    holds.push(format!("fits-list {each} {n} {x}"));
+                    bytes.push(format!("enc-list enc-{} {x}", codec(f.ty)));
+                }
+                ty => {
+                    if let Some(name) = fits(ty) {
+                        holds.push(format!("fits-{name} {x}"));
+                    }
+                    bytes.push(format!("enc-{} {x}", codec(ty)));
+                }
+            }
+        }
+        out.push_str(&format!("\n-- The `{t}` values that `decode_{}` gives back.\n", member(Kind::Component, t)));
+        out.push_str(&format!("abbrev pub fits-{t} : generated-types-{t} → Type 0\n"));
+        if holds.is_empty() {
+            out.push_str(&format!("fits-{t} _ = ⊤\n"));
+        } else {
+            out.push_str(&format!("fits-{t} x =\n  {}\n", holds.join("\n  × ")));
+        }
+        out.push_str(&format!("\nabbrev pub enc-{t} : generated-types-{t} → List ℕ\n"));
+        if bytes.is_empty() {
+            out.push_str(&format!("enc-{t} _ = []\n"));
+        } else {
+            out.push_str(&format!("enc-{t} x =\n  {}\n", bytes.join("\n  ++ ")));
+        }
+    }
+}
+
+/// The imports that `specs` needs.
+pub const SPEC_IMPORTS: &str = "from Rattle.components.specs.Codec use
+    any, enc-angle, enc-asset, enc-bool, enc-entity, enc-fx, enc-fxw, enc-i16, enc-i32, enc-i8, enc-list, enc-quat,
+    enc-rng, enc-str32, enc-u16, enc-u32, enc-u64, enc-u8, enc-vec2, enc-vec3, fits-fx, fits-fxw, fits-i16, fits-i32,
+    fits-i8, fits-list, fits-quat, fits-rng, fits-str32, fits-vec2, fits-vec3
+from RattleGenerated.Prelude use List, [], ◌++◌
+";
+
+/// The lines that write field `v`.
+fn puts(ty: Ty, v: &str, schema: &Schema) -> Vec<String> {
+    match ty {
+        Ty::Enum(e) => vec![format!("put_{}(out, {v}.value());", wide(schema, e))],
+        Ty::Array(..) => vec![format!("put_{}(out, &{v});", list(ty))],
+        _ => vec![format!("put_{}(out, {v});", codec(ty))],
+    }
+}
+
+/// What reads a field back, or returns `None` from `decode_T`.
+fn get(ty: Ty, schema: &Schema) -> String {
+    match ty {
+        Ty::Enum(e) => {
+            let en = &schema.enums[e];
+            let arms: Vec<String> =
+                en.variants.iter().map(|(name, value)| format!("{value} => {}::{name}", en.name)).collect();
+            format!("match r.get_{}()? {{ {}, _ => return None }}", wide(schema, e), arms.join(", "))
+        }
+        Ty::Array(..) => format!("get_{}(r)?", list(ty)),
+        _ => format!("r.get_{}()?", codec(ty)),
+    }
+}
+
+pub fn binary(schema: &Schema, list: &str) -> String {
+    let mut out = header("//", list, schema.hash);
+    out.push_str(
+        "
+//! Each type's snapshot codec (specs/0009-assets-schema.md): its fields in schema order, as engine/components/src/
+//! codec.rt writes them. `decode_T` gives back what `encode_T` wrote, for every value that fits its bytes.
+
+use crate::codec::*;
+use crate::generated::types::*;
+use std::vec::Vec;
+
+ghost { from Rattle.components.specs.Codec use Reads };
+",
+    );
+    if !schema.defs.is_empty() {
+        let names: Vec<String> =
+            schema.defs.iter().map(|d| format!("fits-{0} as fits_{0}, enc-{0} as enc_{0}", d.name)).collect();
+        let names = names.join(",\n        ");
+        out.push_str(&format!("ghost {{\n    from Rattle.components.specs.Gen use\n        {names}\n}};\n"));
+    }
+    let lists = arrays(schema);
+    if !lists.is_empty() {
+        let mut names = vec!["enc-list as enc_list", "fits-list as fits_list"];
+        for ty in &lists {
+            let Ty::Array(elem, _) = ty else { continue };
+            names.push(match elem {
+                Elem::Fx => "enc-fx as enc_fx",
+                Elem::U8 => "enc-u8 as enc_u8",
+                Elem::U16 => "enc-u16 as enc_u16",
+            });
+            names.push(if *elem == Elem::Fx { "fits-fx as fits_fx" } else { "any" });
+        }
+        names.sort();
+        names.dedup();
+        let names = names.join(",\n        ");
+        out.push_str(&format!("ghost {{\n    from Rattle.components.specs.Codec use\n        {names}\n}};\n"));
+        if lists.iter().any(|t| matches!(t, Ty::Array(Elem::Fx, _))) {
+            out.push_str("use fixed::Fx;\n");
+        }
+    }
+    list_codecs(schema, &mut out);
+    for def in &schema.defs {
+        let (t, snake) = (&def.name, member(Kind::Component, &def.name));
+        let empty = def.fields.is_empty();
+        let (x, o, r) = if empty { ("_x", "_out", "_r") } else { ("x", "out", "r") };
+        out.push_str(&format!("\n/// `{t}`'s fields in schema order.\n"));
+        out.push_str(&format!("#[total]\npub fn encode_{snake}({x}: &{t}, {o}: &mut Vec<u8>)\n"));
+        out.push_str(&format!("    ensures {{ {o}.new ≡ {o}.old ++ enc_{t} {x}.now }}\n{{\n"));
+        for f in &def.fields {
+            for line in puts(f.ty, &format!("x.{}", f.name), schema) {
+                out.push_str(&format!("    {line}\n"));
+            }
+        }
+        let enums = def.fields.iter().any(|f| matches!(f.ty, Ty::Enum(_)));
+        out.push_str(&format!("}}\n\n/// What `encode_{snake}` wrote, or `None` if the bytes end first"));
+        out.push_str(if enums { " or an enum field holds no such value.\n" } else { ".\n" });
+        out.push_str(&format!("#[total]\npub fn decode_{snake}({r}: &mut Reader) -> Option<{t}>\n"));
+        out.push_str(&format!("    ensures {{\n        ({r}.new.bytes ≡ {r}.old.bytes)\n"));
+        let (old, new) = (format!("{r}.old"), format!("{r}.new"));
+        let reads = format!("Reads fits_{t} enc_{t} {old}.bytes.now {old}.at {new}.at result");
+        out.push_str(&format!("            × {reads}\n    }}\n{{\n"));
+        if empty {
+            out.push_str(&format!("    Some({t} {{}})\n"));
+        } else {
+            out.push_str(&format!("    Some({t} {{\n"));
+            for f in &def.fields {
+                out.push_str(&format!("        {}: {},\n", f.name, get(f.ty, schema)));
+            }
+            out.push_str("    })\n");
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
+/// A random value of the type: any that it can hold.
+fn random(ty: Ty, schema: &Schema) -> String {
+    let any = |lo: i128, hi: i128, t: &str| format!("within(rng, {lo}, {hi}) as {t}");
+    match ty {
+        Ty::Fx => "fx(rng)".to_string(),
+        Ty::Fxw => "Fxw { raw: within(rng, -2147483648, 2147483647) * 4294967296 + within(rng, 0, 4294967295) }"
+            .to_string(),
+        Ty::I8 => any(-128, 127, "i8"),
+        Ty::I16 => any(-32768, 32767, "i16"),
+        Ty::I32 => any(-2147483648, 2147483647, "i32"),
+        Ty::U8 => any(0, 255, "u8"),
+        Ty::U16 => any(0, 65535, "u16"),
+        Ty::U32 => any(0, 4294967295, "u32"),
+        Ty::U64 => "rng.next_u64()".to_string(),
+        Ty::Bool => "within(rng, 0, 1) == 1".to_string(),
+        Ty::Angle => format!("Angle {{ bam: {} }}", any(0, 65535, "u16")),
+        Ty::Vec2 => "Vec2 { x: fx(rng), y: fx(rng) }".to_string(),
+        Ty::Vec3 => "Vec3 { x: fx(rng), y: fx(rng), z: fx(rng) }".to_string(),
+        Ty::Quat => "Quat { x: fx(rng), y: fx(rng), z: fx(rng), w: fx(rng) }".to_string(),
+        Ty::Entity => format!("Entity {{ index: {0}, generation: {0} }}", any(0, 4294967295, "u32")),
+        Ty::Asset => "AssetRef(rng.next_u64())".to_string(),
+        Ty::Str32 => "str32(rng)".to_string(),
+        Ty::Rng => "Rng { s: [rng.next_u64(), rng.next_u64(), rng.next_u64(), rng.next_u64()] }".to_string(),
+        Ty::Enum(e) => {
+            let en = &schema.enums[e];
+            let last = en.variants.len() - 1;
+            let mut arms: Vec<String> = Vec::new();
+            for (i, (name, _)) in en.variants.iter().enumerate() {
+                let pick = if i == last { "_".to_string() } else { i.to_string() };
+                arms.push(format!("{pick} => {}::{name}", en.name));
+            }
+            format!("match within(rng, 0, {last}) {{ {} }}", arms.join(", "))
+        }
+        Ty::Array(elem, n) => {
+            let one = match elem {
+                Elem::Fx => "fx(rng)".to_string(),
+                Elem::U8 => any(0, 255, "u8"),
+                Elem::U16 => any(0, 65535, "u16"),
+            };
+            array(&vec![one; n], 8)
+        }
+    }
+}
+
+/// An array literal, on one line if it is short, else one element a line, indented to follow a field `indent` deep.
+fn array(items: &[String], indent: usize) -> String {
+    let line = items.join(", ");
+    if line.len() <= 80 {
+        return format!("[{line}]");
+    }
+    let pad = " ".repeat(indent + 4);
+    format!("[\n{pad}{},\n{}]", items.join(&format!(",\n{pad}")), " ".repeat(indent))
+}
+
+/// The names that the test's values use, by the crate they come from.
+fn test_imports(schema: &Schema) -> String {
+    let all: Vec<Ty> = schema.defs.iter().flat_map(|d| d.fields.iter().map(|f| f.ty)).collect();
+    let has = |want: &[Ty]| all.iter().any(|t| want.contains(t));
+    let mut fixed = vec!["Rng"];
+    let named: [(&str, Ty); 4] = [("Angle", Ty::Angle), ("Fxw", Ty::Fxw), ("Vec2", Ty::Vec2), ("Vec3", Ty::Vec3)];
+    for (name, ty) in named {
+        if has(&[ty]) {
+            fixed.push(name);
+        }
+    }
+    if uses_fx(&all) {
+        fixed.push("Fx");
+    }
+    fixed.sort();
+    let mut out = String::from("use crate::codec::Reader;\nuse crate::*;\n");
+    if has(&[Ty::Entity]) {
+        out.push_str("use ecs::Entity;\n");
+    }
+    if fixed.len() == 1 {
+        out.push_str("use fixed::Rng;\n");
+    } else {
+        out.push_str(&format!("use fixed::{{{}}};\n", fixed.join(", ")));
+    }
+    if has(&[Ty::Quat]) {
+        out.push_str("use fixed_geom::Quat;\n");
+    }
+    out.push_str("use std::vec::Vec;\n");
+    out
+}
+
+fn uses_fx(all: &[Ty]) -> bool {
+    all.iter().any(|t| matches!(t, Ty::Fx | Ty::Vec2 | Ty::Vec3 | Ty::Quat | Ty::Array(Elem::Fx, _)))
+}
+
+pub fn tests(schema: &Schema, list: &str) -> String {
+    let all: Vec<Ty> = schema.defs.iter().flat_map(|d| d.fields.iter().map(|f| f.ty)).collect();
+    let mut out = header("//", list, schema.hash);
+    out.push_str("\n//! For 1,000 random values of each type, `decode_T` gives back what `encode_T` wrote and reads\n");
+    out.push_str("//! all of it, and gives `None` when the last byte is missing.\n\n");
+    out.push_str(&test_imports(schema));
+    out.push_str(
+        "
+/// A random number in `lo..=hi`.
+fn within(rng: &mut Rng, lo: i64, hi: i64) -> i64
+    requires { (lo ≤ℤ hi) × (hi -ℤ lo <ℤ pos 1099511627776) }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    let span = (hi - lo) as u64 + 1;
+    lo + (rng.next_u64() % span) as i64
+}
+",
+    );
+    if uses_fx(&all) {
+        out.push_str("\nfn fx(rng: &mut Rng) -> Fx {\n");
+        out.push_str("    Fx { raw: within(rng, -2147483648, 2147483647) as i32 }\n}\n");
+    }
+    if all.contains(&Ty::Str32) {
+        out.push_str(
+            "
+/// Any length byte, even one above 31, and 31 bytes of any value.
+fn str32(rng: &mut Rng) -> Str32 {
+    let mut s = Str32 { len: within(rng, 0, 255) as u8, bytes: [0; 31] };
+    let mut i: usize = 0;
+    while i < 31 {
+        s.bytes[i] = within(rng, 0, 255) as u8;
+        i += 1;
+    }
+    s
+}
+",
+        );
+    }
+    for def in &schema.defs {
+        let (t, snake) = (&def.name, member(Kind::Component, &def.name));
+        out.push_str(&format!("\nfn random_{snake}(rng: &mut Rng) -> {t} {{\n"));
+        if def.fields.is_empty() {
+            out.push_str(&format!("    let _ = rng.next_u64();\n    {t} {{}}\n}}\n"));
+        } else {
+            out.push_str(&format!("    {t} {{\n"));
+            for f in &def.fields {
+                out.push_str(&format!("        {}: {},\n", f.name, random(f.ty, schema)));
+            }
+            out.push_str("    }\n}\n");
+        }
+        out.push_str(&format!(
+            "
+#[test]
+fn {snake}_decodes_what_it_encodes() {{
+    let mut rng = Rng::from_seed({seed});
+    let mut i: u32 = 0;
+    while i < 1000 {{
+        let x = random_{snake}(&mut rng);
+        let mut bytes = Vec::new();
+        encode_{snake}(&x, &mut bytes);
+        let mut r = Reader::new(&bytes);
+        assert!(decode_{snake}(&mut r) == Some(x));
+        assert!(r.at_end());
+        if let Some(short) = bytes.len().checked_sub(1) {{
+            assert!(decode_{snake}(&mut Reader::new(&bytes[..short])).is_none());
+        }}
+        i += 1;
+    }}
+}}
+",
+            seed = def.id
+        ));
+    }
+    out
+}
+
+/// What a field's `enc-` spec is, applied to `v`'s field.
+fn enc_term(ty: Ty, name: &str, schema: &Schema) -> String {
+    match ty {
+        Ty::Enum(e) => format!("enc-{} (value-{} v.{name})", wide(schema, e), schema.enums[e].name),
+        Ty::Array(..) => format!("(enc-list enc-{} v.{name})", codec(ty)),
+        _ => format!("enc-{} v.{name}", codec(ty)),
+    }
+}
+
+/// Whether a type's decoder is a plain chain of reads, one per field, that `proofs` can write out. The tactic proves
+/// one with an enum field, whose read ends in a `match`.
+fn chained(def: &crate::schema::Def) -> bool {
+    !def.fields.is_empty() && def.fields.iter().all(|f| !matches!(f.ty, Ty::Enum(_)))
+}
+
+/// The call that writes or reads a field, as a goal names it before its number.
+fn call(dir: &str, ty: Ty, schema: &Schema) -> String {
+    match ty {
+        Ty::Enum(e) => format!("{dir}_{}", wide(schema, e)),
+        Ty::Array(..) => format!("{dir}_{}", list(ty)),
+        _ => format!("{dir}_{}", codec(ty)),
+    }
+}
+
+/// Each call's name as the goals give it: a function's second call gets `-2`, and so on.
+fn numbered(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let n = names[..i].iter().filter(|m| *m == name).count();
+        out.push(if n == 0 { name.clone() } else { format!("{name}-{}", n + 1) });
+    }
+    out
+}
+
+/// The proof of an encoder: its writes, each appending its field's bytes, composed by `appended` in field order, as
+/// `enc-T` nests its `++`. An enum's write appends its number, which `value` gives.
+fn encoder_proof(def: &crate::schema::Def, schema: &Schema, goals: &mut Vec<String>, body: &mut String) {
+    let f = format!("generated-binary-encode_{}", member(Kind::Component, &def.name));
+    let puts: Vec<String> = def.fields.iter().map(|x| call("put", x.ty, schema)).collect();
+    let values = def.fields.iter().filter(|x| matches!(x.ty, Ty::Enum(_))).count();
+    let value_calls = numbered(&vec!["value".to_string(); values]);
+    // What each write appends, as its fact says: an enum's write appends the number that its `value` call gave.
+    let mut v = 0;
+    let appends: Vec<String> = def
+        .fields
+        .iter()
+        .map(|x| match x.ty {
+            Ty::Enum(e) => {
+                v += 1;
+                format!("enc-{} known.{}.result", wide(schema, e), value_calls[v - 1])
+            }
+            Ty::Array(..) => format!("enc-list enc-{} known.args.x.now.{}", codec(x.ty), x.name),
+            ty => format!("enc-{} known.args.x.now.{}", codec(ty), x.name),
+        })
+        .collect();
+    // `e{k}` is what the first k writes appended, nested as `enc-T` nests it.
+    let mut proof = String::new();
+    for (i, call) in numbered(&puts).iter().enumerate() {
+        let k = i + 1;
+        let fact = format!("known.{call}.ensures.value");
+        if i == 0 {
+            proof.push_str(&format!("  let e1 : List ℕ = {} in\n  let w1 = {fact} in\n", appends[0]));
+        } else {
+            proof.push_str(&format!("  let e{k} : List ℕ = e{i} ++ {} in\n", appends[i]));
+            proof.push_str(&format!("  let w{k} = appended {{o0 = known.args.out.old}} {{a = e{i}}} w{i} {fact} in\n"));
+        }
+    }
+    let last = format!("w{}", puts.len());
+    if values == 0 {
+        proof.push_str(&format!("  {last}\n"));
+    } else {
+        let facts: Vec<String> = value_calls.iter().map(|c| format!("known.{c}.ensures.value")).collect();
+        proof.push_str(&format!("  grind ({last}, {})\n", facts.join(", ")));
+    }
+    goals.push(format!("{f}-returns-goal"));
+    body.push_str(&format!("\npub {f}-returns {{𝓁}} :\n    {f}-returns-goal {{𝓁}}\n"));
+    body.push_str(&format!("{f}-returns known =\n{proof}"));
+}
+
+/// The proofs of an array type's codec, from the lemmas on arrays in proofs/Codec.antt: the write is each element's in
+/// turn, and the read is `read-cons` once for each element read and `read-nil` after the last, or `read-cons-tail`
+/// once for each element read and `read-cons-head` for the one that couldn't be.
+fn list_proofs(ty: Ty, goals: &mut Vec<String>, body: &mut String) {
+    let Ty::Array(elem, n) = ty else { return };
+    let (name, c) = (list(ty), codec(ty));
+    let each = if elem == Elem::Fx { "fits-fx" } else { "any" };
+    let puts = numbered(&vec![format!("put_{c}"); n]);
+    let elements = numbered(&vec!["element-v".to_string(); n]);
+    let f = format!("generated-binary-put_{name}-returns");
+    goals.push(format!("{f}-goal"));
+    body.push_str(&format!("\npub {f} {{𝓁}} :\n    {f}-goal {{𝓁}}\n{f} known =\n"));
+    for i in 0..n {
+        let k = i + 1;
+        let fact = format!("known.{}.ensures.value", puts[i]);
+        if i == 0 {
+            body.push_str(&format!("  let e1 : List ℕ = enc-{c} known.{}.value in\n", elements[0]));
+            body.push_str(&format!("  let w1 = {fact} in\n"));
+        } else {
+            body.push_str(&format!("  let e{k} : List ℕ = e{i} ++ enc-{c} known.{}.value in\n", elements[i]));
+            body.push_str(&format!("  let w{k} = appended {{o0 = known.args.out.old}} {{a = e{i}}} w{i} {fact} in\n"));
+        }
+    }
+    body.push_str(&format!("  grind (w{n}, append_assoc, append-nil,\n"));
+    for (i, element) in elements.iter().enumerate() {
+        body.push_str(&format!("    enc-next enc-{c} known.args.v.now {i} known.{element}.is,\n"));
+    }
+    body.push_str(&format!("    enc-end enc-{c} known.args.v.now {n} known.ranges.v-length)\n"));
+
+    let gets = numbered(&vec![format!("get_{c}"); n]);
+    let old = |i: usize| match i {
+        0 => "known.args.r.old".to_string(),
+        _ => format!("known.borrow-{}.new", gets[i - 1]),
+    };
+    // The last read leaves `r` as it ends.
+    let new = |i: usize| match i + 1 == n {
+        true => "known.args.r.new".to_string(),
+        false => format!("known.borrow-{}.new", gets[i]),
+    };
+    let args = |lemma: &str, i: usize| {
+        let (o, m) = (old(i), new(i));
+        let mut out = format!("{lemma} {{fits = {each}}} {{enc = enc-{c}}} {{n = {}}}", n - i - 1);
+        out.push_str(&format!("\n      {{b = {o}.bytes.now}}"));
+        if lemma != "read-cons-head" {
+            out.push_str(&format!(" {{b2 = {m}.bytes.now}}"));
+        }
+        out.push_str(&format!("\n      {{at = {o}.at}} {{mid = {m}.at}}\n      {{next = known.args.r.new.at}}"));
+        if lemma == "read-cons-tail" {
+            out.push_str(" {next2 = known.args.r.new.at}");
+        }
+        out
+    };
+    let read = |lemma: &str, i: usize, inner: &str| {
+        let call = &gets[i];
+        let kept = format!("(ap (λ b. b.now) known.{call}.ensures.value.0)");
+        let facts = format!("known.in_ok-{call}.is known.{call}.ensures.value.1 {kept}");
+        format!("{}\n      {facts}\n    ({inner})", args(lemma, i))
+    };
+    let f = format!("generated-binary-get_{name}-returns");
+    let mut proof = format!("read-nil {{fits = {each}}} {{enc = enc-{c}}} {{b = known.args.r.new.bytes.now}}");
+    proof.push_str(" {at = known.args.r.new.at}");
+    for i in (0..n).rev() {
+        proof = read("read-cons", i, &proof);
+    }
+    goals.push(format!("{f}-goal"));
+    body.push_str(&format!("\npub {f} {{𝓁}} :\n    {f}-goal {{𝓁}}\n{f} known =\n  (grind,\n    {proof})\n"));
+    for k in 0..n {
+        let call = &gets[k];
+        let facts = format!("known.in_err-{call}.is known.{call}.ensures.value.1");
+        let mut proof = format!("{}\n      {facts}", args("read-cons-head", k));
+        for i in (0..k).rev() {
+            proof = read("read-cons-tail", i, &proof);
+        }
+        let g = format!("{f}-in_err-{call}");
+        goals.push(format!("{g}-goal"));
+        body.push_str(&format!("\npub {g} {{𝓁}} :\n    {g}-goal {{𝓁}}\n{g} known =\n  (grind,\n    {proof})\n"));
+    }
+}
+
+/// The proofs that each decoder gives back what its encoder wrote. The tactic would have to find, at each field,
+/// which bytes the rest of the fields take; here each field's read is told, and its `Reads` fact gives the next.
+pub fn proofs(schema: &Schema, list: &str) -> String {
+    let mut goals = Vec::new();
+    let mut body = String::new();
+    for ty in arrays(schema) {
+        list_proofs(ty, &mut goals, &mut body);
+    }
+    for def in schema.defs.iter().filter(|d| !d.fields.is_empty()) {
+        encoder_proof(def, schema, &mut goals, &mut body);
+    }
+    for def in schema.defs.iter().filter(|d| chained(d)) {
+        let f = format!("generated-binary-decode_{}", member(Kind::Component, &def.name));
+        let gets: Vec<String> = def.fields.iter().map(|x| call("get", x.ty, schema)).collect();
+        let calls = numbered(&gets);
+        let held: Vec<usize> = (0..def.fields.len())
+            .filter(|&i| fits(def.fields[i].ty).is_some() || matches!(def.fields[i].ty, Ty::Array(..)))
+            .collect();
+        let fit = |i: usize| match held.iter().position(|&j| j == i) {
+            None => "tt".to_string(),
+            Some(_) if held.len() == 1 => "fits".to_string(),
+            Some(k) => format!("fits.{k}"),
+        };
+        let encs: Vec<String> = def.fields.iter().map(|x| enc_term(x.ty, &x.name, schema)).collect();
+        // The bytes after field `i`: the later fields' and then `rest`, nested to the right as each read sees them.
+        let after = |i: usize| {
+            let close = ")".repeat(encs.len() - i - 1);
+            let opened: Vec<String> = encs[i + 1..].iter().map(|e| format!("({e}")).collect();
+            let line = format!("{} ++ rest{close}", opened.join(" ++ "));
+            if encs.len() == i + 1 {
+                "rest".to_string()
+            } else if line.len() <= 100 {
+                line
+            } else {
+                format!("{}\n        ++ rest{close}", opened.join("\n        ++ "))
+            }
+        };
+        let link = |i: usize| {
+            let call = &calls[i];
+            let given = if i == 0 {
+                "grind (same, append_assoc)".to_string()
+            } else {
+                format!("grind (k{i}.1, ap (λ b. b.now) known.{}.ensures.value.0)", calls[i - 1])
+            };
+            format!(
+                "    let k{} = known.{call}.ensures.value.1 v.{}\n      {}\n      {} ({given}) in\n",
+                i + 1,
+                def.fields[i].name,
+                after(i),
+                fit(i)
+            )
+        };
+        let last = def.fields.len() - 1;
+        goals.push(format!("{f}-returns-goal"));
+        body.push_str(&format!("\npub {f}-returns {{𝓁}} :\n    {f}-returns-goal {{𝓁}}\n{f}-returns known =\n"));
+        body.push_str("  (grind, λ v rest fits same.\n");
+        for i in 0..=last {
+            body.push_str(&link(i));
+        }
+        let firsts: Vec<String> = (1..=last + 1).map(|k| format!("k{k}.0")).collect();
+        body.push_str(&format!(
+            "    grind ({}, k{}.1, ap (λ b. b.now) known.{}.ensures.value.0))\n",
+            firsts.join(", "),
+            last + 1,
+            calls[last]
+        ));
+        for (i, call) in calls.iter().enumerate() {
+            let g = format!("{f}-returns-in_err-{call}");
+            goals.push(format!("{g}-goal"));
+            body.push_str(&format!("\npub {g} {{𝓁}} :\n    {g}-goal {{𝓁}}\n"));
+            body.push_str(&format!("{g} known =\n  (grind, λ v rest fits same.\n"));
+            for j in 0..=i {
+                body.push_str(&link(j));
+            }
+            body.push_str(&format!("    grind (k{}.0, known.in_err-{call}.is))\n", i + 1));
+        }
+    }
+    let mut out = header("--", list, schema.hash);
+    out.push_str("\n-- Each encoder writes its type's `enc-`, and each decoder gives back what it wrote.\n\n");
+    out.push_str("from RattleGenerated.Prelude use ThisTarget\nmod Gen ⦃this_target : ThisTarget⦄ where\n\n");
+    if !goals.is_empty() {
+        out.push_str(&format!("from Rattle.components.crate.needs use\n    {}\n", goals.join(",\n    ")));
+    }
+    out.push_str(SPEC_IMPORTS);
+    out.push_str("from Prim.Native.Nat use ℕ\nfrom Rattle.components.crate.proofs.Codec use appended\n");
+    if !arrays(schema).is_empty() {
+        out.push_str("from Rattle.components.crate.proofs.Codec use\n");
+        out.push_str("    enc-end, enc-next, read-cons, read-cons-head, read-cons-tail, read-nil\n");
+    }
+    out.push_str("from std.List use append-nil, append_assoc\nfrom std.Path use ap\n");
+    out.push_str(&body);
+    out
+}

@@ -1,0 +1,440 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Little-endian field codecs for the snapshot body (specs/0005-ecs-scene.md, "Binary snapshots"). Writing appends
+//! and never fails; reading takes from the front and gives `None` at the end of the bytes, or for a `bool` that is
+//! neither 0 nor 1. Each reader gives back what its writer wrote: `specs.Codec`, and the generated `binary`.
+
+use crate::{AssetRef, Str32};
+use ecs::Entity;
+use fixed::{Angle, Fx, Fxw, Rng, Vec2, Vec3};
+use fixed_geom::Quat;
+use std::vec::Vec;
+
+ghost {
+    from Rattle.components.specs.Codec use
+        Reads, any, enc-angle as enc_angle, enc-asset as enc_asset, enc-bool as enc_bool, enc-entity as enc_entity,
+        enc-fx as enc_fx, enc-fxw as enc_fxw, enc-i16 as enc_i16, enc-i32 as enc_i32, enc-i64 as enc_i64,
+        enc-i8 as enc_i8, enc-quat as enc_quat, enc-rng as enc_rng, enc-str32 as enc_str32, enc-u16 as enc_u16,
+        enc-u32 as enc_u32, enc-u64 as enc_u64, enc-u8 as enc_u8, enc-vec2 as enc_vec2, enc-vec3 as enc_vec3,
+        fits-fx as fits_fx, fits-fxw as fits_fxw, fits-i16 as fits_i16, fits-i32 as fits_i32, fits-i64 as fits_i64,
+        fits-i8 as fits_i8, fits-quat as fits_quat, fits-rng as fits_rng, fits-str32 as fits_str32,
+        fits-vec2 as fits_vec2, fits-vec3 as fits_vec3
+};
+
+#[total]
+pub fn put_u8(out: &mut Vec<u8>, v: u8)
+    ensures { out.new ≡ out.old ++ enc_u8 v }
+{
+    out.push(v);
+}
+
+#[total]
+pub fn put_u16(out: &mut Vec<u8>, v: u16)
+    ensures { out.new ≡ out.old ++ enc_u16 v }
+{
+    out.push((v % 256) as u8);
+    out.push((v / 256) as u8);
+}
+
+#[total]
+pub fn put_u32(out: &mut Vec<u8>, v: u32)
+    ensures { out.new ≡ out.old ++ enc_u32 v }
+{
+    put_u16(out, (v % 65536) as u16);
+    put_u16(out, (v / 65536) as u16);
+}
+
+#[total]
+pub fn put_u64(out: &mut Vec<u8>, v: u64)
+    ensures { out.new ≡ out.old ++ enc_u64 v }
+{
+    put_u32(out, (v % 4294967296) as u32);
+    put_u32(out, (v / 4294967296) as u32);
+}
+
+#[total]
+pub fn put_i8(out: &mut Vec<u8>, v: i8)
+    ensures { out.new ≡ out.old ++ enc_i8 v }
+{
+    put_u8(out, if v < 0 { (v as i16 + 256) as u8 } else { v as u8 });
+}
+
+#[total]
+pub fn put_i16(out: &mut Vec<u8>, v: i16)
+    ensures { out.new ≡ out.old ++ enc_i16 v }
+{
+    put_u16(out, if v < 0 { (v as i32 + 65536) as u16 } else { v as u16 });
+}
+
+#[total]
+pub fn put_i32(out: &mut Vec<u8>, v: i32)
+    ensures { out.new ≡ out.old ++ enc_i32 v }
+{
+    put_u32(out, if v < 0 { (v as i64 + 4294967296) as u32 } else { v as u32 });
+}
+
+/// `v`'s 64 bits as an unsigned word: two's complement.
+#[total]
+pub fn word(v: i64) -> u64 {
+    if v < 0 { u64::MAX - (-(v + 1)) as u64 } else { v as u64 }
+}
+
+#[total]
+pub fn put_i64(out: &mut Vec<u8>, v: i64)
+    ensures { out.new ≡ out.old ++ enc_i64 v }
+{
+    put_u64(out, if v < 0 { u64::MAX - (-(v + 1)) as u64 } else { v as u64 });
+}
+
+#[total]
+pub fn put_bool(out: &mut Vec<u8>, v: bool)
+    ensures { out.new ≡ out.old ++ enc_bool v }
+{
+    put_u8(out, if v { 1 } else { 0 });
+}
+
+#[total]
+pub fn put_fx(out: &mut Vec<u8>, v: Fx)
+    ensures { out.new ≡ out.old ++ enc_fx v }
+{
+    put_i32(out, v.raw);
+}
+
+#[total]
+pub fn put_fxw(out: &mut Vec<u8>, v: Fxw)
+    ensures { out.new ≡ out.old ++ enc_fxw v }
+{
+    put_i64(out, v.raw);
+}
+
+#[total]
+pub fn put_angle(out: &mut Vec<u8>, v: Angle)
+    ensures { out.new ≡ out.old ++ enc_angle v }
+{
+    put_u16(out, v.bam);
+}
+
+#[total]
+pub fn put_vec2(out: &mut Vec<u8>, v: Vec2)
+    ensures { out.new ≡ out.old ++ enc_vec2 v }
+{
+    put_fx(out, v.x);
+    put_fx(out, v.y);
+}
+
+#[total]
+pub fn put_vec3(out: &mut Vec<u8>, v: Vec3)
+    ensures { out.new ≡ out.old ++ enc_vec3 v }
+{
+    put_fx(out, v.x);
+    put_fx(out, v.y);
+    put_fx(out, v.z);
+}
+
+#[total]
+pub fn put_quat(out: &mut Vec<u8>, v: Quat)
+    ensures { out.new ≡ out.old ++ enc_quat v }
+{
+    put_fx(out, v.x);
+    put_fx(out, v.y);
+    put_fx(out, v.z);
+    put_fx(out, v.w);
+}
+
+#[total]
+pub fn put_entity(out: &mut Vec<u8>, v: Entity)
+    ensures { out.new ≡ out.old ++ enc_entity v }
+{
+    put_u32(out, v.index);
+    put_u32(out, v.generation);
+}
+
+#[total]
+pub fn put_asset(out: &mut Vec<u8>, v: AssetRef)
+    ensures { out.new ≡ out.old ++ enc_asset v }
+{
+    put_u64(out, v.0);
+}
+
+/// The length, then all 31 bytes, so that every `Str32` takes 32.
+#[total]
+pub fn put_str32(out: &mut Vec<u8>, v: Str32)
+    ensures { out.new ≡ out.old ++ enc_str32 v }
+{
+    put_u8(out, v.len);
+    out.extend_from_slice(&v.bytes);
+}
+
+#[total]
+pub fn put_rng(out: &mut Vec<u8>, v: Rng)
+    ensures { out.new ≡ out.old ++ enc_rng v }
+{
+    put_u64(out, v.s[0]);
+    put_u64(out, v.s[1]);
+    put_u64(out, v.s[2]);
+    put_u64(out, v.s[3]);
+}
+
+/// Bytes, read from the front.
+#[derive(Drop)]
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { bytes, at: 0 }
+    }
+
+    /// How many bytes have been read.
+    #[total]
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
+    /// Whether every byte has been read.
+    #[total]
+    pub fn at_end(&self) -> bool {
+        self.at >= self.bytes.len()
+    }
+
+    #[total]
+    pub fn get_u8(&mut self) -> Option<u8>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_u8 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        if self.at < self.bytes.len() {
+            let b = self.bytes[self.at];
+            self.at += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    #[total]
+    pub fn get_u16(&mut self) -> Option<u16>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_u16 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let lo = self.get_u8()? as u16;
+        let hi = self.get_u8()? as u16;
+        Some(lo + hi * 256)
+    }
+
+    #[total]
+    pub fn get_u32(&mut self) -> Option<u32>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_u32 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let lo = self.get_u16()? as u32;
+        let hi = self.get_u16()? as u32;
+        Some(lo + hi * 65536)
+    }
+
+    #[total]
+    pub fn get_u64(&mut self) -> Option<u64>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_u64 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let lo = self.get_u32()? as u64;
+        let hi = self.get_u32()? as u64;
+        Some(lo + hi * 4294967296)
+    }
+
+    #[total]
+    pub fn get_i8(&mut self) -> Option<i8>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_i8 enc_i8 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let u = self.get_u8()?;
+        Some(if u > 127 { (u as i16 - 256) as i8 } else { u as i8 })
+    }
+
+    #[total]
+    pub fn get_i16(&mut self) -> Option<i16>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_i16 enc_i16 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let u = self.get_u16()?;
+        Some(if u > 32767 { (u as i32 - 65536) as i16 } else { u as i16 })
+    }
+
+    #[total]
+    pub fn get_i32(&mut self) -> Option<i32>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_i32 enc_i32 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let u = self.get_u32()?;
+        Some(if u > 2147483647 { (u as i64 - 4294967296) as i32 } else { u as i32 })
+    }
+
+    #[total]
+    pub fn get_i64(&mut self) -> Option<i64>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_i64 enc_i64 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let u = self.get_u64()?;
+        Some(if u > 9223372036854775807 { -((u64::MAX - u) as i64) - 1 } else { u as i64 })
+    }
+
+    #[total]
+    pub fn get_bool(&mut self) -> Option<bool>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_bool self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        match self.get_u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[total]
+    pub fn get_fx(&mut self) -> Option<Fx>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_fx enc_fx self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        Some(Fx { raw: self.get_i32()? })
+    }
+
+    #[total]
+    pub fn get_fxw(&mut self) -> Option<Fxw>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_fxw enc_fxw self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        Some(Fxw { raw: self.get_i64()? })
+    }
+
+    #[total]
+    pub fn get_angle(&mut self) -> Option<Angle>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_angle self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        Some(Angle { bam: self.get_u16()? })
+    }
+
+    #[total]
+    pub fn get_vec2(&mut self) -> Option<Vec2>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_vec2 enc_vec2 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let x = self.get_fx()?;
+        let y = self.get_fx()?;
+        Some(Vec2 { x, y })
+    }
+
+    #[total]
+    pub fn get_vec3(&mut self) -> Option<Vec3>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_vec3 enc_vec3 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let x = self.get_fx()?;
+        let y = self.get_fx()?;
+        let z = self.get_fx()?;
+        Some(Vec3 { x, y, z })
+    }
+
+    #[total]
+    pub fn get_quat(&mut self) -> Option<Quat>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_quat enc_quat self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let x = self.get_fx()?;
+        let y = self.get_fx()?;
+        let z = self.get_fx()?;
+        let w = self.get_fx()?;
+        Some(Quat { x, y, z, w })
+    }
+
+    #[total]
+    pub fn get_entity(&mut self) -> Option<Entity>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_entity self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let index = self.get_u32()?;
+        let generation = self.get_u32()?;
+        Some(Entity { index, generation })
+    }
+
+    #[total]
+    pub fn get_asset(&mut self) -> Option<AssetRef>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads any enc_asset self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        Some(AssetRef(self.get_u64()?))
+    }
+
+    /// A length above 31 reads, and the generated range check then refuses it.
+    #[total]
+    pub fn get_str32(&mut self) -> Option<Str32>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_str32 enc_str32 self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let len = self.get_u8()?;
+        if self.at > self.bytes.len() {
+            return None;
+        }
+        let rest = &self.bytes[self.at..];
+        if rest.len() < 31 {
+            return None;
+        }
+        let mut bytes = [0u8; 31];
+        bytes.copy_from_slice(&rest[..31]);
+        self.at += 31;
+        Some(Str32 { len, bytes })
+    }
+
+    #[total]
+    pub fn get_rng(&mut self) -> Option<Rng>
+        ensures {
+            (self.new.bytes ≡ self.old.bytes)
+                × Reads fits_rng enc_rng self.old.bytes.now self.old.at self.new.at result
+        }
+    {
+        let a = self.get_u64()?;
+        let b = self.get_u64()?;
+        let c = self.get_u64()?;
+        let d = self.get_u64()?;
+        Some(Rng { s: [a, b, c, d] })
+    }
+}

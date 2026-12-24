@@ -1,0 +1,65 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- The signed integers' codecs, which see inside their two's complement specs. Those stay shut everywhere else, so
+-- that the generated codecs compose their fields' reads and writes without case analysis on every integer.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Readers ⦃this_target : ThisTarget⦄ where
+
+from Rattle.components.crate.needs use
+    codec-put_i8-returns-goal, codec-impl-Reader-a-get_i8-returns-goal,
+    codec-impl-Reader-a-get_i8-returns-in_err-u-goal, codec-put_i16-returns-goal,
+    codec-impl-Reader-a-get_i16-returns-goal, codec-impl-Reader-a-get_i16-returns-in_err-u-goal,
+    codec-put_i32-returns-goal, codec-impl-Reader-a-get_i32-returns-goal,
+    codec-impl-Reader-a-get_i32-returns-in_err-u-goal, codec-put_i64-returns-goal,
+    codec-impl-Reader-a-get_i64-returns-goal, codec-impl-Reader-a-get_i64-returns-in_err-u-goal
+from Rattle.components.specs.Codec use enc-i16, enc-i32, enc-i64, enc-i8, fits-i16, fits-i32, fits-i64, fits-i8
+
+pub codec-put_i8-returns {𝓁} : codec-put_i8-returns-goal {𝓁}
+unfolding enc-i8
+codec-put_i8-returns known = grind
+
+pub codec-impl-Reader-a-get_i8-returns {𝓁} : codec-impl-Reader-a-get_i8-returns-goal {𝓁}
+unfolding enc-i8 fits-i8
+codec-impl-Reader-a-get_i8-returns known = grind
+
+pub codec-impl-Reader-a-get_i8-returns-in_err-u {𝓁} : codec-impl-Reader-a-get_i8-returns-in_err-u-goal {𝓁}
+unfolding enc-i8 fits-i8
+codec-impl-Reader-a-get_i8-returns-in_err-u known = grind
+
+pub codec-put_i16-returns {𝓁} : codec-put_i16-returns-goal {𝓁}
+unfolding enc-i16
+codec-put_i16-returns known = grind
+
+pub codec-impl-Reader-a-get_i16-returns {𝓁} : codec-impl-Reader-a-get_i16-returns-goal {𝓁}
+unfolding enc-i16 fits-i16
+codec-impl-Reader-a-get_i16-returns known = grind
+
+pub codec-impl-Reader-a-get_i16-returns-in_err-u {𝓁} : codec-impl-Reader-a-get_i16-returns-in_err-u-goal {𝓁}
+unfolding enc-i16 fits-i16
+codec-impl-Reader-a-get_i16-returns-in_err-u known = grind
+
+pub codec-put_i32-returns {𝓁} : codec-put_i32-returns-goal {𝓁}
+unfolding enc-i32
+codec-put_i32-returns known = grind
+
+pub codec-impl-Reader-a-get_i32-returns {𝓁} : codec-impl-Reader-a-get_i32-returns-goal {𝓁}
+unfolding enc-i32 fits-i32
+codec-impl-Reader-a-get_i32-returns known = grind
+
+pub codec-impl-Reader-a-get_i32-returns-in_err-u {𝓁} : codec-impl-Reader-a-get_i32-returns-in_err-u-goal {𝓁}
+unfolding enc-i32 fits-i32
+codec-impl-Reader-a-get_i32-returns-in_err-u known = grind
+
+pub codec-put_i64-returns {𝓁} : codec-put_i64-returns-goal {𝓁}
+unfolding enc-i64
+codec-put_i64-returns known = grind
+
+pub codec-impl-Reader-a-get_i64-returns {𝓁} : codec-impl-Reader-a-get_i64-returns-goal {𝓁}
+unfolding enc-i64 fits-i64
+codec-impl-Reader-a-get_i64-returns known = grind
+
+pub codec-impl-Reader-a-get_i64-returns-in_err-u {𝓁} : codec-impl-Reader-a-get_i64-returns-in_err-u-goal {𝓁}
+unfolding enc-i64 fits-i64
+codec-impl-Reader-a-get_i64-returns-in_err-u known = grind

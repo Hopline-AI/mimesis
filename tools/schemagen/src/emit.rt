@@ -22,7 +22,7 @@ const IMPORTS: [(&str, &[&str]); 4] = [
 ];
 
 /// The generated files, as (repo-relative path, text).
-pub fn emit(schema: &Schema, list: &str) -> [(&'static str, String); 7] {
+pub fn emit(schema: &Schema, list: &str) -> [(&'static str, String); 10] {
     [
         (TYPES, types(schema, list)),
         (SPECS, specs(schema, list)),
@@ -31,6 +31,9 @@ pub fn emit(schema: &Schema, list: &str) -> [(&'static str, String); 7] {
         (crate::text::TEXT, crate::text::text(schema, list)),
         (crate::text::TESTS, crate::text::tests(schema, list)),
         (crate::text::SCENE_IO, crate::text::scene_io(schema, list)),
+        (crate::binary::BINARY, crate::binary::binary(schema, list)),
+        (crate::binary::TESTS, crate::binary::tests(schema, list)),
+        (crate::binary::PROOFS, crate::binary::proofs(schema, list)),
     ]
 }
 
@@ -223,7 +226,9 @@ fn types(schema: &Schema, list: &str) -> String {
             body.push_str(&format!("    {variant},\n"));
         }
         body.push_str(&format!("}}\n\nimpl {} {{\n    /// The variant's number in the schema.\n", e.name));
-        body.push_str(&format!("    #[total]\n    pub fn value(self) -> {repr} {{\n        match self {{\n"));
+        body.push_str(&format!("    #[total]\n    pub fn value(self) -> {repr}\n"));
+        body.push_str(&format!("        ensures {{ result ≡ value_{} self }}\n", e.name));
+        body.push_str("    {\n        match self {\n");
         for (variant, value) in &e.variants {
             body.push_str(&format!("            {}::{variant} => {value},\n", e.name));
         }
@@ -278,6 +283,9 @@ fn types(schema: &Schema, list: &str) -> String {
     for d in &schema.defs {
         out.push_str(&format!("ghost {{ from Rattle.components.specs.Gen use {0}-InRange as {0}_InRange }};\n", d.name));
     }
+    for e in &schema.enums {
+        out.push_str(&format!("ghost {{ from Rattle.components.specs.Gen use value-{0} as value_{0} }};\n", e.name));
+    }
     out.push_str("\n/// FNV-1a 64 of the schema files, normalized as specs/0009-assets-schema.md says.\n");
     out.push_str(&format!("pub const SCHEMA_HASH: u64 = {};\n", hex(schema.hash)));
     out.push_str(&body);
@@ -287,9 +295,10 @@ fn types(schema: &Schema, list: &str) -> String {
 fn specs(schema: &Schema, list: &str) -> String {
     let mut out = header("--", list, schema.hash);
     out.push_str("\nfrom Prim.Native.Nat use ℕ, ◌≤◌\n");
-    for d in &schema.defs {
-        out.push_str(&format!("from Rattle.components.types use generated-types-{}\n", d.name));
+    for name in schema.enums.iter().map(|e| &e.name).chain(schema.defs.iter().map(|d| &d.name)) {
+        out.push_str(&format!("from Rattle.components.types use generated-types-{name}\n"));
     }
+    out.push_str(crate::binary::SPEC_IMPORTS);
     out.push_str("from Rattle.fixed.specs use InWorld, InWorld2\n");
     out.push_str("from RattleGenerated.Prelude use ⊤\n");
     out.push_str("from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌, ◌≤ℤ◌\n");
@@ -303,5 +312,6 @@ fn specs(schema: &Schema, list: &str) -> String {
             out.push_str(&format!("\n  {}\n", props.join("\n  × ")));
         }
     }
+    crate::binary::specs(schema, &mut out);
     out
 }
