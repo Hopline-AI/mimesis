@@ -1,0 +1,329 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Replays: recording and playing back, verifying against the `h` lines, the header checks, and each way a replay
+//! can be wrong.
+
+use crate::replay::hex_text;
+use crate::*;
+use components::SCHEMA_HASH;
+use diag::{lookup, Severity};
+use ecs::Frame;
+use fixed::{Hasher, Rng};
+use std::vec::Vec;
+use world::{Capacities, World};
+
+const COMMIT: &[u8] = b"0123456789abcdef0123456789abcdef01234567";
+const IMAGE: u64 = 0x1122334455667788;
+const SCENE: &[u8] = b"mimesis-scene 1\n";
+const TRACK: &[u8] = b"track 1\n";
+
+/// A game whose state depends on all of each tick's actions: it folds them into the RNG.
+#[derive(Drop)]
+struct Fold;
+
+impl Game for Fold {
+    fn step(&mut self, w: &mut World, input: &Actions, _f: &Frame) {
+        let mut h = Hasher::new();
+        h.write_u64(w.rng.next_u64());
+        h.write_u32(input.held);
+        h.write_fx(input.steer);
+        h.write_fx(input.throttle);
+        h.write_fx(input.brake);
+        w.rng = Rng::from_seed(h.finish());
+    }
+}
+
+fn bytes(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(s);
+    v
+}
+
+fn mapper() -> InputMapper {
+    match read_map(b"mimesis-input 1\naction up hold Up\naction left hold Left\naction fire tap Space|Z\n") {
+        Ok(map) => InputMapper::with_map(map),
+        Err(_) => InputMapper::new(),
+    }
+}
+
+fn world() -> World {
+    World::new(&Capacities::new(4)).unwrap()
+}
+
+fn meta() -> Meta {
+    let mut data = Vec::new();
+    data.push(Pin { path: bytes(b"tracks/oval \"1\".track"), hash: file_hash(TRACK) });
+    let scene = Pin { path: bytes(b"scenes/start.scene"), hash: file_hash(SCENE) };
+    Meta { commit: bytes(COMMIT), image: IMAGE, schema: SCHEMA_HASH, scene, data, seed: 7, ticks: 99 }
+}
+
+/// `ticks` frames from `seed`: runs of 1 to 90 ticks of random keys, with the axes moving in about half of them
+/// unless `digital`.
+fn script(seed: u64, ticks: u64, digital: bool) -> Vec<InputFrame> {
+    let mut rng = Rng::from_seed(seed);
+    let mut frames = Vec::new();
+    let mut f = InputFrame::NONE;
+    let mut left: u64 = 0;
+    for _ in 0..ticks {
+        if left == 0 {
+            let r = rng.next_u64();
+            left = r % 90 + 1;
+            let keys = ((r / 256) % 256) as u16;
+            f = InputFrame { keys, steer: 0, throttle: 0, brake: 0 };
+            if !digital && (r / 65536) % 2 == 0 {
+                let steer = (((r / 16777216) % 256) as i64 - 128) as i8;
+                f = InputFrame { keys, steer, throttle: ((r / 4294967296) % 256) as u8, brake: (r % 256) as u8 };
+            }
+        }
+        frames.push(f);
+        left -= 1;
+    }
+    frames
+}
+
+/// Records `frames` through `Fold` from a fresh world: the replay's text, and the world's state hash after.
+fn record(frames: &[InputFrame]) -> (Vec<u8>, u64) {
+    let mut w = world();
+    let mut m = mapper();
+    let mut game = Fold;
+    let mut rec = Recorder::new(meta());
+    for f in frames.iter() {
+        tick(&mut game, &mut w, &mut m, *f);
+        rec.push(*f, &w);
+    }
+    let hash = state_hash(&w);
+    (rec.finish(&w), hash)
+}
+
+/// `text` with each line that is `from` replaced by `to`.
+fn replace_line(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    for &c in text.iter() {
+        if c == b'\n' {
+            out.extend_from_slice(if line.as_slice() == from { to } else { line.as_slice() });
+            out.push(b'\n');
+            line = Vec::new();
+        } else {
+            line.push(c);
+        }
+    }
+    out
+}
+
+/// `prefix`, then a hash's text.
+fn hashed(prefix: &[u8], h: u64) -> Vec<u8> {
+    let mut v = bytes(prefix);
+    v.extend_from_slice(&hex_text(h));
+    v
+}
+
+/// The code and line of the first thing wrong with `text`, or `------` if it reads.
+fn wrong(text: &[u8]) -> ([u8; 6], u32) {
+    match read_replay(text) {
+        Ok(_) => (*b"------", 0),
+        Err(d) => (d.code, d.line),
+    }
+}
+
+#[test]
+fn playing_a_recording_back_gives_its_frames_and_verifies() {
+    let frames = script(1, 1000, false);
+    let (text, hash) = record(&frames);
+    // Recording is repeatable to the byte.
+    assert!(record(&frames).0 == text);
+    let Ok(mut replay) = read_replay(&text) else {
+        assert!(false);
+        return;
+    };
+    assert!(write_replay(&replay) == text);
+    let hashes = replay.hashes();
+    let m = &replay.meta;
+    assert!(m.commit.as_slice() == COMMIT && m.image == IMAGE && m.schema == SCHEMA_HASH && m.seed == 7);
+    assert!(m.ticks == 1000 && m.scene.path.as_slice() == b"scenes/start.scene" && m.scene.hash == file_hash(SCENE));
+    assert!(m.data.len() == 1 && m.data[0].path.as_slice() == b"tracks/oval \"1\".track");
+    // An `h` line every 60 ticks, and one after the last.
+    let mut t: u64 = 0;
+    for h in hashes.iter() {
+        t = if t < 940 { t + 60 } else { 1000 };
+        assert!(h.0 == t);
+    }
+    assert!(hashes.len() == 17 && hashes[16] == (1000, hash));
+    let mut w = world();
+    assert!(verify(&replay, &mut Fold, &mut w, &mut mapper()).first_mismatch.is_none());
+    for f in frames.iter() {
+        assert!(replay.player.next() == Some(*f));
+    }
+    assert!(replay.player.next().is_none());
+    assert!(state_hash(&w) == hash);
+}
+
+#[test]
+fn a_replay_with_no_axes_has_no_a_fields() {
+    let (text, _) = record(&script(2, 1200, true));
+    let mut prev: u8 = b'\n';
+    for &c in text.iter() {
+        assert!(!(prev == b' ' && c == b'a'));
+        prev = c;
+    }
+    let Ok(replay) = read_replay(&text) else {
+        assert!(false);
+        return;
+    };
+    // Tick 1,200 is a multiple of 60, so its `h` line isn't written twice.
+    let mut t: u64 = 0;
+    for h in replay.hashes().iter() {
+        t = t.saturating_add(60);
+        assert!(h.0 == t);
+    }
+    assert!(t == 1200);
+}
+
+#[test]
+fn a_perturbed_hash_line_is_reported_at_its_tick() {
+    let text = record(&script(3, 700, false)).0;
+    let Ok(replay) = read_replay(&text) else {
+        assert!(false);
+        return;
+    };
+    let hashes = replay.hashes();
+    assert!(hashes.len() == 12 && hashes[9].0 == 600 && hashes[10].0 == 660);
+    let (truth, next) = (hashes[9].1, hashes[10].1);
+    let bad = replace_line(&text, &hashed(b"h 600 ", truth), &hashed(b"h 600 ", truth ^ 1));
+    let bad = replace_line(&bad, &hashed(b"h 660 ", next), &hashed(b"h 660 ", next ^ 1));
+    let Ok(bad) = read_replay(&bad) else {
+        assert!(false);
+        return;
+    };
+    let report = verify(&bad, &mut Fold, &mut world(), &mut mapper());
+    assert!(report.first_mismatch == Some((600, truth ^ 1, truth)));
+}
+
+#[test]
+fn a_changed_scene_or_data_file_is_rpl004() {
+    let Ok(replay) = read_replay(&record(&script(4, 10, false)).0) else {
+        assert!(false);
+        return;
+    };
+    let m = &replay.meta;
+    assert!(m.data.len() == 1);
+    assert!(check_file(&m.scene, SCENE).is_none() && check_file(&m.data[0], TRACK).is_none());
+    let Some(d) = check_file(&m.data[0], b"track 2\n") else {
+        assert!(false);
+        return;
+    };
+    assert!(d.code == *b"RPL004" && d.severity == Severity::Error && !d.message.is_empty() && !d.fix.is_empty());
+    assert!(check_file(&m.scene, b"mimesis-scene 1\n\n").is_some());
+}
+
+#[test]
+fn another_engine_line_warns_and_still_plays() {
+    let text = record(&script(5, 300, false)).0;
+    let Ok(replay) = read_replay(&text) else {
+        assert!(false);
+        return;
+    };
+    assert!(check_engine(&replay.meta, COMMIT, IMAGE).is_none() && check_schema(&replay.meta).is_none());
+    let other: &[u8] = b"fedcba9876543210fedcba9876543210fedcba98";
+    let mut from = bytes(b"engine ");
+    from.extend_from_slice(COMMIT);
+    from.push(b' ');
+    let mut to = bytes(b"engine ");
+    to.extend_from_slice(other);
+    to.push(b' ');
+    let Ok(moved) = read_replay(&replace_line(&text, &hashed(&from, IMAGE), &hashed(&to, IMAGE))) else {
+        assert!(false);
+        return;
+    };
+    assert!(moved.meta.commit.as_slice() == other);
+    let Some(d) = check_engine(&moved.meta, COMMIT, IMAGE) else {
+        assert!(false);
+        return;
+    };
+    assert!(d.code == *b"RPL006" && d.severity == Severity::Warning && !d.fix.is_empty());
+    assert!(check_engine(&moved.meta, other, IMAGE ^ 1).is_some() && check_engine(&moved.meta, other, IMAGE).is_none());
+    assert!(verify(&moved, &mut Fold, &mut world(), &mut mapper()).first_mismatch.is_none());
+}
+
+#[test]
+fn a_replay_from_another_schema_is_rpl005() {
+    let mut m = meta();
+    m.schema = SCHEMA_HASH ^ 1;
+    let Some(d) = check_schema(&m) else {
+        assert!(false);
+        return;
+    };
+    assert!(d.code == *b"RPL005" && d.severity == Severity::Error);
+}
+
+const HEAD: &[u8] = b"mimesis-replay 1\nengine 0123456789abcdef0123456789abcdef01234567 0x1\nschema 0x2\n\
+scene \"a b\\\".scene\" 0x3\ndata \"t\\\\x\" 0x4\nseed 9\nticks 5\n";
+
+fn with(body: &[u8]) -> Vec<u8> {
+    let mut v = bytes(HEAD);
+    v.extend_from_slice(body);
+    v
+}
+
+#[test]
+fn a_hand_written_replay_reads() {
+    let Ok(mut r) = read_replay(&with(b"# a comment\n\nk 2 RU  a-128,0,255\r\nh 2 0xAbC\nk 3 -\nh 5 0x0\n")) else {
+        assert!(false);
+        return;
+    };
+    assert!(r.meta.scene.path.as_slice() == b"a b\".scene" && r.meta.scene.hash == 3 && r.meta.seed == 9);
+    assert!(r.meta.data.len() == 1 && r.meta.data[0].path.as_slice() == b"t\\x" && r.meta.data[0].hash == 4);
+    let hashes = r.hashes();
+    assert!(hashes.len() == 2 && hashes[0] == (2, 0xabc) && hashes[1] == (5, 0));
+    let f = InputFrame { keys: 9, steer: -128, throttle: 0, brake: 255 };
+    assert!(r.player.next() == Some(f) && r.player.next() == Some(f));
+    assert!(r.player.next() == Some(InputFrame::NONE));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123456789abcdef0123456789abcdef01234567 0x1\nschema 0x2\n\
+scene \"s\" 0x3\nseed 0\nticks 0\n") == (*b"------", 0));
+}
+
+#[test]
+fn each_way_a_replay_is_wrong_has_its_code_and_line() {
+    assert!(wrong(b"") == (*b"RPL001", 1));
+    assert!(wrong(b"mimesis-replay 2\n") == (*b"RPL001", 1));
+    assert!(wrong(b"mimesis-replay 1\n") == (*b"RPL002", 2));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123 0x1\n") == (*b"RPL002", 2));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123456789ABCDEF0123456789abcdef01234567 0x1\n") == (*b"RPL002", 2));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123456789abcdef0123456789abcdef01234567 1\n") == (*b"RPL002", 2));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123456789abcdef0123456789abcdef01234567 0x1\nschema 2\n")
+        == (*b"RPL002", 3));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123456789abcdef0123456789abcdef01234567 0x1\nschema 0x2\nseed 1\n")
+        == (*b"RPL002", 4));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123456789abcdef0123456789abcdef01234567 0x1\nschema 0x2\nscene s 0x3\n")
+        == (*b"RPL002", 4));
+    assert!(wrong(b"mimesis-replay 1\nengine 0123456789abcdef0123456789abcdef01234567 0x1\nschema 0x2\n\
+scene \"\\q\" 0x3\n") == (*b"RPL002", 4));
+    assert!(wrong(&with(b"k 0 -\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 18446744073709551616 -\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 2 X\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 2 U a128,0,0\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 2 U a1,256,0\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 2 U a1,2\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 2 U a1,2,3 x\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 5 -\nh 5 0x12345678901234567\n")) == (*b"RPL002", 9));
+    assert!(wrong(&with(b"j 1 -\n")) == (*b"RPL002", 8));
+    assert!(wrong(&with(b"k 6 -\n")) == (*b"RPL003", 8));
+    assert!(wrong(&with(b"k 4 -\n")) == (*b"RPL003", 7));
+    assert!(wrong(&with(b"k 5 -\nh 6 0x1\n")) == (*b"RPL003", 9));
+    assert!(wrong(&with(b"k 5 -\nh 0 0x1\n")) == (*b"RPL003", 9));
+    assert!(wrong(&with(b"k 5 -\nh 5 0x1\nh 5 0x2\n")) == (*b"RPL003", 10));
+    assert!(wrong(&with(b"h 1 0x1\nk 5 -\n")) == (*b"RPL003", 8));
+    assert!(wrong(&with(b"k 2 -\nk 3 -\nh 2 0x1\n")) == (*b"RPL003", 10));
+}
+
+#[test]
+fn every_replay_code_is_listed() {
+    assert!(lookup(b"RPL001").is_some() && lookup(b"RPL002").is_some() && lookup(b"RPL003").is_some());
+    assert!(lookup(b"RPL004").is_some() && lookup(b"RPL005").is_some());
+    let Some(e) = lookup(b"RPL006") else {
+        assert!(false);
+        return;
+    };
+    assert!(e.severity == Some(Severity::Warning));
+}

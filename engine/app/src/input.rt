@@ -309,7 +309,7 @@ fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> 
 
 /// The parts joined, with any byte that isn't printable ASCII shown as `?`, so a message is always UTF-8.
 #[total]
-fn text(parts: &[&[u8]]) -> String {
+pub(crate) fn text(parts: &[&[u8]]) -> String {
     let mut bytes = Vec::new();
     for part in parts {
         for b in *part {
@@ -324,7 +324,7 @@ fn text(parts: &[&[u8]]) -> String {
 
 /// A 1-based column.
 #[total]
-fn column(at: usize) -> u32 {
+pub(crate) fn column(at: usize) -> u32 {
     if at < 4294967295 { at as u32 + 1 } else { 4294967295 }
 }
 
@@ -336,7 +336,7 @@ fn is_space(c: u8) -> bool {
 
 /// The line's words, split at spaces, each with where it starts.
 #[total]
-fn words(line: &[u8]) -> Vec<(usize, &[u8])> {
+pub(crate) fn words(line: &[u8]) -> Vec<(usize, &[u8])> {
     let mut out = Vec::new();
     let mut i: usize = 0;
     while i < line.len() {

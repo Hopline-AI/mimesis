@@ -55,6 +55,12 @@ RND002 error mesh larger than the upload limit
 RND003 error no free resource slot
 RND010 error ragged glyph rows in a font
 RND011 warning debug line limit reached
+RPL001 error replay header is not mimesis-replay 1
+RPL002 error replay syntax error
+RPL003 error replay runs or hash lines don't fit its ticks
+RPL004 error a file the replay pins has changed since it was recorded
+RPL005 error replay from another schema
+RPL006 warning replay recorded by another engine build
 SCH001 error a schema file doesn't start with the line mimesis-schema 1
 SCH002 error schema syntax error
 SCH003 error a schema name defined twice, or one the generated code uses
