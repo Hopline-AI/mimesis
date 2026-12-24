@@ -101,7 +101,7 @@ Sources: `rattle/README.md` "Building without proofs", GUIDE "Setting up a crate
 
 ## 5. What contracts and proofs look like for numeric code
 
-**Integer and grid code** is cheap. Overflow and bounds goals plus a default tactic (`pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic` in `proofs/Lib.antt`) usually suffice. Loops need an invariant in `proofs/Invariants.antt` (REFERENCE "A loop"). See `engine/core/src/lib.rt` in this repo.
+**Integer and grid code** is cheap. Overflow and bounds goals plus a default tactic (`pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic` in `proofs/Lib.antt`) usually suffice. Loops need an invariant in `proofs/Invariants.antt` (REFERENCE "A loop"). See `engine/fixed/src/vec.rt` in this repo.
 
 **Plain floats** are expensive. `rattle/tests/programs/quadratic/roots/src/lib.rt` needs `requires { specs.IsModerate a × ... }` just to rule out NaN in `b * b - 4.0 * a * c`, and its `proofs/NoNan.antt` is pages of IEEE lemmas (`RattleSep.Proofs.Ieee.*`). For a physics step that is prohibitive. Options:
 1. `MaybeNan<f32>` everywhere, with no goals and no NaN guarantee.
@@ -140,7 +140,7 @@ Sources: `rattle/README.md` "Building without proofs", GUIDE "Setting up a crate
 - The rules run the compiler at `<rattle checkout>/rattle/build/rattle`, via the `//:bootstrapped` genrule (`rattle/BUILD.bazel`, label flag `@rattle//bazel:rattle` in `rattle/bazel/BUILD.bazel`). `scripts/fetch-toolchain.sh` installs the pinned compiler there.
 - `rattle/tests/outside` is only checked with `bazel build --nobuild`. Rattle registers its Rust toolchain as a `dev_dependency` and builds AnTT from source with rules_rust (`rattle/bazel/antt.bzl`, `@antt_src//:antt`). `bazel test //...` here needs neither Rattle's `rust.toolchain(...)` block nor `--@rules_rust//rust/toolchain/channel=nightly`: it doesn't build AnTT, and the FFI image of `demo/hello:hello_ffi` builds with rules_rust's default stable Rust.
 - `tests/outside/.bazelrc` does `try-import %workspace%/../../user.bazelrc`. Ours does `try-import %workspace%/user.bazelrc`, for `--override_module`.
-- Crate names are target names, and can't be `core`, `alloc`, `os`, `access`, `heap`, `global` or `std` (std README). Hence `engine_core`.
+- Crate names are target names, and can't be `core`, `alloc`, `os`, `access`, `heap`, `global` or `std` (std README).
 
 ---
 
