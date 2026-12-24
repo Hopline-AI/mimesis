@@ -1,0 +1,281 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use diag::{Change, Diagnostic};
+use fixed::Fx;
+
+use crate::{RawValue, SceneDoc, read, write};
+
+const EXAMPLE: &[u8] = b"mimesis-scene 1
+capacity entities 512
+capacity Bike 16
+entity player from \"prefabs/bike_rider.scene\"
+  Transform pos=(0,0,-5)
+entity cam parent player
+  Transform pos=(0,2.5,6) rot=(0,0,0,1)
+  Camera fov=60deg near=0.1 far=900
+";
+
+fn fx(whole: i32) -> Fx {
+    Fx { raw: whole.wrapping_mul(65536) }
+}
+
+fn doc(text: &[u8]) -> SceneDoc {
+    match read(text) {
+        Ok(d) => d,
+        Err(_) => SceneDoc { capacities: Vec::new(), entities: Vec::new() },
+    }
+}
+
+fn diags(text: &[u8]) -> Vec<Diagnostic> {
+    match read(text) {
+        Ok(_) => Vec::new(),
+        Err(ds) => ds,
+    }
+}
+
+/// The only diagnostic's code, line and column.
+fn only(text: &[u8]) -> ([u8; 6], u32, u32) {
+    let ds = diags(text);
+    if ds.len() != 1 {
+        return (*b"------", 0, 0);
+    }
+    match ds.get(0) {
+        Some(d) => (d.code, d.line, d.col),
+        None => (*b"------", 0, 0),
+    }
+}
+
+fn is_vec3(v: &RawValue, x: i32, y: i32, z: i32) -> bool {
+    match v {
+        RawValue::Vec3(a, b, c) => a.raw == x && b.raw == y && c.raw == z,
+        _ => false,
+    }
+}
+
+#[test]
+fn reads_the_spec_example() {
+    let d = doc(EXAMPLE);
+    assert!(d.capacities.len() == 2 && d.entities.len() == 2);
+    let (Some(cap), Some(bike)) = (d.capacities.get(0), d.capacities.get(1)) else {
+        panic!();
+    };
+    assert!(cap.name.as_slice() == b"entities" && cap.count == 512 && cap.line == 2);
+    assert!(bike.name.as_slice() == b"Bike" && bike.count == 16);
+    let (Some(player), Some(cam)) = (d.entities.get(0), d.entities.get(1)) else {
+        panic!();
+    };
+    assert!(player.name.as_slice() == b"player" && player.parent.is_none() && player.line == 4);
+    match &player.prefab {
+        Some(p) => assert!(p.as_slice() == b"prefabs/bike_rider.scene"),
+        None => panic!(),
+    }
+    assert!(cam.name.as_slice() == b"cam" && cam.prefab.is_none());
+    match &cam.parent {
+        Some(p) => assert!(p.as_slice() == b"player"),
+        None => panic!(),
+    }
+    assert!(cam.comps.len() == 2);
+    let (Some(transform), Some(camera)) = (cam.comps.get(0), cam.comps.get(1)) else {
+        panic!();
+    };
+    assert!(transform.name.as_slice() == b"Transform" && transform.line == 7 && transform.col == 3);
+    let (Some(pos), Some(rot)) = (transform.fields.get(0), transform.fields.get(1)) else {
+        panic!();
+    };
+    assert!(pos.name.as_slice() == b"pos" && pos.col == 13);
+    assert!(is_vec3(&pos.value, 0, 163840, 393216));
+    match &rot.value {
+        RawValue::Quat(x, y, z, w) => assert!(x.raw == 0 && y.raw == 0 && z.raw == 0 && w.raw == 65536),
+        _ => panic!(),
+    }
+    assert!(camera.fields.len() == 3);
+    let (Some(fov), Some(near), Some(far)) = (camera.fields.get(0), camera.fields.get(1), camera.fields.get(2)) else {
+        panic!();
+    };
+    match &fov.value {
+        RawValue::Angle(a) => assert!(a.raw == fx(60).raw),
+        _ => panic!(),
+    }
+    // 0.1 is 6553.6 units of 2^-16, rounded to 6554.
+    match &near.value {
+        RawValue::Decimal(x) => assert!(x.raw == 6554),
+        _ => panic!(),
+    }
+    match &far.value {
+        RawValue::Int(n) => assert!(*n == 900),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn the_example_is_canonical() {
+    assert!(write(&doc(EXAMPLE)).as_slice() == EXAMPLE);
+}
+
+#[test]
+fn reads_every_kind_of_value() {
+    let d = doc(b"mimesis-scene 1
+entity a
+  K i=-7 d=-0.5 t=true f=false s=\"x y\" v=(1,2,3) q=(0,0,0,1) g=90deg e=@a/b p=asset:\"m.mesh\" w=Cutout
+");
+    let Some(e) = d.entities.get(0) else {
+        panic!();
+    };
+    let Some(k) = e.comps.get(0) else {
+        panic!();
+    };
+    assert!(k.fields.len() == 11);
+    let mut ok: u32 = 0;
+    for f in k.fields.iter() {
+        let good = match &f.value {
+            RawValue::Int(n) => *n == -7,
+            RawValue::Decimal(x) => x.raw == -32768,
+            RawValue::Bool(b) => *b == (f.name.as_slice() == b"t"),
+            RawValue::Str(s) => s.as_slice() == b"x y",
+            RawValue::Vec3(x, y, z) => x.raw == fx(1).raw && y.raw == fx(2).raw && z.raw == fx(3).raw,
+            RawValue::Quat(_, _, _, w) => w.raw == 65536,
+            RawValue::Angle(x) => x.raw == fx(90).raw,
+            RawValue::EntityRef(n) => n.as_slice() == b"a/b",
+            RawValue::AssetRef(p) => p.as_slice() == b"m.mesh",
+            RawValue::EnumVal(w) => w.as_slice() == b"Cutout",
+        };
+        if good {
+            ok = ok.wrapping_add(1);
+        }
+    }
+    assert!(ok == 11);
+}
+
+#[test]
+fn writes_one_canonical_form() {
+    let messy = b"mimesis-scene 1\r\n# notes\r\n\r\ncapacity   entities  8  # eight\r\nentity a\r\n    T  v=(1.50,0,-0) n=007\r\n\tName text=\"x\"\r\n";
+    let want: &[u8] = b"mimesis-scene 1\ncapacity entities 8\nentity a\n  T v=(1.5,0,0) n=7\n  Name text=\"x\"\n";
+    let once = write(&doc(messy));
+    assert!(once.as_slice() == want);
+    assert!(write(&doc(once.as_slice())).as_slice() == want);
+}
+
+#[test]
+fn a_whole_decimal_is_written_as_an_integer() {
+    // write_fx writes 2.0 as `2`, which reads back as an Int: the same text, so write(read(write(d))) holds.
+    let once = write(&doc(b"mimesis-scene 1\nentity a\n  T s=2.0 h=0.000015\n"));
+    assert!(once.as_slice() == b"mimesis-scene 1\nentity a\n  T s=2 h=0.00002\n");
+    assert!(write(&doc(once.as_slice())).as_slice() == once.as_slice());
+}
+
+#[test]
+fn reports_each_code_where_it_is() {
+    assert!(only(b"entity a\n") == (*b"SCN001", 1, 1));
+    assert!(only(b"mimesis-scene 1\nentity a\n  Camera fov=wide\n") == (*b"SCN001", 3, 14));
+    assert!(only(b"mimesis-scene 1\nentity a\n  Transform pos=(0, 0, 0)\n") == (*b"SCN001", 3, 17));
+    assert!(only(b"mimesis-scene 1\nentity a\n  T x=1 Bad=2\n") == (*b"SCN001", 3, 9));
+    assert!(only(b"mimesis-scene 1\nentity a\nentity b\nentity a\n") == (*b"SCN002", 4, 8));
+    assert!(only(b"mimesis-scene 1\nentity c parent p\nentity p\n") == (*b"SCN003", 2, 17));
+    assert!(only(b"mimesis-scene 1\nentity a\nentity b parent a/c\n") == (*b"SCN003", 3, 17));
+    assert!(only(b"mimesis-scene 1\nentity a parent a\n") == (*b"SCN003", 2, 17));
+    assert!(only(b"mimesis-scene 1\n  T x=1\n") == (*b"SCN004", 2, 3));
+    assert!(only(b"mimesis-scene 1\nentity a\ncapacity entities 4\n") == (*b"SCN005", 3, 1));
+    assert!(only(b"mimesis-scene 1\nentity a2345678901234567890123456789012\n") == (*b"SCN006", 2, 8));
+    assert!(only(b"mimesis-scene 1\nentity a\n  F t=@a2345678901234567890123456789012\n") == (*b"SCN006", 3, 8));
+    assert!(diags(b"mimesis-scene 1\nentity a\n  T x=99999\n").len() == 0);
+    assert!(only(b"mimesis-scene 1\nentity a\n  T x=99999.5\n") == (*b"SCN007", 3, 7));
+    assert!(only(b"mimesis-scene 1\ncapacity entities 4294967296\n") == (*b"SCN007", 2, 19));
+    assert!(only(b"mimesis-scene 1\nentity a\n  T x=1 x=2\n") == (*b"SCN008", 3, 9));
+    assert!(only(b"mimesis-scene 1\nentity a\n  T\n  T\n") == (*b"SCN008", 4, 3));
+    assert!(only(b"mimesis-scene 1\ncapacity T 1\ncapacity T 2\n") == (*b"SCN008", 3, 10));
+}
+
+#[test]
+fn reports_every_bad_line() {
+    let ds = diags(b"mimesis-scene 1\nentiy a\nentity b\n  T x=?\n  T y=1\n");
+    assert!(ds.len() == 2);
+    let (Some(first), Some(second)) = (ds.get(0), ds.get(1)) else {
+        panic!();
+    };
+    assert!(first.line == 2 && second.line == 4);
+}
+
+#[test]
+fn suggests_the_nearest_word() {
+    let ds = diags(b"mimesis-scene 1\nentiy a\nentity b parnet a\n");
+    assert!(ds.len() == 2);
+    let (Some(line), Some(option)) = (ds.get(0), ds.get(1)) else {
+        panic!();
+    };
+    assert!(line.fix.as_bytes() == b"did you mean `entity`?" && option.fix.as_bytes() == b"did you mean `parent`?");
+    match option.edits.get(0) {
+        Some(edit) => match &edit.change {
+            Change::Replace(s) => assert!(s.as_bytes() == b"entity b parent a" && edit.line == 3),
+            Change::Insert(_) => panic!(),
+        },
+        None => panic!(),
+    }
+}
+
+#[test]
+fn a_bad_entity_line_keeps_its_components() {
+    // The components under a rejected entity are checked but not given to the entity above it.
+    assert!(only(b"mimesis-scene 1\nentity a\n  T x=1\nentity a\n  T x=2\n") == (*b"SCN002", 4, 8));
+    assert!(only(b"mimesis-scene 1\nentity Bad\n  T x=1\n") == (*b"SCN001", 2, 8));
+    let ds = diags(b"mimesis-scene 1\nentity Bad\n  T x=?\n");
+    assert!(ds.len() == 2);
+}
+
+#[test]
+fn a_prefab_entity_can_be_a_parent() {
+    let d = doc(b"mimesis-scene 1\nentity r from \"p.scene\"\nentity w parent r/body\n");
+    assert!(d.entities.len() == 2);
+    // Only names under the instance, after a `/`.
+    assert!(only(b"mimesis-scene 1\nentity r from \"p.scene\"\nentity w parent rxy\n") == (*b"SCN003", 3, 17));
+    assert!(only(b"mimesis-scene 1\nentity r from \"p.scene\"\nentity w parent r/\n") == (*b"SCN003", 3, 17));
+}
+
+#[test]
+fn splits_a_field_at_its_first_equals_sign() {
+    let d = doc(b"mimesis-scene 1\nentity a\n  Name text=\"x=y\"\n");
+    let Some(e) = d.entities.get(0) else {
+        panic!();
+    };
+    let Some(c) = e.comps.get(0) else {
+        panic!();
+    };
+    match c.fields.get(0) {
+        Some(f) => match &f.value {
+            RawValue::Str(s) => assert!(f.name.as_slice() == b"text" && s.as_slice() == b"x=y"),
+            _ => panic!(),
+        },
+        None => panic!(),
+    }
+}
+
+#[test]
+fn component_names_start_upper_case() {
+    assert!(only(b"mimesis-scene 1\nentity a\n  transform x=1\n") == (*b"SCN001", 3, 3));
+    assert!(only(b"mimesis-scene 1\ncapacity bike 4\n") == (*b"SCN001", 2, 10));
+}
+
+#[test]
+fn needs_the_header_first() {
+    assert!(only(b"mimesis-scene 2\nentity a\n") == (*b"SCN001", 1, 1));
+    // Another version gets no edit: inserting a header would leave two.
+    match diags(b"mimesis-scene 2\nentity a\n").get(0) {
+        Some(d) => assert!(d.edits.len() == 0 && d.message.as_bytes() == b"this build reads `mimesis-scene 1` only"),
+        None => panic!(),
+    }
+    // A blank first line: no header, and the header on line 2 is not a line either.
+    assert!(diags(b"\nmimesis-scene 1\n").len() == 2);
+    let ds = diags(b"entity a\n");
+    match ds.get(0) {
+        Some(d) => match d.edits.get(0) {
+            Some(edit) => match &edit.change {
+                Change::Insert(s) => assert!(s.as_bytes() == b"mimesis-scene 1" && edit.line == 1),
+                Change::Replace(_) => panic!(),
+            },
+            None => panic!(),
+        },
+        None => panic!(),
+    }
+    assert!(doc(b"mimesis-scene 1").entities.len() == 0);
+    assert!(diags(b"mimesis-scene 1").len() == 0);
+}

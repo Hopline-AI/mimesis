@@ -1,0 +1,3 @@
+mimesis-scene 1
+entity a
+  Transform pos=(0,0,0) pos=(1,1,1)

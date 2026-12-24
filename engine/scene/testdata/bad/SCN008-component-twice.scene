@@ -1,0 +1,4 @@
+mimesis-scene 1
+entity a
+  Transform pos=(0,0,0)
+  Transform scale=2

@@ -1,0 +1,11 @@
+mimesis-scene 1
+entity target
+entity thing
+  Marker
+  Numbers small=0 big=9223372036854775807 low=-9223372036854775808 frac=0.5 neg=-0.25 edge=32767.99998 bottom=-32768.0
+  Flags on=true off=false
+  Name text="Player \"One\" \\ #1"
+  Transform pos=(1.5,-2,0.000015) rot=(0,0.7071,0,0.7071) scale=1
+  Camera fov=60deg tilt=-12.5deg
+  Follow target=@target rider=@rival_1/rider
+  Mesh mesh=asset:"meshes/bike.mesh" blend=Cutout

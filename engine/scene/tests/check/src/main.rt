@@ -1,0 +1,31 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Reads a `.scene` file on stdin. Exits 0 after printing its canonical text, 1 after printing its diagnostics as
+//! JSON lines, and 3 on an IO error.
+
+use std::io::{self, Read, Write};
+
+// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls, `read`, `write`
+// and `write_json`, are proved.
+#[unconfined]
+fn main() -> u8 {
+    let mut text = Vec::new();
+    if io::stdin().read_to_end(&mut text).is_err() {
+        return 3;
+    }
+    let (out, code) = match scene::read(text.as_slice()) {
+        Ok(doc) => (scene::write(&doc), 0),
+        Err(diags) => {
+            let mut out = Vec::new();
+            for d in diags.iter() {
+                diag::write_json(d, &mut out);
+            }
+            (out, 1)
+        }
+    };
+    if io::stdout().write_all(out.as_slice()).is_err() {
+        return 3;
+    }
+    code
+}

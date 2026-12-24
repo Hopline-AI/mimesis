@@ -1,0 +1,9 @@
+mimesis-scene 1
+# a comment
+
+   # an indented comment
+capacity  entities   8   # trailing comment
+entity   a
+    Transform    pos=(0,0,0)
+	Name text="tab indent"
+entity b parent a
