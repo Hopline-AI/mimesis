@@ -1,0 +1,460 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The single writer of gpu_cmd v1. Each method checks its record against the order, the registry and the
+//! capacities first, and returns `Err` without writing anything if a check fails, so a caller needs no proof of its
+//! own and the bytes it gets are always a well-formed prefix of a frame.
+
+use crate::format::{
+    DRAW_CAP, DrawMesh, FrameUniforms, Kind, LINE_CAP, LINE_WORDS, LineItem, MAGIC, MAX_INDICES,
+    MAX_PALETTE, MAX_TEXTURE_SIDE, MAX_VERTICES, MaterialDesc, OP_DESTROY, OP_DRAW_LINES, OP_DRAW_MESH,
+    OP_DRAW_QUADS, OP_DRAW_SKY, OP_END, OP_FRAME_UNIFORMS, OP_MATERIAL_SET, OP_MESH_CREATE, OP_PALETTE_SET,
+    OP_PASS_BEGIN, OP_POST, OP_TEXTURE_CREATE, QUAD_CAP, QUAD_WORDS, QuadItem, RECORD_HEADER_SIZE, SIZE_DESTROY,
+    SIZE_DRAW_MESH, SIZE_DRAW_SKY, SIZE_END, SIZE_FRAME_UNIFORMS, SIZE_MATERIAL_SET, SIZE_PASS_BEGIN, SIZE_POST,
+    SPOT_CAP, Spot, UPLOAD_CAP, VERSION, VERTEX_SIZE, Vertex,
+};
+use crate::validate::{Fault, Registry};
+
+// Where the frame is in the order, which only moves forward: resources, one FRAME_UNIFORMS, PASS_BEGIN 0, at most
+// one DRAW_SKY first, then meshes, world quads and world lines in that order, PASS_BEGIN 1, screen quads, then
+// screen lines, one POST, END. Within a pass the kinds come in the order the spec lists them, the stricter reading
+// of it, so the bytes pass a validator under either reading.
+const RESOURCES: u8 = 0;
+const UNIFORMS: u8 = 1;
+/// PASS_BEGIN 0 written, nothing drawn yet.
+const SCENE: u8 = 2;
+/// The sky or a mesh drawn.
+const MESHES: u8 = 3;
+const WORLD_QUADS: u8 = 4;
+const WORLD_LINES: u8 = 5;
+/// PASS_BEGIN 1 written, or screen quads drawn.
+const OVERLAY: u8 = 6;
+const OVERLAY_LINES: u8 = 7;
+const POSTED: u8 = 8;
+const ENDED: u8 = 9;
+
+#[derive(Drop)]
+pub struct Writer {
+    buf: Vec<u8>,
+    reg: Registry,
+    stage: u8,
+    count: u32,
+    draws: u32,
+    quads: u32,
+    lines: u32,
+    upload: u32,
+}
+
+fn push_u16(buf: &mut Vec<u8>, value: u16) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(buf: &mut Vec<u8>, value: u32) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_f32(buf: &mut Vec<u8>, value: f32) {
+    push_u32(buf, value.to_bits());
+}
+
+fn push_f32s(buf: &mut Vec<u8>, values: &[f32]) {
+    for value in values {
+        push_f32(buf, *value);
+    }
+}
+
+fn push_spot(buf: &mut Vec<u8>, spot: &Spot) {
+    push_f32s(buf, &spot.pos);
+    push_f32(buf, spot.range);
+    push_f32s(buf, &spot.dir);
+    push_f32(buf, spot.cos_outer);
+    push_f32s(buf, &spot.color);
+    push_f32(buf, spot.cos_inner);
+}
+
+/// Whether every index is below `count`.
+fn indices_below(indices: &[u16], count: usize) -> bool {
+    for index in indices {
+        if *index as usize >= count {
+            return false;
+        }
+    }
+    true
+}
+
+impl Writer {
+    /// Starts a frame in `buf`, which is emptied but keeps its capacity, over the registry the last frame returned.
+    pub fn begin(mut buf: Vec<u8>, reg: Registry) -> Writer {
+        buf.clear();
+        push_u32(&mut buf, MAGIC);
+        push_u16(&mut buf, VERSION);
+        push_u16(&mut buf, 0);
+        // total_len and cmd_count, filled in by finish.
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 0);
+        Writer { buf, reg, stage: RESOURCES, count: 0, draws: 0, quads: 0, lines: 0, upload: 0 }
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.reg
+    }
+
+    /// The number of the next record, if the stage allows it and one more record of `size` bytes fits a u32 buffer.
+    fn next(&self, allowed: bool, size: u32) -> Result<u32, Fault> {
+        if !allowed {
+            return Err(Fault::OutOfOrder(self.count));
+        }
+        if self.count == u32::MAX || self.buf.len() as u64 + size as u64 > u32::MAX as u64 {
+            return Err(Fault::OverCapacity(self.count));
+        }
+        Ok(self.count)
+    }
+
+    fn record(&mut self, op: u16, flags: u16, size: u32) {
+        push_u16(&mut self.buf, op);
+        push_u16(&mut self.buf, flags);
+        push_u32(&mut self.buf, size);
+        if self.count < u32::MAX {
+            self.count += 1;
+        }
+    }
+
+    /// Room for `bytes` more of upload payload this frame.
+    fn upload_fits(&self, bytes: u32) -> bool {
+        self.upload <= UPLOAD_CAP && bytes <= UPLOAD_CAP - self.upload
+    }
+
+    fn add_upload(&mut self, bytes: u32) {
+        if self.upload <= UPLOAD_CAP && bytes <= UPLOAD_CAP - self.upload {
+            self.upload += bytes;
+        }
+    }
+
+    /// MESH_CREATE: a new mesh of 1..=65,535 vertices and a multiple of 3 indices, each below the vertex count.
+    pub fn mesh_create(&mut self, verts: &[Vertex], indices: &[u16]) -> Result<u32, Fault> {
+        let n = self.next(self.stage == RESOURCES, 0)?;
+        if verts.len() == 0 || verts.len() > MAX_VERTICES as usize {
+            return Err(Fault::BadSize(n));
+        }
+        if indices.len() % 3 != 0 || indices.len() > MAX_INDICES as usize {
+            return Err(Fault::BadSize(n));
+        }
+        if !indices_below(indices, verts.len()) {
+            return Err(Fault::IndexOutOfRange(n));
+        }
+        let vertex_count = verts.len() as u32;
+        let index_count = indices.len() as u32;
+        let index_bytes = (index_count * 2 + 3) / 4 * 4;
+        let payload = vertex_count * VERTEX_SIZE + index_bytes;
+        let size = RECORD_HEADER_SIZE + 12 + payload;
+        self.next(true, size)?;
+        if !self.upload_fits(payload) {
+            return Err(Fault::OverCapacity(n));
+        }
+        let Some(handle) = self.reg.allocate(Kind::Mesh) else {
+            return Err(Fault::OverCapacity(n));
+        };
+        self.reg.set_mesh_counts(handle, vertex_count, index_count);
+        self.add_upload(payload);
+        self.record(OP_MESH_CREATE, 0, size);
+        push_u32(&mut self.buf, handle);
+        push_u32(&mut self.buf, vertex_count);
+        push_u32(&mut self.buf, index_count);
+        for vertex in verts {
+            push_f32s(&mut self.buf, &vertex.pos);
+            push_f32s(&mut self.buf, &vertex.uv);
+            for part in vertex.normal {
+                self.buf.extend_from_slice(&part.to_le_bytes());
+            }
+            self.buf.extend_from_slice(&vertex.color);
+        }
+        for index in indices {
+            push_u16(&mut self.buf, *index);
+        }
+        if index_count % 2 == 1 {
+            push_u16(&mut self.buf, 0);
+        }
+        Ok(handle)
+    }
+
+    /// TEXTURE_CREATE: `w` × `h` RGBA8 texels, top row first, each side a power of two from 1 to 256.
+    pub fn texture_create(&mut self, w: u32, h: u32, texels: &[u8]) -> Result<u32, Fault> {
+        let n = self.next(self.stage == RESOURCES, 0)?;
+        // Each side a power of two from 1 to 256.
+        if w == 0 || w > MAX_TEXTURE_SIDE || w & (w - 1) != 0 || h == 0 || h > MAX_TEXTURE_SIDE || h & (h - 1) != 0 {
+            return Err(Fault::BadTextureSize(n));
+        }
+        let payload = w * h * 4;
+        if texels.len() != payload as usize {
+            return Err(Fault::BadTextureSize(n));
+        }
+        let size = RECORD_HEADER_SIZE + 8 + payload;
+        self.next(true, size)?;
+        if !self.upload_fits(payload) {
+            return Err(Fault::OverCapacity(n));
+        }
+        let Some(handle) = self.reg.allocate(Kind::Texture) else {
+            return Err(Fault::OverCapacity(n));
+        };
+        self.add_upload(payload);
+        self.record(OP_TEXTURE_CREATE, 0, size);
+        push_u32(&mut self.buf, handle);
+        push_u32(&mut self.buf, w | h << 16);
+        self.buf.extend_from_slice(texels);
+        Ok(handle)
+    }
+
+    /// DESTROY: frees a live resource; its handle never matches again.
+    pub fn destroy(&mut self, kind: Kind, handle: u32) -> Result<(), Fault> {
+        let n = self.next(self.stage == RESOURCES, SIZE_DESTROY)?;
+        if !self.reg.release(kind, handle) {
+            return Err(Fault::DeadHandle(n));
+        }
+        self.record(OP_DESTROY, kind.code(), SIZE_DESTROY);
+        push_u32(&mut self.buf, handle);
+        Ok(())
+    }
+
+    /// MATERIAL_SET: `handle` 0 makes a new material, any other must be a live material. The texture is 0 (white) or
+    /// a live texture. Returns the material's handle.
+    pub fn material_set(&mut self, handle: u32, desc: &MaterialDesc) -> Result<u32, Fault> {
+        let n = self.next(self.stage == RESOURCES, SIZE_MATERIAL_SET)?;
+        if handle != 0 && !self.reg.is_live(Kind::Material, handle) {
+            return Err(Fault::DeadHandle(n));
+        }
+        if desc.texture != 0 && !self.reg.is_live(Kind::Texture, desc.texture) {
+            return Err(Fault::DeadHandle(n));
+        }
+        let material = if handle != 0 {
+            handle
+        } else {
+            match self.reg.allocate(Kind::Material) {
+                Some(material) => material,
+                None => return Err(Fault::OverCapacity(n)),
+            }
+        };
+        self.record(OP_MATERIAL_SET, 0, SIZE_MATERIAL_SET);
+        push_u32(&mut self.buf, material);
+        push_u32(&mut self.buf, desc.texture);
+        push_u32(&mut self.buf, desc.base_color);
+        push_u32(&mut self.buf, desc.emissive);
+        push_u32(&mut self.buf, desc.flags);
+        Ok(material)
+    }
+
+    /// PALETTE_SET: 1 to 256 colours.
+    pub fn palette_set(&mut self, colors: &[u32]) -> Result<(), Fault> {
+        let n = self.next(self.stage == RESOURCES, 0)?;
+        if colors.len() == 0 || colors.len() > MAX_PALETTE as usize {
+            return Err(Fault::BadPalette(n));
+        }
+        let count = colors.len() as u32;
+        let size = RECORD_HEADER_SIZE + 4 + count * 4;
+        self.next(true, size)?;
+        self.record(OP_PALETTE_SET, 0, size);
+        push_u32(&mut self.buf, count);
+        for color in colors {
+            push_u32(&mut self.buf, *color);
+        }
+        Ok(())
+    }
+
+    /// FRAME_UNIFORMS, exactly once, after the resources.
+    pub fn frame_uniforms(&mut self, u: &FrameUniforms) -> Result<(), Fault> {
+        let n = self.next(self.stage == RESOURCES, SIZE_FRAME_UNIFORMS)?;
+        if u.spot_count > SPOT_CAP {
+            return Err(Fault::OverCapacity(n));
+        }
+        self.record(OP_FRAME_UNIFORMS, 0, SIZE_FRAME_UNIFORMS);
+        let buf = &mut self.buf;
+        push_f32s(buf, &u.view_proj);
+        push_f32s(buf, &u.inv_view_proj);
+        push_f32s(buf, &u.camera_pos);
+        push_f32(buf, u.time_s);
+        push_f32s(buf, &u.ambient);
+        push_u32(buf, 0);
+        push_f32s(buf, &u.sun_dir);
+        push_u32(buf, 0);
+        push_f32s(buf, &u.sun_color);
+        push_u32(buf, 0);
+        push_f32s(buf, &u.fog_color);
+        push_u32(buf, if u.fog_on { 1 } else { 0 });
+        push_f32(buf, u.fog_start);
+        push_f32(buf, u.fog_end);
+        push_u32(buf, 0);
+        push_u32(buf, 0);
+        push_u32(buf, u.spot_count);
+        push_u32(buf, 0);
+        push_u32(buf, 0);
+        push_u32(buf, 0);
+        for spot in &u.spots {
+            push_spot(buf, spot);
+        }
+        for _ in 0..4 {
+            push_u32(buf, 0);
+        }
+        self.stage = UNIFORMS;
+        Ok(())
+    }
+
+    /// PASS_BEGIN: pass 0 (the scene) after FRAME_UNIFORMS, then pass 1 (the overlay). `clear_flags` bit 0 clears
+    /// colour, bit 1 depth.
+    pub fn pass_begin(&mut self, pass: u32, clear_color: u32, clear_flags: u32) -> Result<(), Fault> {
+        let allowed = match pass {
+            0 => self.stage == UNIFORMS,
+            1 => self.stage >= SCENE && self.stage <= WORLD_LINES,
+            _ => false,
+        };
+        self.next(allowed, SIZE_PASS_BEGIN)?;
+        self.record(OP_PASS_BEGIN, 0, SIZE_PASS_BEGIN);
+        push_u32(&mut self.buf, pass);
+        push_u32(&mut self.buf, clear_color);
+        push_u32(&mut self.buf, clear_flags);
+        self.stage = if pass == 0 { SCENE } else { OVERLAY };
+        Ok(())
+    }
+
+    /// DRAW_SKY: at most once, first in the scene pass.
+    pub fn draw_sky(&mut self, zenith: u32, mid: u32, horizon: u32) -> Result<(), Fault> {
+        self.next(self.stage == SCENE, SIZE_DRAW_SKY)?;
+        self.record(OP_DRAW_SKY, 0, SIZE_DRAW_SKY);
+        push_u32(&mut self.buf, zenith);
+        push_u32(&mut self.buf, mid);
+        push_u32(&mut self.buf, horizon);
+        self.stage = MESHES;
+        Ok(())
+    }
+
+    /// DRAW_MESH, in the scene pass: a live mesh and material, and a range of indices inside the mesh.
+    pub fn draw_mesh(&mut self, d: &DrawMesh) -> Result<(), Fault> {
+        let n = self.next(self.stage >= SCENE && self.stage <= MESHES, SIZE_DRAW_MESH)?;
+        let Some((_, mesh_indices)) = self.reg.mesh_counts(d.mesh) else {
+            return Err(Fault::DeadHandle(n));
+        };
+        if !self.reg.is_live(Kind::Material, d.material) {
+            return Err(Fault::DeadHandle(n));
+        }
+        if d.first_index > mesh_indices || d.index_count > mesh_indices - d.first_index {
+            return Err(Fault::RangeOutOfMesh(n));
+        }
+        if self.draws >= DRAW_CAP {
+            return Err(Fault::OverCapacity(n));
+        }
+        self.draws += 1;
+        self.record(OP_DRAW_MESH, 0, SIZE_DRAW_MESH);
+        push_u32(&mut self.buf, d.mesh);
+        push_u32(&mut self.buf, d.material);
+        push_u32(&mut self.buf, d.first_index);
+        push_u32(&mut self.buf, d.index_count);
+        push_u32(&mut self.buf, d.tint);
+        push_u32(&mut self.buf, d.flags);
+        push_f32s(&mut self.buf, &d.model);
+        self.stage = MESHES;
+        Ok(())
+    }
+
+    /// DRAW_QUADS: billboards in the world (space 0, scene pass) or rectangles in screen pixels (space 1, overlay).
+    /// The texture is 0 (white) or live.
+    pub fn draw_quads(&mut self, texture: u32, space: u32, quads: &[QuadItem]) -> Result<(), Fault> {
+        let allowed = match space {
+            0 => self.stage >= SCENE && self.stage <= WORLD_QUADS,
+            1 => self.stage == OVERLAY,
+            _ => false,
+        };
+        let n = self.next(allowed, 0)?;
+        if texture != 0 && !self.reg.is_live(Kind::Texture, texture) {
+            return Err(Fault::DeadHandle(n));
+        }
+        if self.quads > QUAD_CAP || quads.len() > (QUAD_CAP - self.quads) as usize {
+            return Err(Fault::OverCapacity(n));
+        }
+        let count = quads.len() as u32;
+        let size = RECORD_HEADER_SIZE + 12 + count * QUAD_WORDS * 4;
+        self.next(true, size)?;
+        self.quads += count;
+        self.record(OP_DRAW_QUADS, 0, size);
+        push_u32(&mut self.buf, texture);
+        push_u32(&mut self.buf, space);
+        push_u32(&mut self.buf, count);
+        for quad in quads {
+            push_f32s(&mut self.buf, &quad.pos);
+            push_f32(&mut self.buf, quad.w);
+            push_f32(&mut self.buf, quad.h);
+            push_u32(&mut self.buf, quad.uv0);
+            push_u32(&mut self.buf, quad.uv1);
+            push_u32(&mut self.buf, quad.color);
+        }
+        self.stage = if space == 0 { WORLD_QUADS } else { OVERLAY };
+        Ok(())
+    }
+
+    /// DRAW_LINES: in the world (space 0, scene pass) or in screen pixels (space 1, overlay).
+    pub fn draw_lines(&mut self, space: u32, lines: &[LineItem]) -> Result<(), Fault> {
+        let allowed = match space {
+            0 => self.stage >= SCENE && self.stage <= WORLD_LINES,
+            1 => self.stage >= OVERLAY && self.stage <= OVERLAY_LINES,
+            _ => false,
+        };
+        let n = self.next(allowed, 0)?;
+        if self.lines > LINE_CAP || lines.len() > (LINE_CAP - self.lines) as usize {
+            return Err(Fault::OverCapacity(n));
+        }
+        let count = lines.len() as u32;
+        let size = RECORD_HEADER_SIZE + 8 + count * LINE_WORDS * 4;
+        self.next(true, size)?;
+        self.lines += count;
+        self.record(OP_DRAW_LINES, 0, size);
+        push_u32(&mut self.buf, space);
+        push_u32(&mut self.buf, count);
+        for line in lines {
+            push_f32s(&mut self.buf, &line.a);
+            push_f32s(&mut self.buf, &line.b);
+            push_u32(&mut self.buf, line.color);
+        }
+        self.stage = if space == 0 { WORLD_LINES } else { OVERLAY_LINES };
+        Ok(())
+    }
+
+    /// POST, exactly once, after the overlay pass: `dither` 0..=255, `flags` bit 0 palette quantise, bit 1 dither.
+    pub fn post(&mut self, dither: u32, flags: u32) -> Result<(), Fault> {
+        let n = self.next(self.stage >= OVERLAY && self.stage <= OVERLAY_LINES, SIZE_POST)?;
+        if dither > 255 {
+            return Err(Fault::BadSize(n));
+        }
+        self.record(OP_POST, 0, SIZE_POST);
+        push_u32(&mut self.buf, dither);
+        push_u32(&mut self.buf, flags);
+        self.stage = POSTED;
+        Ok(())
+    }
+
+    /// END, after POST. The frame is complete only once this succeeds.
+    pub fn end(&mut self) -> Result<(), Fault> {
+        self.next(self.stage == POSTED, SIZE_END)?;
+        self.record(OP_END, 0, SIZE_END);
+        self.stage = ENDED;
+        Ok(())
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.stage == ENDED
+    }
+
+    /// Fills in the header's total length and record count and gives back the buffer and the registry for the next
+    /// frame. The bytes are a whole frame only if `end` succeeded (`is_complete`).
+    pub fn finish(mut self) -> (Vec<u8>, Registry) {
+        let total = match u32::try_from(self.buf.len()) {
+            Ok(total) => total,
+            Err(_) => u32::MAX,
+        };
+        let header = [total.to_le_bytes(), self.count.to_le_bytes()];
+        for word in 0..2 {
+            for byte in 0..4 {
+                if let Some(slot) = self.buf.get_mut(8 + word * 4 + byte) {
+                    *slot = header[word][byte];
+                }
+            }
+        }
+        (self.buf, self.reg)
+    }
+}

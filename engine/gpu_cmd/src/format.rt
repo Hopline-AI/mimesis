@@ -1,0 +1,158 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The constants and record types of gpu_cmd v1 (specs/0007-render-audio.md, "The command buffer format"). The bytes
+//! are little-endian and 4-byte aligned; platform/gpu_cmd.h mirrors these constants.
+
+pub const MAGIC: u32 = 0x3143_474D; // "MGC1"
+pub const VERSION: u16 = 1;
+pub const HEADER_SIZE: u32 = 16;
+pub const RECORD_HEADER_SIZE: u32 = 8;
+
+pub const OP_MESH_CREATE: u16 = 0x01;
+pub const OP_TEXTURE_CREATE: u16 = 0x02;
+pub const OP_DESTROY: u16 = 0x03;
+pub const OP_MATERIAL_SET: u16 = 0x04;
+pub const OP_PALETTE_SET: u16 = 0x05;
+pub const OP_FRAME_UNIFORMS: u16 = 0x10;
+pub const OP_PASS_BEGIN: u16 = 0x11;
+pub const OP_DRAW_SKY: u16 = 0x20;
+pub const OP_DRAW_MESH: u16 = 0x21;
+pub const OP_DRAW_QUADS: u16 = 0x22;
+pub const OP_DRAW_LINES: u16 = 0x23;
+pub const OP_POST: u16 = 0x30;
+pub const OP_END: u16 = 0x3F;
+
+/// The sizes of the fixed-size records, record header included.
+pub const SIZE_DESTROY: u32 = 12;
+pub const SIZE_MATERIAL_SET: u32 = 28;
+pub const SIZE_FRAME_UNIFORMS: u32 = 456;
+pub const SIZE_PASS_BEGIN: u32 = 20;
+pub const SIZE_DRAW_SKY: u32 = 20;
+pub const SIZE_DRAW_MESH: u32 = 96;
+pub const SIZE_POST: u32 = 16;
+pub const SIZE_END: u32 = 8;
+
+/// Live resources of each kind.
+pub const MESH_CAP: u32 = 1024;
+pub const TEXTURE_CAP: u32 = 256;
+pub const MATERIAL_CAP: u32 = 256;
+/// Per frame.
+pub const DRAW_CAP: u32 = 4096;
+pub const QUAD_CAP: u32 = 8192;
+pub const LINE_CAP: u32 = 8192;
+pub const SPOT_CAP: u32 = 4;
+/// Bytes of mesh and texture payload per frame.
+pub const UPLOAD_CAP: u32 = 8 * 1024 * 1024;
+
+pub const MAX_VERTICES: u32 = 65_535;
+pub const MAX_INDICES: u32 = 196_605;
+pub const MAX_TEXTURE_SIDE: u32 = 256;
+pub const MAX_PALETTE: u32 = 256;
+
+/// A handle is `generation << 12 | slot`, with `slot` in 1..=4095; 0 is no resource.
+pub const SLOT_BITS: u32 = 12;
+pub const SLOT_MASK: u32 = 0xFFF;
+/// Generations stay below this; a slot whose generation would reach it is retired.
+pub const GENERATION_LIMIT: u32 = 1 << 20;
+
+pub const VERTEX_SIZE: u32 = 28;
+pub const QUAD_WORDS: u32 = 8;
+pub const LINE_WORDS: u32 = 7;
+pub const FRAME_UNIFORM_WORDS: u32 = 112;
+
+/// Which slot space a handle belongs to, and the `flags` of a DESTROY record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Mesh,
+    Texture,
+    Material,
+}
+
+impl Kind {
+    pub fn code(self) -> u16 {
+        match self {
+            Kind::Mesh => 0,
+            Kind::Texture => 1,
+            Kind::Material => 2,
+        }
+    }
+}
+
+/// 28 bytes: `pos` at 0, `uv` at 12, `normal` (snorm8, w ignored) at 20, `color` (unorm8) at 24.
+#[derive(Clone, Copy)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub normal: [i8; 4],
+    pub color: [u8; 4],
+}
+
+/// `texture` 0 is white. `flags`: bit 0 unlit, 1 cutout at alpha < 0.5, 2 double-sided, 3 multiply vertex colour.
+#[derive(Clone, Copy)]
+pub struct MaterialDesc {
+    pub texture: u32,
+    pub base_color: u32,
+    pub emissive: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub pos: [f32; 3],
+    pub range: f32,
+    pub dir: [f32; 3],
+    pub cos_outer: f32,
+    pub color: [f32; 3],
+    pub cos_inner: f32,
+}
+
+/// The 112-word FRAME_UNIFORMS block, in the spec's word order.
+#[derive(Clone, Copy)]
+pub struct FrameUniforms {
+    pub view_proj: [f32; 16],
+    pub inv_view_proj: [f32; 16],
+    pub camera_pos: [f32; 3],
+    pub time_s: f32,
+    pub ambient: [f32; 3],
+    pub sun_dir: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub fog_color: [f32; 3],
+    pub fog_on: bool,
+    pub fog_start: f32,
+    pub fog_end: f32,
+    /// At most `SPOT_CAP`; the spots after it are written as given and ignored.
+    pub spot_count: u32,
+    pub spots: [Spot; 4],
+}
+
+/// `flags` bit 0 is the screen-door ghost. `model` is column-major.
+#[derive(Clone, Copy)]
+pub struct DrawMesh {
+    pub mesh: u32,
+    pub material: u32,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub tint: u32,
+    pub flags: u32,
+    pub model: [f32; 16],
+}
+
+/// One quad of DRAW_QUADS: `x y z w h`, then `u0 | v0 << 16` and `u1 | v1 << 16` in texels, then the colour.
+#[derive(Clone, Copy)]
+pub struct QuadItem {
+    pub pos: [f32; 3],
+    pub w: f32,
+    pub h: f32,
+    pub uv0: u32,
+    pub uv1: u32,
+    pub color: u32,
+}
+
+/// One line of DRAW_LINES: `ax ay az bx by bz`, then the colour.
+#[derive(Clone, Copy)]
+pub struct LineItem {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub color: u32,
+}
