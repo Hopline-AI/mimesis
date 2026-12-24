@@ -1,0 +1,249 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! WAV files built byte by byte, and what `read_wav` makes of them.
+
+use crate::{read_wav, Sound, WavError};
+
+fn word(out: &mut Vec<u8>, v: u32) {
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+}
+
+fn long(out: &mut Vec<u8>, v: u32) {
+    word(out, v % 65536);
+    word(out, v / 65536);
+}
+
+fn name(out: &mut Vec<u8>, text: &[u8]) {
+    out.extend_from_slice(text);
+}
+
+/// A plain format part: kind, channels, rate and bits.
+fn format(out: &mut Vec<u8>, kind: u32, channels: u32, rate: u32, bits: u32) {
+    name(out, b"fmt ");
+    long(out, 16);
+    word(out, kind);
+    word(out, channels);
+    long(out, rate);
+    long(out, rate.wrapping_mul(channels).wrapping_mul(bits / 8));
+    word(out, channels.wrapping_mul(bits / 8));
+    word(out, bits);
+}
+
+/// RIFF and WAVE, then `parts`. The RIFF size is what the file holds.
+fn riff(parts: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    name(&mut out, b"RIFF");
+    long(&mut out, ((parts.len() % 65536) as u32).wrapping_add(4));
+    name(&mut out, b"WAVE");
+    out.extend_from_slice(parts);
+    out
+}
+
+/// A WAV file of plain numbers.
+fn wav(channels: u32, rate: u32, bits: u32, data: &[u8]) -> Vec<u8> {
+    let mut parts = Vec::new();
+    format(&mut parts, 1, channels, rate, bits);
+    name(&mut parts, b"data");
+    long(&mut parts, (data.len() % 65536) as u32);
+    parts.extend_from_slice(data);
+    riff(&parts)
+}
+
+fn same(got: &Result<Sound, WavError>, rate: u32, channels: u8, frames: &[i16]) -> bool {
+    match got {
+        Ok(sound) => sound.rate == rate && sound.channels == channels && sound.frames.as_slice() == frames,
+        Err(_) => false,
+    }
+}
+
+fn is_not_a_wav(got: &Result<Sound, WavError>) -> bool {
+    match got {
+        Err(WavError::NotAWav) => true,
+        _ => false,
+    }
+}
+
+fn is_other_wav(got: &Result<Sound, WavError>) -> bool {
+    match got {
+        Err(WavError::OtherWav) => true,
+        _ => false,
+    }
+}
+
+fn is_no_sound(got: &Result<Sound, WavError>) -> bool {
+    match got {
+        Err(WavError::NoSound) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn reads_8_bit_mono() {
+    // 8-bit numbers have no sign: 128 is silence.
+    let file = wav(1, 22050, 8, &[0x00, 0x80, 0xff, 0x81]);
+    assert!(same(&read_wav(&file), 22050, 1, &[-32768, 0, 32512, 256]));
+}
+
+#[test]
+fn reads_8_bit_stereo() {
+    let file = wav(2, 11025, 8, &[0x00, 0xff, 0x80, 0x7f]);
+    assert!(same(&read_wav(&file), 11025, 2, &[-32768, 32512, 0, -256]));
+}
+
+#[test]
+fn reads_16_bit_mono() {
+    let file = wav(1, 48000, 16, &[0xff, 0x7f, 0x00, 0x80, 0x01, 0x00, 0xfe, 0xff]);
+    assert!(same(&read_wav(&file), 48000, 1, &[32767, -32768, 1, -2]));
+}
+
+#[test]
+fn reads_16_bit_stereo() {
+    // Left then right in each frame.
+    let file = wav(2, 44100, 16, &[0x34, 0x12, 0xcc, 0xed, 0x00, 0x00, 0xff, 0x7f]);
+    assert!(same(&read_wav(&file), 44100, 2, &[0x1234, -0x1234, 0, 32767]));
+}
+
+#[test]
+fn reads_24_bit_mono() {
+    // The top 16 of 24 bits: the low byte goes, and -1 stays -1.
+    let file = wav(1, 96000, 24, &[0x56, 0x34, 0x12, 0xff, 0xff, 0xff, 0x00, 0x00, 0x80]);
+    assert!(same(&read_wav(&file), 96000, 1, &[0x1234, -1, -32768]));
+}
+
+#[test]
+fn reads_24_bit_stereo() {
+    let file = wav(2, 48000, 24, &[0xff, 0xff, 0x7f, 0x00, 0x00, 0x80, 0x10, 0x00, 0x00, 0xf0, 0xff, 0xff]);
+    assert!(same(&read_wav(&file), 48000, 2, &[32767, -32768, 0, -1]));
+}
+
+#[test]
+fn reads_32_bit_mono_and_stereo() {
+    let mono = wav(1, 8000, 32, &[0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x80]);
+    assert!(same(&read_wav(&mono), 8000, 1, &[0x1234, -32768]));
+    let stereo = wav(2, 8000, 32, &[0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff]);
+    assert!(same(&read_wav(&stereo), 8000, 2, &[32767, -1]));
+}
+
+#[test]
+fn reads_an_extensible_format_of_plain_numbers() {
+    // Kind 65534 names its real kind 24 bytes into the format's body.
+    let mut parts = Vec::new();
+    name(&mut parts, b"fmt ");
+    long(&mut parts, 40);
+    word(&mut parts, 65534);
+    word(&mut parts, 1);
+    long(&mut parts, 48000);
+    long(&mut parts, 96000);
+    word(&mut parts, 2);
+    word(&mut parts, 16);
+    word(&mut parts, 22);
+    word(&mut parts, 16);
+    long(&mut parts, 4);
+    word(&mut parts, 1);
+    name(&mut parts, b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71");
+    name(&mut parts, b"data");
+    long(&mut parts, 2);
+    name(&mut parts, &[0x00, 0x40]);
+    assert!(same(&read_wav(&riff(&parts)), 48000, 1, &[0x4000]));
+}
+
+#[test]
+fn skips_other_parts_and_their_padding() {
+    // A LIST part of odd size has a pad byte, and the format and data parts need not be next to each other.
+    let mut parts = Vec::new();
+    name(&mut parts, b"LIST");
+    long(&mut parts, 3);
+    name(&mut parts, b"abc\x00");
+    format(&mut parts, 1, 1, 16000, 16);
+    name(&mut parts, b"fact");
+    long(&mut parts, 4);
+    long(&mut parts, 1);
+    name(&mut parts, b"data");
+    long(&mut parts, 2);
+    name(&mut parts, &[0x02, 0x01]);
+    assert!(same(&read_wav(&riff(&parts)), 16000, 1, &[0x0102]));
+}
+
+#[test]
+fn keeps_only_whole_frames() {
+    // Five bytes of 16-bit stereo: one whole frame, and the rest is dropped.
+    let file = wav(2, 48000, 16, &[0x01, 0x00, 0x02, 0x00, 0x03]);
+    assert!(same(&read_wav(&file), 48000, 2, &[1, 2]));
+}
+
+#[test]
+fn reads_no_further_than_the_data_part() {
+    // Bytes after the data part belong to the next part, not the sound.
+    let mut file = wav(1, 48000, 16, &[0x01, 0x00]);
+    name(&mut file, b"LIST");
+    long(&mut file, 2);
+    name(&mut file, b"zz");
+    assert!(same(&read_wav(&file), 48000, 1, &[1]));
+}
+
+#[test]
+fn reads_what_a_cut_data_part_holds() {
+    // The data part names 8 bytes but the file ends after 4: the frames there are read.
+    let mut file = wav(1, 48000, 16, &[0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00]);
+    file.truncate(file.len().wrapping_sub(4));
+    assert!(same(&read_wav(&file), 48000, 1, &[1, 2]));
+}
+
+#[test]
+fn rejects_truncated_files() {
+    let file = wav(1, 48000, 16, &[0x01, 0x00, 0x02, 0x00]);
+    let length = file.len();
+    // In the RIFF header, the format part or its header, the data part's header, and before a whole frame.
+    let mut cuts: Vec<(usize, u8)> = Vec::new();
+    cuts.push((0, 0));
+    cuts.push((11, 0));
+    cuts.push((12, 0));
+    cuts.push((19, 0));
+    // Cut inside the bits per number: the missing byte reads as 0, so the format holds and the data part is missing.
+    cuts.push((35, 2));
+    cuts.push((36, 2));
+    cuts.push((43, 2));
+    cuts.push((44, 2));
+    cuts.push((45, 2));
+    assert!(length == 48);
+    for (cut, kind) in cuts.iter() {
+        let got = read_wav(file.get(..*cut).unwrap_or(&[]));
+        if *kind == 0 {
+            assert!(is_not_a_wav(&got));
+        } else {
+            assert!(is_no_sound(&got));
+        }
+    }
+    // The whole file, and one frame of it, read.
+    assert!(same(&read_wav(&file), 48000, 1, &[1, 2]));
+    assert!(same(&read_wav(file.get(..46).unwrap_or(&[])), 48000, 1, &[1]));
+}
+
+#[test]
+fn rejects_other_files() {
+    let mut not_riff = wav(1, 48000, 16, &[0, 0]);
+    if let Some(b) = not_riff.get_mut(0) {
+        *b = b'X';
+    }
+    assert!(is_not_a_wav(&read_wav(&not_riff)));
+    let mut not_wave = wav(1, 48000, 16, &[0, 0]);
+    if let Some(b) = not_wave.get_mut(8) {
+        *b = b'X';
+    }
+    assert!(is_not_a_wav(&read_wav(&not_wave)));
+    // Floats, three channels, no channels, 12 bits, 40 bits.
+    let mut floats = Vec::new();
+    format(&mut floats, 3, 1, 48000, 32);
+    assert!(is_other_wav(&read_wav(&riff(&floats))));
+    assert!(is_other_wav(&read_wav(&wav(3, 48000, 16, &[0, 0, 0, 0, 0, 0]))));
+    assert!(is_other_wav(&read_wav(&wav(0, 48000, 16, &[0, 0]))));
+    assert!(is_other_wav(&read_wav(&wav(1, 48000, 12, &[0, 0]))));
+    assert!(is_other_wav(&read_wav(&wav(1, 48000, 40, &[0, 0, 0, 0, 0]))));
+    // A format and no data part, and an empty data part.
+    let mut no_data = Vec::new();
+    format(&mut no_data, 1, 1, 48000, 16);
+    assert!(is_no_sound(&read_wav(&riff(&no_data))));
+    assert!(is_no_sound(&read_wav(&wav(1, 48000, 16, &[]))));
+}
