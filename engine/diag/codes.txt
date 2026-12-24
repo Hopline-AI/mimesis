@@ -8,6 +8,7 @@ BUD002 warning budget unmeasured; an error when the budget is required
 BUD003 info within budget
 CLI001 error usage error
 CLI002 error unknown flag
+CLI003 error command not implemented yet
 CLI900 error internal fault
 GAM020 error race replay never finished
 GAM021 error unknown track or tuning hash

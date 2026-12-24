@@ -1,0 +1,247 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The `mimesis` command line as a library (specs/0010-agent-interface.md, "CLI"). A game's binary calls `run_cli`
+//! with its `Game` and `GameInfo`, and //tools/mimesis:mimesis calls it with `NoGame` for the commands that need no
+//! game. Every command is a stub for now, which reports CLI003.
+//!
+//! Exit status: 0 ok, 1 an error diagnostic, 2 a usage error (CLI001, CLI002), 3 an internal fault (CLI900).
+
+pub mod args;
+
+pub use args::{distance, owner, parse, ArgError, Command, Flag, Parsed, COMMANDS, GLOBAL};
+
+use agent_diag::Entry;
+use app::{Actions, Game};
+use diag::{Diagnostic, Severity};
+use ecs::Frame;
+use std::io::Write;
+use std::string::String;
+use std::vec::Vec;
+use world::World;
+
+/// The CLI's own diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Code {
+    /// CLI001
+    Usage,
+    /// CLI002
+    UnknownFlag,
+    /// CLI003
+    NotYet,
+}
+
+pub const OK: i32 = 0;
+pub const ERROR: i32 = 1;
+pub const USAGE: i32 = 2;
+pub const FAULT: i32 = 3;
+
+/// What the CLI knows of the game whose binary it runs in.
+#[derive(Clone, Copy)]
+pub struct GameInfo {
+    /// The binary's name, as `gilt_coast`; empty in //tools/mimesis:mimesis, which has no game.
+    pub name: &'static str,
+    /// The input map, as `games/gilt_coast/input.actions`.
+    pub input_map: &'static str,
+    /// The style presets the game ships (0011).
+    pub presets: &'static [&'static str],
+}
+
+/// The `GameInfo` of a binary with no game.
+pub const NO_GAME: GameInfo = GameInfo { name: "", input_map: "", presets: &[] };
+
+/// The `Game` of a binary with no game. Its step does nothing, and no command that steps a game reaches it.
+#[derive(Drop)]
+pub struct NoGame {}
+
+impl Game for NoGame {
+    #[total]
+    fn step(&mut self, _w: &mut World, _input: &Actions, _f: &Frame) {}
+}
+
+/// What a run printed, and its exit status.
+#[derive(Drop)]
+pub struct Outcome {
+    pub status: i32,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+/// Runs the command line `argv` (without the program's name), writes what it prints, and gives the exit status.
+/// Only this writing is unconfined; `run` does the rest.
+#[unconfined]
+pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
+    let o = run(game, info, argv);
+    let _ = std::io::stdout().write_all(&o.out);
+    let _ = std::io::stderr().write_all(&o.err);
+    o.status
+}
+
+/// What `run_cli` does, with its output kept rather than written.
+pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> Outcome {
+    let _ = game;
+    let mut o = Outcome { status: OK, out: Vec::new(), err: Vec::new() };
+    let binary = if info.name.is_empty() { "mimesis" } else { info.name };
+    // Diagnostics are JSON when asked for anywhere on the line, even if it doesn't parse.
+    let json = has(argv, "--json");
+    let p = match parse(argv) {
+        Ok(p) => p,
+        Err(e) => {
+            let (code, at, message, fix) = explain(e, argv, binary);
+            report(&mut o, json, code, at, message, fix);
+            o.status = USAGE;
+            return o;
+        }
+    };
+    let Some(c) = p.command else {
+        o.out.extend_from_slice(usage(binary).as_bytes());
+        return o;
+    };
+    if p.help {
+        o.out.extend_from_slice(usage(binary).as_bytes());
+        return o;
+    }
+    if c.needs_game() && info.name.is_empty() {
+        let message = format!("`{}` runs a game, and this `mimesis` binary has none", c.name());
+        let fix = format!("run the game's own binary, such as `gilt_coast {} <game-dir>`", c.name());
+        report(&mut o, p.json, Code::Usage, 0, message, fix);
+        o.status = USAGE;
+        return o;
+    }
+    let message = format!("`{binary} {}` is not implemented yet", c.name());
+    let fix = "it arrives with its own issue; specs/0010-agent-interface.md describes it".to_string();
+    report(&mut o, p.json, Code::NotYet, 0, message, fix);
+    o.status = ERROR;
+    o
+}
+
+/// Whether some argument is exactly `flag`.
+#[total]
+fn has(argv: &[&[u8]], flag: &str) -> bool {
+    let mut i: usize = 0;
+    while i < argv.len() {
+        if argv[i] == flag.as_bytes() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// An argument as text, for a message.
+#[total]
+fn text<'a>(argv: &[&'a [u8]], at: usize) -> &'a str {
+    match argv.get(at) {
+        Some(a) => match core::str::from_utf8(a) {
+            Ok(s) => s,
+            Err(_) => "(not UTF-8)",
+        },
+        None => "",
+    }
+}
+
+/// An argument's 1-based position, for a diagnostic's `col`.
+#[total]
+fn position(at: usize) -> u32 {
+    if at < 4294967295 { at as u32 + 1 } else { 0 }
+}
+
+/// The code, the argument's position (0 for none), the message and the fix for an error.
+fn explain(e: ArgError, argv: &[&[u8]], binary: &str) -> (Code, u32, String, String) {
+    match e {
+        ArgError::NoCommand => (
+            Code::Usage,
+            0,
+            "no command given".to_string(),
+            format!("give a command, as `{binary} import`, or see `{binary} --help`"),
+        ),
+        ArgError::UnknownCommand(at, near) => (
+            Code::Usage,
+            position(at),
+            format!("`{}` is not a command", text(argv, at)),
+            format!("did you mean `{binary} {}`? `{binary} --help` lists the commands", near.name()),
+        ),
+        ArgError::UnknownFlag(at, near) => {
+            let flag = text(argv, at);
+            let written = argv.get(at).copied().unwrap_or(b"");
+            // A near flag is the likelier slip; otherwise say whose flag it is, if anyone's.
+            let fix = match owner(written) {
+                Some(c) if distance(written, near.as_bytes()) > 2 => {
+                    format!("`{flag}` is a flag of `{binary} {}`, and goes after that command", c.name())
+                }
+                Some(c) => format!("did you mean `{near}`? `{flag}` is a flag of `{binary} {}`", c.name()),
+                None => format!("did you mean `{near}`? `{binary} --help` lists the flags"),
+            };
+            (Code::UnknownFlag, position(at), format!("unknown flag `{flag}`"), fix)
+        }
+        ArgError::NoValue(at) => (
+            Code::Usage,
+            position(at),
+            format!("`{}` needs a value", text(argv, at)),
+            format!("write the value after it, as `{} <value>`", text(argv, at)),
+        ),
+    }
+}
+
+/// Adds an error diagnostic to `o.err`: a JSON line with `json`, else one line and its fix.
+#[total]
+fn report(o: &mut Outcome, json: bool, c: Code, col: u32, message: String, fix: String) {
+    let code = match c {
+        Code::Usage => *b"CLI001",
+        Code::UnknownFlag => *b"CLI002",
+        Code::NotYet => *b"CLI003",
+    };
+    let d = Diagnostic {
+        code,
+        severity: Severity::Error,
+        file: String::new(),
+        line: 0,
+        col,
+        message,
+        fix,
+        edits: Vec::new(),
+    };
+    if json {
+        agent_diag::write_json(&Entry { diag: d, tick: None, entity: None, seq: 0 }, &mut o.err);
+    } else {
+        o.err.extend_from_slice(b"error ");
+        o.err.extend_from_slice(&d.code);
+        o.err.extend_from_slice(b": ");
+        o.err.extend_from_slice(d.message.as_bytes());
+        o.err.extend_from_slice(b"\n  fix: ");
+        o.err.extend_from_slice(d.fix.as_bytes());
+        o.err.push(b'\n');
+    }
+}
+
+/// `--help`'s text.
+fn usage(binary: &str) -> String {
+    let mut s = format!("usage: {binary} [--json] [--root <dir>] [--quiet] <command> [<args>]\n");
+    s.push_str("\ncommands that need no game:\n ");
+    commands(&mut s, false);
+    s.push_str("\ncommands that run a game, in the game's own binary (such as gilt_coast):\n ");
+    commands(&mut s, true);
+    s.push_str("\nflags:\n");
+    s.push_str("  --json        diagnostics as JSON lines on stderr, results as one JSON object on stdout\n");
+    s.push_str("  --root <dir>  the project root, . if not given\n");
+    s.push_str("  --quiet       print only errors\n");
+    s.push_str("\nexit status: 0 ok, 1 an error, 2 a usage error, 3 an internal fault\n");
+    s
+}
+
+/// Appends the names of the commands that do or don't need a game, and a newline.
+#[total]
+fn commands(s: &mut String, game: bool) {
+    let mut k: usize = 0;
+    while k < COMMANDS.len() {
+        if COMMANDS[k].needs_game() == game {
+            s.push(' ');
+            s.push_str(COMMANDS[k].name());
+        }
+        k += 1;
+    }
+    s.push('\n');
+}
+
+#[cfg(test)]
+mod tests;

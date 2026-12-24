@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 93] = [
+pub static CODES: [Entry; 94] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -23,6 +23,7 @@ pub static CODES: [Entry; 93] = [
     Entry { code: *b"BUD003", severity: Some(Severity::Info), meaning: "within budget" },
     Entry { code: *b"CLI001", severity: Some(Severity::Error), meaning: "usage error" },
     Entry { code: *b"CLI002", severity: Some(Severity::Error), meaning: "unknown flag" },
+    Entry { code: *b"CLI003", severity: Some(Severity::Error), meaning: "command not implemented yet" },
     Entry { code: *b"CLI900", severity: Some(Severity::Error), meaning: "internal fault" },
     Entry { code: *b"GAM020", severity: Some(Severity::Error), meaning: "race replay never finished" },
     Entry { code: *b"GAM021", severity: Some(Severity::Error), meaning: "unknown track or tuning hash" },

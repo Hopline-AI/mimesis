@@ -1,0 +1,65 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.mimesis_cli.crate.given use
+    args-command-given, args-distance-given, args-find-given, args-nearest_command-given, args-nearest_flag-given,
+    args-owner-given, args-parse-given,
+    commands-given, ecs-sparse-SparseSet-is_parametric-goal, has-given
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use length
+
+-- `SparseSet`'s invariant sees `dense` only through its length, which doesn't depend on how a value is read.
+pub ecs-sparse-SparseSet-is_parametric {𝓁} : ecs-sparse-SparseSet-is_parametric-goal {𝓁}
+ecs-sparse-SparseSet-is_parametric _ _ _ _ _ =
+  ( λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } }
+  , λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } } )
+
+abbrev pub args-find {𝓁} : args-find-given {𝓁, _}
+args-find = record { loop-k = λ now. now.k ≤ length now.flags.now; loop-k-measure = λ now. length now.flags - now.k; }
+
+abbrev pub args-command {𝓁} : args-command-given {𝓁, _}
+args-command = record { loop-k = λ now. now.k ≤ 11; loop-k-measure = λ now. 11 - now.k; }
+
+abbrev pub args-nearest_flag {𝓁} : args-nearest_flag-given {𝓁, _}
+args-nearest_flag = record {
+  loop-k = λ now. now.k ≤ 4;
+  loop-k-measure = λ now. 4 - now.k;
+  loop-j = λ now. now.j ≤ length now.own.now;
+  loop-j-measure = λ now. length now.own - now.j;
+}
+
+abbrev pub args-nearest_command {𝓁} : args-nearest_command-given {𝓁, _}
+args-nearest_command = record { loop-k = λ now. now.k ≤ 11; loop-k-measure = λ now. 11 - now.k; }
+
+abbrev pub has {𝓁} : has-given {𝓁, _}
+has = record { loop-i = λ now. now.i ≤ length now.argv.now; loop-i-measure = λ now. length now.argv - now.i; }
+
+abbrev pub commands {𝓁} : commands-given {𝓁, _}
+commands = record { loop-k = λ now. now.k ≤ 11; loop-k-measure = λ now. 11 - now.k; }
+
+abbrev pub args-parse {𝓁} : args-parse-given {𝓁, _}
+args-parse = record { loop-i = λ now. now.i ≤ length now.argv.now; loop-i-measure = λ now. length now.argv - now.i; }
+
+-- Both rows hold 33 counts, and every index stays inside them and inside `a` and `b`.
+abbrev pub args-distance {𝓁} : args-distance-given {𝓁, _}
+args-distance = record {
+  loop-col = λ now.
+    (now.col ≤ now.lb + 1) × (now.lb ≤ 32) × (now.la ≤ 32) × (now.la ≤ length now.a.now) × (now.lb ≤ length now.b.now)
+    × (length now.prev ≡ 33);
+  loop-col-measure = λ now. now.lb + 1 - now.col;
+  loop-row = λ now.
+    (1 ≤ now.row) × (now.row ≤ now.la + 1) × (now.la ≤ 32) × (now.lb ≤ 32) × (now.la ≤ length now.a.now)
+    × (now.lb ≤ length now.b.now) × (length now.prev ≡ 33);
+  loop-row-measure = λ now. now.la + 1 - now.row;
+  loop-j = λ now.
+    (1 ≤ now.j) × (now.j ≤ now.lb + 1) × (1 ≤ now.row) × (now.row ≤ now.la) × (now.la ≤ 32) × (now.lb ≤ 32)
+    × (now.la ≤ length now.a.now) × (now.lb ≤ length now.b.now) × (length now.prev ≡ 33) × (length now.cur ≡ 33);
+  loop-j-measure = λ now. now.lb + 1 - now.j;
+}
+
+abbrev pub args-owner {𝓁} : args-owner-given {𝓁, _}
+args-owner = record { loop-k = λ now. now.k ≤ 11; loop-k-measure = λ now. 11 - now.k; }
