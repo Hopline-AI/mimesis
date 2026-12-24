@@ -207,8 +207,8 @@ def main():
     failures += [f"{JSON}: {e}" for e in errors]
 
     with tempfile.TemporaryDirectory() as work:
-        for d in ("engine/components/src/generated", "engine/components/specs", "engine/schema/gen",
-                  "engine/world/src/generated"):
+        for d in ("engine/components/src/generated", "engine/components/specs", "engine/components/proofs",
+                  "engine/schema/gen", "engine/world/src/generated"):
             os.makedirs(os.path.join(work, d))
         with open(os.path.join(here, "tests/hash/base.txt"), encoding="utf-8") as src:
             with open(os.path.join(work, "s.txt"), "w", encoding="utf-8") as dst:

@@ -11,6 +11,11 @@ from Rattle.components.types use generated-types-Name
 from Rattle.components.types use generated-types-Velocity
 from Rattle.components.types use generated-types-MeshRenderer
 from Rattle.components.types use generated-types-Camera
+from Rattle.components.specs.Codec use
+    any, enc-angle, enc-asset, enc-bool, enc-entity, enc-fx, enc-fxw, enc-i16, enc-i32, enc-i8, enc-list, enc-quat,
+    enc-rng, enc-str32, enc-u16, enc-u32, enc-u64, enc-u8, enc-vec2, enc-vec3, fits-fx, fits-fxw, fits-i16, fits-i32,
+    fits-i8, fits-list, fits-quat, fits-rng, fits-str32, fits-vec2, fits-vec3
+from RattleGenerated.Prelude use List, [], ◌++◌
 from Rattle.fixed.specs use InWorld, InWorld2
 from RattleGenerated.Prelude use ⊤
 from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌, ◌≤ℤ◌
@@ -51,3 +56,81 @@ Camera-InRange x =
   × (x.near.raw ≤ℤ pos 655360)
   × (pos 65536 ≤ℤ x.far.raw)
   × (x.far.raw ≤ℤ pos 262144000)
+
+-- The `Transform` values that `decode_transform` gives back.
+abbrev pub fits-Transform : generated-types-Transform → Type 0
+fits-Transform x =
+  fits-vec3 x.pos
+  × fits-quat x.rot
+  × fits-fx x.scale
+
+abbrev pub enc-Transform : generated-types-Transform → List ℕ
+enc-Transform x =
+  enc-vec3 x.pos
+  ++ enc-quat x.rot
+  ++ enc-fx x.scale
+
+-- The `GlobalTransform` values that `decode_global_transform` gives back.
+abbrev pub fits-GlobalTransform : generated-types-GlobalTransform → Type 0
+fits-GlobalTransform x =
+  fits-vec3 x.pos
+  × fits-quat x.rot
+  × fits-fx x.scale
+
+abbrev pub enc-GlobalTransform : generated-types-GlobalTransform → List ℕ
+enc-GlobalTransform x =
+  enc-vec3 x.pos
+  ++ enc-quat x.rot
+  ++ enc-fx x.scale
+
+-- The `Parent` values that `decode_parent` gives back.
+abbrev pub fits-Parent : generated-types-Parent → Type 0
+fits-Parent _ = ⊤
+
+abbrev pub enc-Parent : generated-types-Parent → List ℕ
+enc-Parent x =
+  enc-entity x.entity
+
+-- The `Name` values that `decode_name` gives back.
+abbrev pub fits-Name : generated-types-Name → Type 0
+fits-Name x =
+  fits-str32 x.text
+
+abbrev pub enc-Name : generated-types-Name → List ℕ
+enc-Name x =
+  enc-str32 x.text
+
+-- The `Velocity` values that `decode_velocity` gives back.
+abbrev pub fits-Velocity : generated-types-Velocity → Type 0
+fits-Velocity x =
+  fits-vec3 x.linear
+
+abbrev pub enc-Velocity : generated-types-Velocity → List ℕ
+enc-Velocity x =
+  enc-vec3 x.linear
+
+-- The `MeshRenderer` values that `decode_mesh_renderer` gives back.
+abbrev pub fits-MeshRenderer : generated-types-MeshRenderer → Type 0
+fits-MeshRenderer _ = ⊤
+
+abbrev pub enc-MeshRenderer : generated-types-MeshRenderer → List ℕ
+enc-MeshRenderer x =
+  enc-asset x.mesh
+  ++ enc-u16 x.material
+  ++ enc-u32 x.tint
+
+-- The `Camera` values that `decode_camera` gives back.
+abbrev pub fits-Camera : generated-types-Camera → Type 0
+fits-Camera x =
+  fits-vec3 x.pos
+  × fits-vec3 x.target
+  × fits-fx x.near
+  × fits-fx x.far
+
+abbrev pub enc-Camera : generated-types-Camera → List ℕ
+enc-Camera x =
+  enc-vec3 x.pos
+  ++ enc-vec3 x.target
+  ++ enc-angle x.fov
+  ++ enc-fx x.near
+  ++ enc-fx x.far

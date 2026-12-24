@@ -4,7 +4,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Codec
+pub mod Readers
+pub mod Gen
+
+from Rattle.components.crate.proofs.Codec use read-byte, read-end, read-run
 from Rattle.core.specs.Lemmas.Auto use with_elements
+from std.List use append-nil, append_assoc
 from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
 
-pub ruleset default_tactic = (signed, with_elements)
+pub ruleset default_tactic = (signed, with_elements, append-nil, append_assoc, read-byte, read-end, read-run)

@@ -1,0 +1,133 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- The bytes of each field type in a snapshot (specs/0009-assets-schema.md, "tools/schemagen"): little-endian, signed
+-- numbers in two's complement, a struct's fields in order. `Reads` is what each reader promises: it gives back what
+-- the writer wrote.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, length, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.components.types use AssetRef, Str32
+from Rattle.ecs.types use entity-Entity
+from Rattle.fixed.specs use InFx, InFxw
+from Rattle.fixed.types use angle-Angle, fx-Fx, rng-Rng, vec-Vec2, vec-Vec3, wide-Fxw
+from Rattle.fixed_geom.types use quat-Quat
+
+-- After a read from `bytes` at `at` that left the reader at `next`: whenever the bytes from `at` are `enc v` and then
+-- more, for a `v` that `fits`, the read gave `v` and the reader is just past `enc v`.
+abbrev pub Reads {𝓁} : {A : Type 𝓁} → (A → Type 0) → (A → List ℕ) → List ℕ → ℕ → ℕ → Option A → Type 𝓁
+Reads {A = A} fits enc bytes at next result =
+    (v : A) (rest : List ℕ) → fits v → drop at bytes ≡ enc v ++ rest → (result ≡ Some v) × (drop next bytes ≡ rest)
+
+-- Every value fits.
+abbrev pub any {𝓁} : {A : Type 𝓁} → A → Type 0
+any _ = ⊤
+
+abbrev pub enc-u8 : ℕ → List ℕ
+enc-u8 n = n ∷ []
+
+abbrev pub enc-u16 : ℕ → List ℕ
+enc-u16 n = n % 256 ∷ n / 256 ∷ []
+
+abbrev pub enc-u32 : ℕ → List ℕ
+enc-u32 n = enc-u16 (n % 65536) ++ enc-u16 (n / 65536)
+
+abbrev pub enc-u64 : ℕ → List ℕ
+enc-u64 n = enc-u32 (n % 4294967296) ++ enc-u32 (n / 4294967296)
+
+unfoldable pub fits-i8 : ℤ → Type 0
+fits-i8 z = (pos 0 -ℤ pos 128 ≤ℤ z) × (z <ℤ pos 128)
+
+unfoldable pub fits-i16 : ℤ → Type 0
+fits-i16 z = (pos 0 -ℤ pos 32768 ≤ℤ z) × (z <ℤ pos 32768)
+
+unfoldable pub fits-i32 : ℤ → Type 0
+fits-i32 z = InFx z
+
+unfoldable pub fits-i64 : ℤ → Type 0
+fits-i64 z = InFxw z
+
+unfoldable pub enc-i8 : ℤ → List ℕ
+enc-i8 (pos n) = enc-u8 n
+enc-i8 (negsuc n) = enc-u8 (255 - n)
+
+unfoldable pub enc-i16 : ℤ → List ℕ
+enc-i16 (pos n) = enc-u16 n
+enc-i16 (negsuc n) = enc-u16 (65535 - n)
+
+unfoldable pub enc-i32 : ℤ → List ℕ
+enc-i32 (pos n) = enc-u32 n
+enc-i32 (negsuc n) = enc-u32 (4294967295 - n)
+
+unfoldable pub enc-i64 : ℤ → List ℕ
+enc-i64 (pos n) = enc-u64 n
+enc-i64 (negsuc n) = enc-u64 (18446744073709551615 - n)
+
+abbrev pub enc-bool : Bool → List ℕ
+enc-bool b = enc-u8 (cond b 1 0)
+
+abbrev pub fits-fx : fx-Fx → Type 0
+fits-fx x = fits-i32 x.raw
+
+abbrev pub enc-fx : fx-Fx → List ℕ
+enc-fx x = enc-i32 x.raw
+
+abbrev pub fits-fxw : wide-Fxw → Type 0
+fits-fxw x = fits-i64 x.raw
+
+abbrev pub enc-fxw : wide-Fxw → List ℕ
+enc-fxw x = enc-i64 x.raw
+
+abbrev pub enc-angle : angle-Angle → List ℕ
+enc-angle a = enc-u16 a.bam
+
+abbrev pub fits-vec2 : vec-Vec2 → Type 0
+fits-vec2 v = fits-fx v.x × fits-fx v.y
+
+abbrev pub enc-vec2 : vec-Vec2 → List ℕ
+enc-vec2 v = enc-fx v.x ++ enc-fx v.y
+
+abbrev pub fits-vec3 : vec-Vec3 → Type 0
+fits-vec3 v = fits-fx v.x × fits-fx v.y × fits-fx v.z
+
+abbrev pub enc-vec3 : vec-Vec3 → List ℕ
+enc-vec3 v = enc-fx v.x ++ enc-fx v.y ++ enc-fx v.z
+
+abbrev pub fits-quat : quat-Quat → Type 0
+fits-quat q = fits-fx q.x × fits-fx q.y × fits-fx q.z × fits-fx q.w
+
+abbrev pub enc-quat : quat-Quat → List ℕ
+enc-quat q = enc-fx q.x ++ enc-fx q.y ++ enc-fx q.z ++ enc-fx q.w
+
+abbrev pub enc-entity : entity-Entity → List ℕ
+enc-entity e = enc-u32 e.index ++ enc-u32 e.generation
+
+abbrev pub enc-asset : AssetRef → List ℕ
+enc-asset a = enc-u64 a.field-0
+
+abbrev pub fits-str32 : Str32 → Type 0
+fits-str32 s = length s.bytes ≡ 31
+
+-- The length, then all 31 bytes, so that every `Str32` takes 32.
+abbrev pub enc-str32 : Str32 → List ℕ
+enc-str32 s = enc-u8 s.len ++ s.bytes
+
+-- An array: each element in turn.
+abbrev pub enc-list {𝓁} : {A : Type 𝓁} → (A → List ℕ) → List A → List ℕ
+enc-list _ [] = []
+enc-list enc (x ∷ xs) = enc x ++ enc-list enc xs
+
+abbrev pub each {𝓁} : {A : Type 𝓁} → (A → Type 0) → List A → Type 0
+each _ [] = ⊤
+each fits (x ∷ xs) = fits x × each fits xs
+
+-- An array of `n` elements that each fit.
+abbrev pub fits-list {𝓁} : {A : Type 𝓁} → (A → Type 0) → ℕ → List A → Type 0
+fits-list fits n xs = (length xs ≡ n) × each fits xs
+
+abbrev pub fits-rng : rng-Rng → Type 0
+fits-rng r = length r.s ≡ 4
+
+abbrev pub enc-rng : rng-Rng → List ℕ
+enc-rng r = enc-list enc-u64 r.s

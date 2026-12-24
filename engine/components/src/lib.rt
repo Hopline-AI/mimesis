@@ -5,9 +5,13 @@
 //! scene text codecs, and the field types they use that engine/fixed and engine/ecs don't have
 //! (specs/0009-assets-schema.md).
 
+pub mod codec;
+#[cfg(test)]
+mod codec_tests;
 pub mod generated;
 mod text_field;
 
+pub use generated::binary::*;
 pub use generated::text::*;
 pub use generated::types::*;
 

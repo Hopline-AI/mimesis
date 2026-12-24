@@ -6,7 +6,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.world.crate.given use
-    codec-impl-Reader-a-get_str32-given, ecs-sparse-SparseSet-is_parametric-goal, stored-decode_events-given,
+    ecs-sparse-SparseSet-is_parametric-goal, stored-decode_events-given,
     stored-decode_set-given, stored-encode_events-given, stored-encode_set-given, stored-hash_entities-given,
     stored-hash_set-given, stored-hash_str32-given
 from Rattle.ecs.specs use All
@@ -19,12 +19,6 @@ pub ecs-sparse-SparseSet-is_parametric {𝓁} : ecs-sparse-SparseSet-is_parametr
 ecs-sparse-SparseSet-is_parametric _ _ _ _ _ =
   ( λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } }
   , λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } } )
-
-abbrev pub codec-impl-Reader-a-get_str32 {𝓁} : codec-impl-Reader-a-get_str32-given {𝓁, _}
-codec-impl-Reader-a-get_str32 = record {
-  loop-i = λ now. (now.i ≤ 31) × (length now.bytes ≡ 31);
-  loop-i-measure = λ now. 31 - now.i;
-}
 
 abbrev pub stored-hash_str32 {𝓁} : stored-hash_str32-given {𝓁, _}
 stored-hash_str32 = record {

@@ -218,7 +218,7 @@ fn per_type(out: &mut String, schema: &Schema, def: &Def, used: &mut Vec<&'stati
             out.push_str(&format!("    crate::stored::decode_events({t}::ID, &mut w.{m}, r)\n}}\n"));
         }
     }
-    stored_impl(out, schema, def);
+    stored_impl(out, def);
 }
 
 /// `T { a: x, b: y }`, or `T {}` with no fields.
@@ -226,10 +226,10 @@ fn literal(fields: &[String]) -> String {
     if fields.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fields.join(", ")) }
 }
 
-fn stored_impl(out: &mut String, schema: &Schema, def: &Def) {
+fn stored_impl(out: &mut String, def: &Def) {
     let t = &def.name;
     let empty = def.fields.is_empty();
-    let (h, o, r) = if empty { ("_h", "_out", "_r") } else { ("h", "out", "r") };
+    let h = if empty { "_h" } else { "h" };
     out.push_str(&format!("\nimpl Stored for {t} {{\n    ghost in_range = {{ λ x. {t}_InRange x }};\n\n"));
     out.push_str("    #[total]\n    fn valid(&self) -> bool {\n        self.in_range()\n    }\n\n");
     out.push_str(&format!("    #[total]\n    fn hash(&self, {h}: &mut WordHasher) {{\n"));
@@ -238,22 +238,11 @@ fn stored_impl(out: &mut String, schema: &Schema, def: &Def) {
             out.push_str(&format!("        {line}\n"));
         }
     }
-    out.push_str(&format!("    }}\n\n    #[total]\n    fn encode(&self, {o}: &mut Vec<u8>) {{\n"));
-    for f in &def.fields {
-        for line in encode_lines(f.ty, &format!("self.{}", f.name), schema) {
-            out.push_str(&format!("        {line}\n"));
-        }
-    }
-    out.push_str(&format!("    }}\n\n    #[total]\n    fn decode({r}: &mut Reader) -> Option<{t}> {{\n"));
-    if empty {
-        out.push_str(&format!("        Some({t} {{}})\n"));
-    } else {
-        out.push_str(&format!("        Some({t} {{\n"));
-        for f in &def.fields {
-            out.push_str(&format!("            {}: {},\n", f.name, decode_expr(f.ty, schema)));
-        }
-        out.push_str("        })\n");
-    }
+    let snake = member(Kind::Component, t);
+    out.push_str("    }\n\n    #[total]\n    fn encode(&self, out: &mut Vec<u8>) {\n");
+    out.push_str(&format!("        components::encode_{snake}(self, out);\n"));
+    out.push_str("    }\n\n    #[total]\n    fn decode(r: &mut Reader) -> Option<Self> {\n");
+    out.push_str(&format!("        components::decode_{snake}(r)\n"));
     out.push_str("    }\n}\n");
 }
 
@@ -293,51 +282,5 @@ fn hash_lines(ty: Ty, v: &str) -> Vec<String> {
     }
 }
 
-/// The codec function's name for a type that has one of its own.
-fn codec(ty: Ty) -> &'static str {
-    match ty {
-        Ty::Fx | Ty::Array(Elem::Fx, _) => "fx",
-        Ty::Fxw => "fxw",
-        Ty::I8 => "i8",
-        Ty::I16 => "i16",
-        Ty::I32 => "i32",
-        Ty::U8 | Ty::Array(Elem::U8, _) => "u8",
-        Ty::U16 | Ty::Array(Elem::U16, _) => "u16",
-        Ty::U32 => "u32",
-        Ty::U64 => "u64",
-        Ty::Bool => "bool",
-        Ty::Angle => "angle",
-        Ty::Vec2 => "vec2",
-        Ty::Vec3 => "vec3",
-        Ty::Quat => "quat",
-        Ty::Entity => "entity",
-        Ty::Asset => "asset",
-        Ty::Str32 => "str32",
-        Ty::Rng => "rng",
-        Ty::Enum(_) => unreachable!("an enum is written as its value"),
-    }
-}
 
-fn encode_lines(ty: Ty, v: &str, schema: &Schema) -> Vec<String> {
-    match ty {
-        Ty::Enum(e) => vec![format!("put_{}(out, {v}.value());", if schema.enums[e].wide { "u16" } else { "u8" })],
-        Ty::Array(_, n) => (0..n).map(|i| format!("put_{}(out, {v}[{i}]);", codec(ty))).collect(),
-        _ => vec![format!("put_{}(out, {v});", codec(ty))],
-    }
-}
 
-/// What reads a field back, or returns `None` from `decode`.
-fn decode_expr(ty: Ty, schema: &Schema) -> String {
-    match ty {
-        Ty::Enum(e) => {
-            let en = &schema.enums[e];
-            let arms: Vec<String> = en.variants.iter().map(|(name, value)| format!("{value} => {}::{name}", en.name)).collect();
-            format!("match r.get_{}()? {{ {}, _ => return None }}", if en.wide { "u16" } else { "u8" }, arms.join(", "))
-        }
-        Ty::Array(_, n) => {
-            let reads: Vec<String> = (0..n).map(|_| format!("r.get_{}()?", codec(ty))).collect();
-            format!("[{}]", reads.join(", "))
-        }
-        _ => format!("r.get_{}()?", codec(ty)),
-    }
-}
