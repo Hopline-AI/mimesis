@@ -8,6 +8,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "roundtrip_lib",
+    visibility = ["//engine/scene/tests/snapshot:__pkg__"],
     deps = [
         "//engine/components",
         "//engine/ecs",

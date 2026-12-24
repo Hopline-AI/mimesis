@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 117] = [
+pub static CODES: [Entry; 123] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -101,6 +101,12 @@ pub static CODES: [Entry; 117] = [
     Entry { code: *b"SCN018", severity: Some(Severity::Error), meaning: "prefab without an entity" },
     Entry { code: *b"SCN019", severity: Some(Severity::Error), meaning: "capacity line in a prefab" },
     Entry { code: *b"SCN020", severity: Some(Severity::Error), meaning: "parent chain more than 16 deep" },
+    Entry { code: *b"SNP001", severity: Some(Severity::Error), meaning: "not a snapshot: no MSNP at the start" },
+    Entry { code: *b"SNP002", severity: Some(Severity::Error), meaning: "snapshot format version or flags not supported" },
+    Entry { code: *b"SNP003", severity: Some(Severity::Error), meaning: "snapshot checksum mismatch" },
+    Entry { code: *b"SNP004", severity: Some(Severity::Error), meaning: "snapshot from another schema" },
+    Entry { code: *b"SNP005", severity: Some(Severity::Error), meaning: "snapshot body malformed" },
+    Entry { code: *b"SNP006", severity: Some(Severity::Error), meaning: "snapshot world too large" },
     Entry { code: *b"STY001", severity: Some(Severity::Error), meaning: "unknown preset key" },
     Entry { code: *b"STY010", severity: Some(Severity::Error), meaning: "golden image differs" },
     Entry { code: *b"STY011", severity: Some(Severity::Error), meaning: "renderer driver differs from the golden" },

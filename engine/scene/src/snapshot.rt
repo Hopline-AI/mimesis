@@ -1,0 +1,332 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Binary snapshots (specs/0005-ecs-scene.md, "Binary snapshots"): a world's whole state as little-endian bytes,
+//! closed by a CRC-32. The header and entity table read back what was written, as proved by their contracts
+//! (specs.Snapshot); the component sets, resources and events go through the generated codecs, whose round trips
+//! engine/components proves. After a capacity for each set, which the scene text has as `capacity` lines, the body
+//! is laid out as the spec lays it out.
+
+use crate::hierarchy::{Hierarchy, propagate};
+use crate::load::ENTITY_CAP_MAX;
+use components::SCHEMA_HASH;
+use components::codec::{Reader, put_rng, put_u16, put_u32, put_u64, put_u8};
+use diag::{Diagnostic, Severity};
+use ecs::Entities;
+use fixed::{Rng, crc32};
+use std::string::String;
+use std::vec::Vec;
+use world::{World, decode_capacities, decode_world, encode_capacities, encode_world, owners_alive};
+
+ghost {
+    from Rattle.components.specs.Codec use Reads, enc-list as enc_list, enc-u32 as enc_u32, fits-rng as fits_rng
+};
+ghost {
+    from Rattle.scene.specs.Snapshot use bit, bitmap, byte, enc-head as enc_head, preamble as preamble_bytes, sized
+};
+ghost { from native.List use get_or };
+
+/// Why a snapshot didn't decode. `diagnostic` gives each its `SNP` code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SnapErr {
+    /// The bytes don't start with "MSNP".
+    NotSnapshot,
+    /// A format version other than 1, or flags other than 0.
+    Version,
+    /// The CRC-32 at the end isn't that of the bytes before it.
+    Checksum,
+    /// Written for a schema with another hash: regenerate, or load it with the build that wrote it.
+    Schema,
+    /// The bytes end early or run on, or hold a value that no world has.
+    Corrupt,
+    /// More entities than a scene may have, or no memory for the world.
+    TooLarge,
+}
+
+/// A snapshot's header and entity table: what comes before the set capacities.
+#[derive(Drop)]
+pub struct Head {
+    pub tick: u64,
+    pub rng: Rng,
+    pub gens: Vec<u32>,
+    pub alive: Vec<bool>,
+}
+
+/// Appends `w`'s snapshot to `out`.
+#[total]
+pub fn encode(w: &World, out: &mut Vec<u8>) {
+    let mut body: Vec<u8> = Vec::new();
+    put_head(&mut body, SCHEMA_HASH, w.tick, w.rng, &w.entities);
+    encode_capacities(w, &mut body);
+    encode_world(w, &mut body);
+    out.extend_from_slice(&body);
+    put_u32(out, crc32(&body));
+}
+
+/// The world that `encode` wrote into `bytes`, with its hierarchy's global transforms computed again.
+pub fn decode(bytes: &[u8]) -> Result<World, SnapErr> {
+    let mut r = Reader::new(bytes);
+    preamble(&mut r)?;
+    let n = bytes.len();
+    if n < 4 {
+        return Err(SnapErr::Corrupt);
+    }
+    let body = &bytes[..n - 4];
+    let mut tail = Reader::new(&bytes[n - 4..]);
+    if tail.get_u32() != Some(crc32(body)) {
+        return Err(SnapErr::Checksum);
+    }
+    let mut r = Reader::new(body);
+    let head = get_head(&mut r, SCHEMA_HASH)?;
+    let cap = head.gens.len() as u32;
+    let Some(caps) = decode_capacities(&mut r, cap) else {
+        return Err(SnapErr::Corrupt);
+    };
+    let Ok(mut w) = World::new(&caps) else {
+        return Err(SnapErr::TooLarge);
+    };
+    let Ok(entities) = Entities::restore(head.gens, head.alive) else {
+        return Err(SnapErr::TooLarge);
+    };
+    w.tick = head.tick;
+    w.rng = head.rng;
+    w.entities = entities;
+    if decode_world(&mut w, &mut r).is_err() || !r.at_end() || !owners_alive(&w) {
+        return Err(SnapErr::Corrupt);
+    }
+    let Ok(mut h) = Hierarchy::with_capacity(cap) else {
+        return Err(SnapErr::TooLarge);
+    };
+    propagate(&mut h, &w.transform, &w.parent, &mut w.global_transform);
+    Ok(w)
+}
+
+/// The diagnostic for `e`.
+#[total]
+pub fn diagnostic(e: SnapErr) -> Diagnostic {
+    let (code, message, fix) = match e {
+        SnapErr::NotSnapshot => (
+            *b"SNP001",
+            "not a snapshot: the bytes don't start with MSNP",
+            "pass bytes that a snapshot encode wrote",
+        ),
+        SnapErr::Version => (
+            *b"SNP002",
+            "snapshot format version or flags not supported",
+            "write the snapshot again with this build",
+        ),
+        SnapErr::Checksum => (
+            *b"SNP003",
+            "snapshot checksum mismatch: the bytes changed after they were written",
+            "write the snapshot again, or restore the file from a copy",
+        ),
+        SnapErr::Schema => (
+            *b"SNP004",
+            "snapshot from another schema",
+            "load it with the build that wrote it, or write it again after regenerating with tools/schemagen",
+        ),
+        SnapErr::Corrupt => (
+            *b"SNP005",
+            "snapshot body malformed: it ends early, runs on, or holds a value that no world has",
+            "write the snapshot again",
+        ),
+        SnapErr::TooLarge => (
+            *b"SNP006",
+            "snapshot world too large: over 16,777,215 entities, or no memory for it",
+            "save a world with fewer entities or smaller capacities",
+        ),
+    };
+    Diagnostic {
+        code,
+        severity: Severity::Error,
+        file: String::new(),
+        line: 0,
+        col: 0,
+        message: String::from(message),
+        fix: String::from(fix),
+        edits: Vec::new(),
+    }
+}
+
+/// Appends the header and entity table: the preamble, `hash`, `tick`, `rng` and `e`'s slots.
+#[total]
+pub fn put_head(out: &mut Vec<u8>, hash: u64, tick: u64, rng: Rng, e: &Entities)
+    ensures { out.new ≡ out.old ++ enc_head hash tick rng e.now.gens e.now.alive }
+{
+    put_u8(out, b'M');
+    put_u8(out, b'S');
+    put_u8(out, b'N');
+    put_u8(out, b'P');
+    put_u16(out, 1);
+    put_u16(out, 0);
+    put_u64(out, hash);
+    put_u64(out, tick);
+    put_rng(out, rng);
+    put_u32(out, e.capacity());
+    put_u32s(out, e.gens());
+    put_bits(out, e.alive());
+}
+
+/// Reads what `put_head` wrote for `hash`, refusing another hash with `Schema` and more than `ENTITY_CAP_MAX`
+/// entities with `TooLarge`.
+#[total]
+pub fn get_head(r: &mut Reader, hash: u64) -> Result<Head, SnapErr>
+    ensures { r.new.bytes ≡ r.old.bytes }
+    ensures { (h : _) → result ≡ Ok h → (length h.alive ≡ length h.gens) × (length h.gens ≤ 16777215) }
+    ensures {
+        (tick : _) (rng : _) (gens : _) (alive : _) (rest : List ℕ)
+            → fits_rng rng → length alive ≡ length gens → length gens ≤ 16777215
+            → drop r.old.at r.old.bytes.now ≡ enc_head hash tick rng gens alive ++ rest
+            → (result ≡ Ok (record { tick = tick; rng = rng; gens = gens; alive = alive }))
+                × (drop r.new.at r.old.bytes.now ≡ rest)
+    }
+{
+    preamble(r)?;
+    let Some(h) = r.get_u64() else {
+        return Err(SnapErr::Corrupt);
+    };
+    if h != hash {
+        return Err(SnapErr::Schema);
+    }
+    let Some(tick) = r.get_u64() else {
+        return Err(SnapErr::Corrupt);
+    };
+    let Some(rng) = r.get_rng() else {
+        return Err(SnapErr::Corrupt);
+    };
+    let Some(cap) = r.get_u32() else {
+        return Err(SnapErr::Corrupt);
+    };
+    if cap > ENTITY_CAP_MAX {
+        return Err(SnapErr::TooLarge);
+    }
+    let Some(gens) = get_u32s(r, cap) else {
+        return Err(SnapErr::Corrupt);
+    };
+    let Some(alive) = get_bits(r, cap) else {
+        return Err(SnapErr::Corrupt);
+    };
+    Ok(Head { tick, rng, gens, alive })
+}
+
+/// Reads "MSNP", then format version 1 and no flags.
+#[total]
+fn preamble(r: &mut Reader) -> Result<(), SnapErr>
+    ensures { r.new.bytes ≡ r.old.bytes }
+    ensures {
+        (rest : List ℕ) → drop r.old.at r.old.bytes.now ≡ preamble_bytes ++ rest
+            → (result ≡ Ok tt) × (drop r.new.at r.old.bytes.now ≡ rest)
+    }
+{
+    let m = r.get_u8();
+    let s = r.get_u8();
+    let n = r.get_u8();
+    let p = r.get_u8();
+    if m != Some(b'M') || s != Some(b'S') || n != Some(b'N') || p != Some(b'P') {
+        return Err(SnapErr::NotSnapshot);
+    }
+    let version = r.get_u16();
+    let flags = r.get_u16();
+    if version != Some(1) || flags != Some(0) {
+        return Err(SnapErr::Version);
+    }
+    Ok(())
+}
+
+/// Appends each of `xs`.
+#[total]
+fn put_u32s(out: &mut Vec<u8>, xs: &[u32])
+    ensures { out.new ≡ out.old ++ enc_list enc_u32 xs.now }
+{
+    for &x in xs {
+        put_u32(out, x);
+    }
+}
+
+/// Reads `n` of what `put_u32s` wrote.
+#[total]
+fn get_u32s(r: &mut Reader, n: u32) -> Option<Vec<u32>>
+    ensures { r.new.bytes ≡ r.old.bytes }
+    ensures { (xs : _) → result ≡ Some xs → length xs ≡ n }
+    ensures { Reads (sized n) (enc_list enc_u32) r.old.bytes.now r.old.at r.new.at result }
+{
+    let mut xs: Vec<u32> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n {
+        let x = r.get_u32()?;
+        xs.push(x);
+        i += 1;
+    }
+    Some(xs)
+}
+
+/// 1 if `bits` has `true` at `i + t`, else 0.
+#[total]
+fn bit_at(bits: &[bool], i: usize, t: usize) -> u8
+    requires { i < length bits.now }
+    ensures { result ≡ bit (get_or bits.now (i + t) false) }
+    ensures { result ≤ 1 }
+{
+    if t < bits.len() - i && bits[i + t] { 1 } else { 0 }
+}
+
+/// Appends a bit for each of `bits`, eight to a byte, the first the lowest, the last byte padded with zeros.
+#[total]
+fn put_bits(out: &mut Vec<u8>, bits: &[bool])
+    ensures { out.new ≡ out.old ++ bitmap bits.now }
+{
+    let n = bits.len();
+    let m = n / 8 + if n % 8 == 0 { 0 } else { 1 };
+    let mut j: usize = 0;
+    while j < m {
+        let i = 8 * j;
+        let v = bit_at(bits, i, 0)
+            + 2 * bit_at(bits, i, 1)
+            + 4 * bit_at(bits, i, 2)
+            + 8 * bit_at(bits, i, 3)
+            + 16 * bit_at(bits, i, 4)
+            + 32 * bit_at(bits, i, 5)
+            + 64 * bit_at(bits, i, 6)
+            + 128 * bit_at(bits, i, 7);
+        out.push(v);
+        j += 1;
+    }
+}
+
+/// Reads `n` bits of what `put_bits` wrote, refusing a last byte whose padding isn't zeros.
+#[total]
+fn get_bits(r: &mut Reader, n: u32) -> Option<Vec<bool>>
+    ensures { r.new.bytes ≡ r.old.bytes }
+    ensures { (bits : _) → result ≡ Some bits → length bits ≡ n }
+    ensures { Reads (sized n) bitmap r.old.bytes.now r.old.at r.new.at result }
+{
+    let m = n / 8 + if n % 8 == 0 { 0 } else { 1 };
+    let mut bits: Vec<bool> = Vec::new();
+    let mut j: u32 = 0;
+    while j < m {
+        let v = r.get_u8()?;
+        let left = n - 8 * j;
+        if !unpack(v, if left < 8 { left } else { 8 }, &mut bits) {
+            return None;
+        }
+        j += 1;
+    }
+    Some(bits)
+}
+
+/// Appends the low `len` bits of `v` to `bits`, the lowest first. False if any higher bit is set.
+#[total]
+fn unpack(v: u8, len: u32, bits: &mut Vec<bool>) -> bool
+    requires { len ≤ 8 }
+    ensures { length bits.new ≡ length bits.old + len }
+    ensures { (ys : List Bool) → length ys ≡ len → v ≡ byte ys → (result ≡ true) × (bits.new ≡ bits.old ++ ys) }
+{
+    let mut u = v;
+    let mut t: u32 = 0;
+    while t < len {
+        bits.push(u % 2 == 1);
+        u /= 2;
+        t += 1;
+    }
+    u == 0
+}

@@ -9,6 +9,8 @@
 
 use std::vec::Vec;
 
+ghost { from native.List use get_elem? };
+
 /// A handle to an entity: its slot, and how many times the slot had been freed when the entity was spawned.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Entity {
@@ -71,6 +73,31 @@ impl Entities {
         Ok(Entities { gens, alive, free, cap })
     }
 
+    /// The entities whose slots hold `gens` and `alive`, as `slot` gives them: what a snapshot records. The dead
+    /// slots are free, highest first, so the next spawn takes the lowest, as it would have before.
+    #[total]
+    pub fn restore(gens: Vec<u32>, alive: Vec<bool>) -> Result<Entities, EcsError>
+        requires { length gens ≡ length alive }
+        ensures { (e : _) → result ≡ Ok e → (e.gens ≡ gens) × (e.alive ≡ alive) }
+    {
+        if gens.len() >= NONE as usize {
+            return Err(EcsError::CapacityTooLarge);
+        }
+        let cap = gens.len() as u32;
+        let mut free: Vec<u32> = Vec::new();
+        if free.try_reserve_exact(cap as usize).is_err() {
+            return Err(EcsError::Alloc);
+        }
+        let mut i: u32 = cap;
+        while i > 0 {
+            i -= 1;
+            if !alive[i as usize] {
+                free.push(i);
+            }
+        }
+        Ok(Entities { gens, alive, free, cap })
+    }
+
     /// A new entity in the lowest free slot, or `Full`.
     #[total]
     pub fn spawn(&mut self) -> Result<Entity, EcsError>
@@ -119,14 +146,38 @@ impl Entities {
 
     /// How many slots there are.
     #[total]
-    pub fn capacity(&self) -> u32 {
+    pub fn capacity(&self) -> u32
+        ensures { result ≡ self.now.cap }
+    {
         self.cap
+    }
+
+    /// Each slot's generation, by index.
+    #[total]
+    pub fn gens(&self) -> &[u32]
+        ensures { result.now ≡ self.now.gens }
+    {
+        self.gens.as_slice()
+    }
+
+    /// Whether each slot is alive, by index.
+    #[total]
+    pub fn alive(&self) -> &[bool]
+        ensures { result.now ≡ self.now.alive }
+    {
+        self.alive.as_slice()
     }
 
     /// Slot `index`'s generation and whether it is alive, or `None` past the last slot: what `state_hash` and
     /// snapshots record of each slot.
     #[total]
-    pub fn slot(&self, index: u32) -> Option<(u32, bool)> {
+    pub fn slot(&self, index: u32) -> Option<(u32, bool)>
+        ensures {
+            (s : _) → result ≡ Some s
+                → (get_elem? self.now.gens index ≡ Some s.0) × (get_elem? self.now.alive index ≡ Some s.1)
+        }
+        ensures { result ≡ None → self.now.cap ≤ index }
+    {
         let i = index as usize;
         if i < self.gens.len() && i < self.alive.len() { Some((self.gens[i], self.alive[i])) } else { None }
     }

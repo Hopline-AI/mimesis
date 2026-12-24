@@ -169,6 +169,33 @@ fn whole(out: &mut String, sets: &[&Def], resources: &[&Def], events: &[&Def]) {
         out.push_str(&format!("    decode_{m}(w, r)?;\n"));
     }
     out.push_str("    Ok(())\n}\n");
+    out.push_str("\n/// Each set's capacity, in schema order: what a snapshot keeps of the `Capacities` that\n");
+    out.push_str("/// the world was made with, besides its entity capacity.\n#[total]\n");
+    out.push_str("pub fn encode_capacities(w: &World, out: &mut Vec<u8>) {\n");
+    for d in sets {
+        out.push_str(&format!("    put_u32(out, w.{}.capacity());\n", member(d.kind, &d.name)));
+    }
+    out.push_str("}\n\n/// What `encode_capacities` wrote, for a world with room for `entities` entities, or\n");
+    out.push_str("/// `None` if the bytes end first. Event buffers keep their `cap=`, which no scene changes.\n");
+    out.push_str("#[total]\n");
+    out.push_str("pub fn decode_capacities(r: &mut Reader, entities: u32) -> Option<Capacities> {\n");
+    out.push_str("    let mut c = Capacities::new(entities);\n");
+    for d in sets {
+        out.push_str(&format!("    c.{} = r.get_u32()?;\n", member(d.kind, &d.name)));
+    }
+    out.push_str("    Some(c)\n}\n");
+    out.push_str("\n/// Whether every value in every set that isn't derived belongs to a live entity.\n#[total]\n");
+    out.push_str("pub fn owners_alive(w: &World) -> bool {\n");
+    let checks: Vec<String> = sets
+        .iter()
+        .filter(|d| !d.derived)
+        .map(|d| format!("crate::stored::owners_alive(&w.{}, &w.entities)", member(d.kind, &d.name)))
+        .collect();
+    if checks.is_empty() {
+        out.push_str("    true\n}\n");
+    } else {
+        out.push_str(&format!("    {}\n}}\n", checks.join("\n        && ")));
+    }
 }
 
 fn per_type(out: &mut String, schema: &Schema, def: &Def, used: &mut Vec<&'static str>) {

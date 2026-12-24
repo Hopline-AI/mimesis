@@ -76,6 +76,21 @@ pub fn hash_set<T: Stored>(set: &SparseSet<T>, h: &mut WordHasher) {
     }
 }
 
+/// Whether every value in `set` belongs to an entity that `entities` has alive, as in every world but one read from
+/// a snapshot that lies.
+#[total]
+pub fn owners_alive<T: Copy>(set: &SparseSet<T>, entities: &Entities) -> bool {
+    let n = set.len();
+    let mut i: usize = 0;
+    while i < n {
+        if !entities.is_alive(set.owner_at(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The snapshot section of a set: `id u16 | count u32 | count × (index u32, generation u32, fields)`, in dense order,
 /// so that decoding re-inserts in the same order and iteration order survives a round trip.
 #[total]

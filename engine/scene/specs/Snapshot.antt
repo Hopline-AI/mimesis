@@ -1,0 +1,46 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- The bytes of a snapshot's header and entity table (specs/0005-ecs-scene.md, "Binary snapshots"). Each reader in
+-- src/snapshot.rt gives back what its writer wrote, in the terms of engine/components' `Reads`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌
+from RattleGenerated.Prelude use Bool, List, [], cond, drop, length, take, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.components.specs.Codec use enc-list, enc-rng, enc-u32, enc-u64, fits-rng
+from Rattle.fixed.types use rng-Rng
+
+-- "MSNP", format version 1 and no flags: the u16s 1 and 0, little-endian.
+abbrev pub preamble : List ℕ
+preamble = 77 ∷ 83 ∷ 78 ∷ 80 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- Up to eight bits as a byte, the first the lowest.
+abbrev pub byte : List Bool → ℕ
+byte [] = 0
+byte (b ∷ bs) = bit b + 2 * byte bs
+
+-- `n` bytes of eight bits each, the last padded with zeros.
+abbrev pub bytes : ℕ → List Bool → List ℕ
+bytes zero _ = []
+bytes (suc n) bs = byte (take 8 bs) ∷ bytes n (drop 8 bs)
+
+-- A bit for each of `bs`, eight to a byte.
+abbrev pub bitmap : List Bool → List ℕ
+bitmap bs = bytes ((length bs + 7) / 8) bs
+
+abbrev pub sized {𝓁} : {A : Type 𝓁} → ℕ → List A → Type 0
+sized n xs = length xs ≡ n
+
+-- The header and entity table: the preamble, the schema hash, the tick, the RNG, the entity capacity, each slot's
+-- generation and the alive bitmap.
+abbrev pub enc-head : ℕ → ℕ → rng-Rng → List ℕ → List Bool → List ℕ
+enc-head hash tick rng gens alive =
+  preamble ++ (enc-u64 hash ++ (enc-u64 tick ++ (enc-rng rng ++ (enc-u32 (length gens)
+    ++ (enc-list enc-u32 gens ++ bitmap alive)))))
+
+-- What a header must hold to read back: four RNG words, an alive bit for each generation, and no more entities
+-- than a scene may have.
+abbrev pub fits-head : rng-Rng → List ℕ → List Bool → Type 0
+fits-head rng gens alive = fits-rng rng × (length alive ≡ length gens) × (length gens ≤ 16777215)

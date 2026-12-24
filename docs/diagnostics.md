@@ -100,6 +100,12 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="scn018"></a>SCN018 | error | prefab without an entity |
 | <a id="scn019"></a>SCN019 | error | capacity line in a prefab |
 | <a id="scn020"></a>SCN020 | error | parent chain more than 16 deep |
+| <a id="snp001"></a>SNP001 | error | not a snapshot: no MSNP at the start |
+| <a id="snp002"></a>SNP002 | error | snapshot format version or flags not supported |
+| <a id="snp003"></a>SNP003 | error | snapshot checksum mismatch |
+| <a id="snp004"></a>SNP004 | error | snapshot from another schema |
+| <a id="snp005"></a>SNP005 | error | snapshot body malformed |
+| <a id="snp006"></a>SNP006 | error | snapshot world too large |
 | <a id="sty001"></a>STY001 | error | unknown preset key |
 | <a id="sty010"></a>STY010 | error | golden image differs |
 | <a id="sty011"></a>STY011 | error | renderer driver differs from the golden |

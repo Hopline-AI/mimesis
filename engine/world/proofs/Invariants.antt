@@ -8,7 +8,7 @@ from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.world.crate.given use
     ecs-sparse-SparseSet-is_parametric-goal, stored-decode_events-given,
     stored-decode_set-given, stored-encode_events-given, stored-encode_set-given, stored-hash_entities-given,
-    stored-hash_set-given, stored-hash_str32-given
+    stored-hash_set-given, stored-hash_str32-given, stored-owners_alive-given
 from Rattle.ecs.specs use All
 from RattleGenerated.Prelude use ℕ, ◌-◌, ◌<◌, ◌≤◌
 from native.List use length
@@ -46,6 +46,12 @@ stored-decode_events _ = record {
 
 abbrev pub stored-hash_set {𝓁} : (T : _) → stored-hash_set-given {𝓁, _} T
 stored-hash_set _ = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≡ length now.set.now.owners);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub stored-owners_alive {𝓁} : (T : _) → stored-owners_alive-given {𝓁, _} T
+stored-owners_alive _ = record {
   loop-i = λ now. (now.i ≤ now.n) × (now.n ≡ length now.set.now.owners);
   loop-i-measure = λ now. now.n - now.i;
 }

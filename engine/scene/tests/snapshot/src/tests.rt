@@ -1,0 +1,167 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{churn, error, seal, set, small, snapshot, snapshot_with};
+use components::SCHEMA_HASH;
+use components::codec::{put_rng, put_u16, put_u32, put_u64, put_u8};
+use diag::lookup;
+use fixed::{Rng, crc32};
+use roundtrip_lib::{hash, random_world};
+use scene::{Hierarchy, SnapErr, decode, diagnostic, propagate};
+use std::vec::Vec;
+
+#[test]
+fn decode_of_encode_is_the_same_world_and_encode_is_canonical_for_500_random_worlds() {
+    let mut rng = Rng::from_seed(85);
+    let mut k: u32 = 0;
+    let mut entities: u32 = 0;
+    let mut parented: usize = 0;
+    while k < 500 {
+        let mut w = random_world(&mut rng);
+        churn(&mut w, &mut rng);
+        let bytes = snapshot(&w);
+        let mut back = decode(&bytes).ok().unwrap();
+        assert!(hash(&back) == hash(&w));
+        assert!(snapshot(&back) == bytes);
+        assert!(back.transform.capacity() == w.transform.capacity());
+        assert!(back.parent.capacity() == w.parent.capacity());
+        assert!(back.name.capacity() == w.name.capacity());
+        assert!(back.velocity.capacity() == w.velocity.capacity());
+        assert!(back.mesh_renderer.capacity() == w.mesh_renderer.capacity());
+        assert!(back.camera.capacity() == w.camera.capacity());
+        assert!(back.global_transform.capacity() == w.global_transform.capacity());
+        // Each global transform is computed again, as propagating the original's gives.
+        let mut h = Hierarchy::with_capacity(w.entities.capacity()).ok().unwrap();
+        propagate(&mut h, &w.transform, &w.parent, &mut w.global_transform);
+        assert!(back.global_transform.len() == w.global_transform.len());
+        let mut i: usize = 0;
+        while i < w.global_transform.len() {
+            let e = w.global_transform.owner_at(i);
+            assert!(*back.global_transform.get(e).unwrap() == *w.global_transform.value_at(i));
+            i += 1;
+        }
+        // The free list came back too: the next spawn takes the same slot.
+        assert!(back.entities.spawn().ok() == w.entities.spawn().ok());
+        entities = entities.saturating_add(w.entities.alive_count());
+        parented = parented.saturating_add(w.parent.len());
+        k += 1;
+    }
+    // The worlds weren't all empty or flat.
+    assert!(entities > 5000 && parented > 1000);
+}
+
+#[test]
+fn a_flipped_byte_gives_the_checksum_code_unless_it_is_in_the_preamble() {
+    let mut rng = Rng::from_seed(851);
+    let mut w = random_world(&mut rng);
+    while w.entities.alive_count() < 20 {
+        w = random_world(&mut rng);
+    }
+    churn(&mut w, &mut rng);
+    let bytes = snapshot(&w);
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let mut bad = bytes.clone();
+        set(&mut bad, i, bytes[i] ^ 16);
+        let want = if i < 4 {
+            SnapErr::NotSnapshot
+        } else if i < 8 {
+            SnapErr::Version
+        } else {
+            SnapErr::Checksum
+        };
+        assert!(error(&bad) == Some(want));
+        i += 1;
+    }
+}
+
+#[test]
+fn another_schema_hash_gives_its_own_code() {
+    let mut rng = Rng::from_seed(852);
+    let w = random_world(&mut rng);
+    assert!(snapshot_with(&w, SCHEMA_HASH) == snapshot(&w));
+    assert!(error(&snapshot_with(&w, SCHEMA_HASH ^ 1)) == Some(SnapErr::Schema));
+    assert!(error(&snapshot_with(&w, 0)) == Some(SnapErr::Schema));
+}
+
+#[test]
+fn bytes_that_are_not_a_snapshot_or_of_another_version_say_so() {
+    assert!(error(b"") == Some(SnapErr::NotSnapshot));
+    assert!(error(b"MSN") == Some(SnapErr::NotSnapshot));
+    assert!(error(b"mimesis-scene 1\n") == Some(SnapErr::NotSnapshot));
+    let mut bytes = snapshot(&small());
+    set(&mut bytes, 4, 2);
+    assert!(error(&bytes) == Some(SnapErr::Version));
+    let mut flagged = snapshot(&small());
+    set(&mut flagged, 6, 1);
+    assert!(error(&flagged) == Some(SnapErr::Version));
+}
+
+#[test]
+fn a_sealed_but_malformed_body_is_corrupt() {
+    let w = small();
+    let bytes = snapshot(&w);
+    assert!(error(&bytes).is_none());
+    // The header, the five generations and the bitmap, then the capacities, the body and the CRC.
+    assert!(bytes.len() > 81);
+    // A byte short, and a byte over, each with its CRC.
+    let mut short = bytes.clone();
+    short.remove(bytes.len() - 5);
+    seal(&mut short);
+    assert!(error(&short) == Some(SnapErr::Corrupt));
+    let mut long = bytes.clone();
+    long.insert(bytes.len() - 4, 0);
+    seal(&mut long);
+    assert!(error(&long) == Some(SnapErr::Corrupt));
+    // The header and entity table take 60 bytes and 4 a slot, then the bitmap: slot 0, which has the Transform,
+    // dead.
+    let mut orphan = bytes.clone();
+    set(&mut orphan, 60 + 4 * 5, bytes[60 + 4 * 5] & 254);
+    seal(&mut orphan);
+    assert!(error(&orphan) == Some(SnapErr::Corrupt));
+    // A bit set past the fifth slot, in the bitmap's padding.
+    let mut padded = bytes.clone();
+    set(&mut padded, 60 + 4 * 5, bytes[60 + 4 * 5] | 128);
+    seal(&mut padded);
+    assert!(error(&padded) == Some(SnapErr::Corrupt));
+    // Just the preamble and a CRC.
+    let mut bare = Vec::new();
+    bare.extend_from_slice(&bytes[..8]);
+    let crc = crc32(&bare);
+    put_u32(&mut bare, crc);
+    assert!(error(&bare) == Some(SnapErr::Corrupt));
+}
+
+#[test]
+fn more_entities_than_a_scene_may_have_is_too_large() {
+    let mut bytes = Vec::new();
+    put_u8(&mut bytes, b'M');
+    put_u8(&mut bytes, b'S');
+    put_u8(&mut bytes, b'N');
+    put_u8(&mut bytes, b'P');
+    put_u16(&mut bytes, 1);
+    put_u16(&mut bytes, 0);
+    put_u64(&mut bytes, SCHEMA_HASH);
+    put_u64(&mut bytes, 0);
+    put_rng(&mut bytes, Rng::from_seed(0));
+    put_u32(&mut bytes, 16777216);
+    let crc = crc32(&bytes);
+    put_u32(&mut bytes, crc);
+    assert!(error(&bytes) == Some(SnapErr::TooLarge));
+}
+
+/// Whether `e`'s diagnostic has `code`, listed in the table, with a message and a fix.
+fn listed(e: SnapErr, code: [u8; 6]) -> bool {
+    let d = diagnostic(e);
+    d.code == code && lookup(&d.code).is_some() && !d.message.is_empty() && !d.fix.is_empty()
+}
+
+#[test]
+fn each_snapshot_error_has_its_own_listed_code() {
+    assert!(listed(SnapErr::NotSnapshot, *b"SNP001"));
+    assert!(listed(SnapErr::Version, *b"SNP002"));
+    assert!(listed(SnapErr::Checksum, *b"SNP003"));
+    assert!(listed(SnapErr::Schema, *b"SNP004"));
+    assert!(listed(SnapErr::Corrupt, *b"SNP005"));
+    assert!(listed(SnapErr::TooLarge, *b"SNP006"));
+}

@@ -1,0 +1,93 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Binary snapshots over random worlds from engine/scene/tests/roundtrip: the worlds and bytes to test with here,
+//! and the tests in `tests`.
+
+#![targets("x86_64-linux")]
+
+use components::codec::put_u32;
+use components::{SCHEMA_HASH, Transform};
+use ecs::Entity;
+use fixed::{Rng, crc32};
+use roundtrip_lib::put;
+use scene::{SnapErr, decode, encode, put_head};
+use std::vec::Vec;
+use world::{Capacities, World, encode_capacities, encode_world};
+
+/// Despawns about a third of `w`'s entities and spawns a few back, so that generations and the free list vary, and
+/// moves the tick and the RNG on.
+pub fn churn(w: &mut World, rng: &mut Rng) {
+    let cap = w.entities.capacity();
+    let mut i: u32 = 0;
+    while i < cap {
+        if let Some((generation, alive)) = w.entities.slot(i) {
+            if alive && rng.next_u64() % 3 == 0 {
+                w.despawn(Entity { index: i, generation });
+            }
+        }
+        i += 1;
+    }
+    let mut k = rng.next_u64() % 4;
+    while k > 0 {
+        let _ = w.entities.spawn();
+        k -= 1;
+    }
+    w.tick = rng.next_u64();
+    w.rng = Rng::from_seed(rng.next_u64());
+}
+
+pub fn snapshot(w: &World) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode(w, &mut bytes);
+    bytes
+}
+
+/// What `encode` writes, but with `hash` for the schema hash.
+pub fn snapshot_with(w: &World, hash: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    put_head(&mut bytes, hash, w.tick, w.rng, &w.entities);
+    encode_capacities(w, &mut bytes);
+    encode_world(w, &mut bytes);
+    let crc = crc32(&bytes);
+    put_u32(&mut bytes, crc);
+    bytes
+}
+
+/// The snapshot with byte `i` set to `v`.
+pub fn set(bytes: &mut Vec<u8>, i: usize, v: u8) {
+    if let Some(b) = bytes.get_mut(i) {
+        *b = v;
+    }
+}
+
+/// Writes the CRC-32 of all but the last four bytes into the last four, as `encode` does.
+pub fn seal(bytes: &mut Vec<u8>) {
+    let n = bytes.len();
+    if n < 4 {
+        return;
+    }
+    let crc = crc32(&bytes[..n - 4]);
+    set(bytes, n - 4, (crc % 256) as u8);
+    set(bytes, n - 3, (crc / 256 % 256) as u8);
+    set(bytes, n - 2, (crc / 65536 % 256) as u8);
+    set(bytes, n - 1, (crc / 16777216) as u8);
+}
+
+/// Why `bytes` don't decode, if they don't.
+pub fn error(bytes: &[u8]) -> Option<SnapErr> {
+    decode(bytes).err()
+}
+
+/// A world of five entity slots whose first three are alive, the first of them with a Transform.
+pub fn small() -> World {
+    let mut w = World::new(&Capacities::new(5)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    put(&mut w.transform, e, Transform::default());
+    let _ = w.entities.spawn();
+    let _ = w.entities.spawn();
+    w
+}
+
+#[cfg(test)]
+mod tests;
