@@ -1,0 +1,38 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The World that tools/schemagen generates from engine/schema/schema.list: one sparse set per component, the
+# resources and event buffers, despawn, state_hash and the snapshot body (specs/0009-assets-schema.md,
+# specs/0005-ecs-scene.md).
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "world",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":world",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)
+
+# What tools/schemagen writes, for its test that they are current.
+filegroup(
+    name = "generated",
+    srcs = ["src/generated/world.rt"],
+    visibility = ["//tools/schemagen:__pkg__"],
+)

@@ -1,0 +1,3 @@
+mimesis-schema 1
+component EvCrash 1
+event Crash 1 cap=4

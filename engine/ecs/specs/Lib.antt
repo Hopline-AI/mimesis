@@ -8,7 +8,7 @@ from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.ecs.types use entity-Entity
 from RattleGenerated.Prelude use Some
 from native.List use get_elem?, get_or, length
-from std.Logic use ◌≢◌
+from std.Logic use ◌≢◌, ◌⊎◌
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
@@ -69,3 +69,15 @@ Absent owners e = (i : ℕ) → i < length owners → Is (owner owners i) e → 
 -- The entry at some position is `e`, and its value is `v`.
 abbrev pub HoldsAt : {T : Type 0} → List entity-Entity → List T → entity-Entity → T → Type 0
 HoldsAt owners dense e v = (i : ℕ) × (i < length owners) × Is (owner owners i) e × (get_elem? dense i ≡ Some v)
+
+-- Every value of `new` is one of `old`'s. Removing keeps the rest, so whatever held of every value still does.
+abbrev pub Kept : {T : Type 0} → List T → List T → Type 0
+Kept {T = T} old new = (k : ℕ) (x : T) → get_elem? new k ≡ Some x → (j : ℕ) × (get_elem? old j ≡ Some x)
+
+-- Every value of `new` is `v` or one of `old`'s, as after inserting `v`.
+abbrev pub KeptOr : {T : Type 0} → List T → T → List T → Type 0
+KeptOr {T = T} old v new = (k : ℕ) (x : T) → get_elem? new k ≡ Some x → (x ≡ v) ⊎ ((j : ℕ) × (get_elem? old j ≡ Some x))
+
+-- Every value meets `p`: what a set's owner states of its values, such as that each is in range.
+abbrev pub All : {T : Type 0} → (T → Type 0) → List T → Type 0
+All {T = T} p xs = (k : ℕ) (x : T) → get_elem? xs k ≡ Some x → p x

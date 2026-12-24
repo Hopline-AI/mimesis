@@ -4,9 +4,9 @@
 #![dialect(Rust)]
 
 //! `schemagen [--list engine/schema/schema.list] [--root DIR] [--check]` reads the schema files that the list names
-//! and writes engine/components' generated files and engine/schema/gen's JSON Schemas, or with `--check` only reports
-//! those that are out of date (specs/0009-assets-schema.md). `--root` defaults to the workspace that `bazel run`
-//! started in.
+//! and writes engine/components' generated files, engine/schema/gen's JSON Schemas and engine/world's `World`, or with
+//! `--check` only reports those that are out of date (specs/0009-assets-schema.md). `--root` defaults to the workspace
+//! that `bazel run` started in.
 //!
 //! Exit status: 0 written or current, 1 out of date, 2 an invalid schema, 64 a bad command line, 74 a file that
 //! couldn't be written. Problems go to stdout as engine/diag JSON lines.
@@ -14,6 +14,7 @@
 mod emit;
 mod json;
 mod schema;
+mod world;
 
 use std::io::Write;
 

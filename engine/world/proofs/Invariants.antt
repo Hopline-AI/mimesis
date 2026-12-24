@@ -1,0 +1,70 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.world.crate.given use
+    codec-impl-Reader-a-get_str32-given, ecs-sparse-SparseSet-is_parametric-goal, stored-decode_events-given,
+    stored-decode_set-given, stored-encode_events-given, stored-encode_set-given, stored-hash_entities-given,
+    stored-hash_set-given, stored-hash_str32-given
+from Rattle.ecs.specs use All
+from RattleGenerated.Prelude use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length
+from std.Path use ◌≡◌
+
+-- `SparseSet`'s invariant sees `dense` only through its length, which doesn't depend on how a value is read.
+pub ecs-sparse-SparseSet-is_parametric {𝓁} : ecs-sparse-SparseSet-is_parametric-goal {𝓁}
+ecs-sparse-SparseSet-is_parametric _ _ _ _ _ =
+  ( λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } }
+  , λ it. record { lower = record { sized = grind auto; back = grind auto; forth = grind auto; unique = grind auto } } )
+
+abbrev pub codec-impl-Reader-a-get_str32 {𝓁} : codec-impl-Reader-a-get_str32-given {𝓁, _}
+codec-impl-Reader-a-get_str32 = record {
+  loop-i = λ now. (now.i ≤ 31) × (length now.bytes ≡ 31);
+  loop-i-measure = λ now. 31 - now.i;
+}
+
+abbrev pub stored-hash_str32 {𝓁} : stored-hash_str32-given {𝓁, _}
+stored-hash_str32 = record {
+  loop-i = λ now. (now.i ≤ 31) × (length now.s.now.bytes ≡ 31);
+  loop-i-measure = λ now. 31 - now.i;
+}
+
+abbrev pub stored-hash_entities {𝓁} : stored-hash_entities-given {𝓁, _}
+stored-hash_entities = record {
+  loop-i = λ now. now.i ≤ now.cap;
+  loop-i-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub stored-encode_events {𝓁} : (T : _) → stored-encode_events-given {𝓁, _} T
+stored-encode_events _ = record {
+  loop-i = λ now. now.i ≤ length now.prev.now;
+  loop-i-measure = λ now. length now.prev - now.i;
+}
+
+abbrev pub stored-decode_events {𝓁} : (T : _) → stored-decode_events-given {𝓁, _} T
+stored-decode_events _ = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub stored-hash_set {𝓁} : (T : _) → stored-hash_set-given {𝓁, _} T
+stored-hash_set _ = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≡ length now.set.now.owners);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub stored-encode_set {𝓁} : (T : _) → stored-encode_set-given {𝓁, _} T
+stored-encode_set _ = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≡ length now.set.now.owners);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+-- Each value inserted was checked, so the set's values stay in range.
+abbrev pub stored-decode_set {𝓁} : (T : _) → stored-decode_set-given {𝓁, _} T
+stored-decode_set g = record {
+  loop-i = λ now. (now.i ≤ now.n) × All g.T-Stored.in_range now.set.old.dense;
+  loop-i-measure = λ now. now.n - now.i;
+}

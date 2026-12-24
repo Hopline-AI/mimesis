@@ -36,6 +36,9 @@ component  Kitchen  1  cap=64
 component  Tag  2  derived
 resource  Weather  1
   wind   vec3  
+  level   fx  range=0..10   default=2.5
+  ground enum:Surface  default=Gravel  
+  label  str32 default="w"
 event  Crash  1  cap=8
   who   entity  
 retired  component  9

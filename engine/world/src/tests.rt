@@ -1,0 +1,343 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use components::{AssetRef, Camera, GlobalTransform, MeshRenderer, Name, Parent, Str32, Transform, Velocity};
+use ecs::{EcsError, Entity, SparseSet};
+use fixed::{Angle, Fx, Vec3, WordHasher};
+use fixed_geom::Quat;
+use std::vec::Vec;
+
+ghost { from Rattle.ecs.specs use All };
+
+/// Inserts `v` if it is in range, as a scene loader would.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+fn v3(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: Fx { raw: x }, y: Fx { raw: y }, z: Fx { raw: z } }
+}
+
+fn quat(x: i32, y: i32, z: i32, w: i32) -> Quat {
+    Quat { x: Fx { raw: x }, y: Fx { raw: y }, z: Fx { raw: z }, w: Fx { raw: w } }
+}
+
+fn text(first: u8, len: u8) -> Str32 {
+    let mut bytes = [0u8; 31];
+    bytes[0] = first;
+    Str32 { len, bytes }
+}
+
+fn transform(pos: Vec3, rot: Quat, scale: i32) -> Transform {
+    Transform { pos, rot, scale: Fx { raw: scale } }
+}
+
+fn camera(pos: Vec3, target: Vec3, fov: u16, near: i32, far: i32) -> Camera {
+    Camera { pos, target, fov: Angle { bam: fov }, near: Fx { raw: near }, far: Fx { raw: far } }
+}
+
+const BASE_POS: [i32; 3] = [65536, -131072, 196608];
+
+/// A world of 8 entities, with `e` holding one value of every component and `f` a Transform.
+fn world() -> (World, Entity, Entity) {
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    let f = w.entities.spawn().unwrap();
+    let p = v3(BASE_POS[0], BASE_POS[1], BASE_POS[2]);
+    put(&mut w.transform, e, transform(p, quat(0, 0, 0, 65536), 65536));
+    put(&mut w.global_transform, e, GlobalTransform { pos: p, rot: quat(0, 0, 0, 65536), scale: Fx { raw: 65536 } });
+    put(&mut w.parent, e, Parent { entity: f });
+    put(&mut w.name, e, Name { text: text(98, 1) });
+    put(&mut w.velocity, e, Velocity { linear: v3(0, 0, 65536) });
+    put(&mut w.mesh_renderer, e, MeshRenderer { mesh: AssetRef(7), material: 2, tint: 4294967295 });
+    put(&mut w.camera, e, camera(v3(0, 163840, -327680), v3(0, 0, 0), 10923, 6554, 58982400));
+    put(&mut w.transform, f, transform(v3(0, 0, 0), quat(0, 0, 0, 65536), 131072));
+    (w, e, f)
+}
+
+fn hash(w: &World) -> u64 {
+    let mut h = WordHasher::new();
+    world_hash(w, &mut h);
+    h.finish()
+}
+
+/// The base world with field `which` of `e`'s components changed, in schema order: Transform's 8 numbers, Parent's
+/// 2, Name's 2, Velocity's 3, MeshRenderer's 3 and Camera's 9.
+fn changed(which: u32) -> u64 {
+    let (mut w, e, f) = world();
+    let p = v3(BASE_POS[0], BASE_POS[1], BASE_POS[2]);
+    let r = quat(0, 0, 0, 65536);
+    let at = v3(0, 163840, -327680);
+    let o = v3(0, 0, 0);
+    match which {
+        0 => {
+            put(&mut w.transform, e, transform(v3(1, BASE_POS[1], BASE_POS[2]), r, 65536));
+            hash(&w)
+        }
+        1 => {
+            put(&mut w.transform, e, transform(v3(BASE_POS[0], 1, BASE_POS[2]), r, 65536));
+            hash(&w)
+        }
+        2 => {
+            put(&mut w.transform, e, transform(v3(BASE_POS[0], BASE_POS[1], 1), r, 65536));
+            hash(&w)
+        }
+        3 => {
+            put(&mut w.transform, e, transform(p, quat(1, 0, 0, 65536), 65536));
+            hash(&w)
+        }
+        4 => {
+            put(&mut w.transform, e, transform(p, quat(0, 1, 0, 65536), 65536));
+            hash(&w)
+        }
+        5 => {
+            put(&mut w.transform, e, transform(p, quat(0, 0, 1, 65536), 65536));
+            hash(&w)
+        }
+        6 => {
+            put(&mut w.transform, e, transform(p, quat(0, 0, 0, 65535), 65536));
+            hash(&w)
+        }
+        7 => {
+            put(&mut w.transform, e, transform(p, r, 65537));
+            hash(&w)
+        }
+        8 => {
+            put(&mut w.parent, e, Parent { entity: Entity { index: 3, generation: f.generation } });
+            hash(&w)
+        }
+        9 => {
+            put(&mut w.parent, e, Parent { entity: Entity { index: f.index, generation: 5 } });
+            hash(&w)
+        }
+        10 => {
+            put(&mut w.name, e, Name { text: text(99, 1) });
+            hash(&w)
+        }
+        11 => {
+            put(&mut w.name, e, Name { text: text(98, 2) });
+            hash(&w)
+        }
+        12 => {
+            put(&mut w.velocity, e, Velocity { linear: v3(1, 0, 65536) });
+            hash(&w)
+        }
+        13 => {
+            put(&mut w.velocity, e, Velocity { linear: v3(0, 1, 65536) });
+            hash(&w)
+        }
+        14 => {
+            put(&mut w.velocity, e, Velocity { linear: v3(0, 0, 65537) });
+            hash(&w)
+        }
+        15 => {
+            put(&mut w.mesh_renderer, e, MeshRenderer { mesh: AssetRef(8), material: 2, tint: 4294967295 });
+            hash(&w)
+        }
+        16 => {
+            put(&mut w.mesh_renderer, e, MeshRenderer { mesh: AssetRef(7), material: 3, tint: 4294967295 });
+            hash(&w)
+        }
+        17 => {
+            put(&mut w.mesh_renderer, e, MeshRenderer { mesh: AssetRef(7), material: 2, tint: 0 });
+            hash(&w)
+        }
+        18 => {
+            put(&mut w.camera, e, camera(v3(1, 163840, -327680), o, 10923, 6554, 58982400));
+            hash(&w)
+        }
+        19 => {
+            put(&mut w.camera, e, camera(v3(0, 1, -327680), o, 10923, 6554, 58982400));
+            hash(&w)
+        }
+        20 => {
+            put(&mut w.camera, e, camera(v3(0, 163840, 1), o, 10923, 6554, 58982400));
+            hash(&w)
+        }
+        21 => {
+            put(&mut w.camera, e, camera(at, v3(1, 0, 0), 10923, 6554, 58982400));
+            hash(&w)
+        }
+        22 => {
+            put(&mut w.camera, e, camera(at, v3(0, 1, 0), 10923, 6554, 58982400));
+            hash(&w)
+        }
+        23 => {
+            put(&mut w.camera, e, camera(at, v3(0, 0, 1), 10923, 6554, 58982400));
+            hash(&w)
+        }
+        24 => {
+            put(&mut w.camera, e, camera(at, o, 10924, 6554, 58982400));
+            hash(&w)
+        }
+        25 => {
+            put(&mut w.camera, e, camera(at, o, 10923, 6555, 58982400));
+            hash(&w)
+        }
+        _ => {
+            put(&mut w.camera, e, camera(at, o, 10923, 6554, 58982401));
+            hash(&w)
+        }
+    }
+}
+
+#[test]
+fn every_field_of_every_component_changes_the_hash() {
+    let base = hash(&world().0);
+    let mut seen: Vec<u64> = Vec::new();
+    for which in 0..27u32 {
+        let h = changed(which);
+        assert!(h != base);
+        assert!(!seen.contains(&h));
+        seen.push(h);
+    }
+}
+
+#[test]
+fn derived_components_and_values_out_of_range_leave_the_hash() {
+    let (mut w, e, _) = world();
+    let base = hash(&w);
+    put(&mut w.global_transform, e, GlobalTransform { pos: v3(9, 9, 9), rot: quat(0, 0, 0, 65536), scale: Fx { raw: 65536 } });
+    assert!(hash(&w) == base);
+    // A scale of 0 is below the schema's 0.0625, so `put` refuses it and the world keeps its value.
+    put(&mut w.transform, e, transform(v3(0, 0, 0), quat(0, 0, 0, 65536), 0));
+    assert!(hash(&w) == base);
+}
+
+#[test]
+fn the_tick_the_rng_and_entity_slots_change_the_hash() {
+    let (mut w, e, _) = world();
+    let base = hash(&w);
+    w.tick = 1;
+    assert!(hash(&w) != base);
+    w.tick = 0;
+    w.rng.s[2] = w.rng.s[2] ^ 1;
+    assert!(hash(&w) != base);
+    let (mut v, _, _) = world();
+    assert!(hash(&v) == base);
+    let g = v.entities.spawn().unwrap();
+    assert!(hash(&v) != base);
+    assert!(g.index == 2 && e.index == 0);
+}
+
+#[test]
+fn despawn_removes_the_entity_from_every_set() {
+    let (mut w, e, f) = world();
+    assert!(w.despawn(e));
+    assert!(w.transform.get(e).is_none());
+    assert!(w.global_transform.get(e).is_none());
+    assert!(w.parent.get(e).is_none());
+    assert!(w.name.get(e).is_none());
+    assert!(w.velocity.get(e).is_none());
+    assert!(w.mesh_renderer.get(e).is_none());
+    assert!(w.camera.get(e).is_none());
+    assert!(w.parent.len() == 0 && w.camera.len() == 0);
+    // `f` keeps its value, and a second despawn of `e`, now stale, changes nothing.
+    assert!(w.transform.len() == 1 && w.transform.get(f).is_some());
+    let before = hash(&w);
+    assert!(!w.despawn(e));
+    assert!(hash(&w) == before);
+    assert!(w.entities.alive_count() == 1);
+}
+
+#[test]
+fn the_snapshot_body_round_trips_in_dense_order() {
+    let (mut w, e, f) = world();
+    // Removing and re-inserting puts `e`'s Transform after `f`'s, so dense order isn't index order.
+    let t = *w.transform.get(e).unwrap();
+    w.transform.remove(e);
+    put(&mut w.transform, e, t);
+    assert!(w.transform.index_of(f) == Some(0));
+    let mut bytes = Vec::new();
+    encode_world(&w, &mut bytes);
+    let mut v = World::new(&Capacities::new(8)).unwrap();
+    let mut r = Reader::new(&bytes);
+    assert!(decode_world(&mut v, &mut r) == Ok(()));
+    assert!(r.at_end());
+    let mut again = Vec::new();
+    encode_world(&v, &mut again);
+    assert!(again == bytes);
+    assert!(v.transform.index_of(f) == Some(0) && v.transform.index_of(e) == Some(1));
+    assert!(*v.camera.get(e).unwrap() == *w.camera.get(e).unwrap());
+    assert!(*v.name.get(e).unwrap() == *w.name.get(e).unwrap());
+    // Derived components aren't in the body.
+    assert!(v.global_transform.len() == 0);
+}
+
+fn body() -> Vec<u8> {
+    let (w, _, _) = world();
+    let mut bytes = Vec::new();
+    encode_world(&w, &mut bytes);
+    bytes
+}
+
+fn decoded(bytes: &[u8], entities: u32) -> Result<(), Corrupt> {
+    let mut v = World::new(&Capacities::new(entities)).unwrap();
+    let mut r = Reader::new(bytes);
+    decode_world(&mut v, &mut r)
+}
+
+#[test]
+fn a_bad_body_gives_its_reason() {
+    let bytes = body();
+    assert!(decoded(&bytes, 8) == Ok(()));
+    // Transform's section: id 2, count 4, then each entry's index 4, generation 4, pos 12, rot 16 and scale 4 bytes.
+    let mut wrong = bytes.clone();
+    if let Some(b) = wrong.get_mut(0) {
+        *b = 9;
+    }
+    assert!(decoded(&wrong, 8) == Err(Corrupt::WrongId));
+    let short = &bytes[..bytes.len().saturating_sub(1)];
+    assert!(decoded(short, 8) == Err(Corrupt::Malformed));
+    let mut small = bytes.clone();
+    for i in 42..46usize {
+        if let Some(b) = small.get_mut(i) {
+            *b = 0;
+        }
+    }
+    assert!(decoded(&small, 8) == Err(Corrupt::OutOfRange));
+    // `e` and `f` have indices 0 and 1: a world of one entity has no slot for `f`.
+    assert!(decoded(&bytes, 1) == Err(Corrupt::Stale));
+    let mut tight = World::new(&Capacities { transform: 1, ..Capacities::new(8) }).unwrap();
+    let mut r = Reader::new(&bytes);
+    assert!(decode_world(&mut tight, &mut r) == Err(Corrupt::Full));
+}
+
+#[test]
+fn capacities_follow_the_schema() {
+    let c = Capacities::new(10000);
+    assert!(c.entities == 10000 && c.transform == 4096 && c.camera == 10000);
+    assert!(Capacities::new(8).transform == 8);
+    assert!(Capacities::new(ENTITIES).transform == 4096);
+    assert!(World::new(&Capacities::new(4294967295)).err() == Some(EcsError::CapacityTooLarge));
+}
+
+#[test]
+fn every_codec_round_trips_its_extremes() {
+    let mut out = Vec::new();
+    codec::put_i8(&mut out, -128);
+    codec::put_i16(&mut out, -32768);
+    codec::put_i32(&mut out, -2147483648);
+    codec::put_i64(&mut out, -9223372036854775808);
+    codec::put_i64(&mut out, 9223372036854775807);
+    codec::put_u64(&mut out, 18446744073709551615);
+    codec::put_bool(&mut out, true);
+    codec::put_u8(&mut out, 2);
+    let mut r = Reader::new(&out);
+    assert!(r.get_i8() == Some(-128));
+    assert!(r.get_i16() == Some(-32768));
+    assert!(r.get_i32() == Some(-2147483648));
+    assert!(r.get_i64() == Some(-9223372036854775808));
+    assert!(r.get_i64() == Some(9223372036854775807));
+    assert!(r.get_u64() == Some(18446744073709551615));
+    assert!(r.get_bool() == Some(true));
+    assert!(r.get_bool().is_none());
+    assert!(r.at_end() && r.get_u8().is_none());
+    assert!(out.get(0) == Some(&128) && out.get(1) == Some(&0) && out.get(2) == Some(&128));
+}

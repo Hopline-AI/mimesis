@@ -29,6 +29,7 @@ impl<T: Copy> SparseSet<T> {
     #[total]
     pub fn with_capacity(entity_cap: u32, cap: u32) -> Result<SparseSet<T>, EcsError>
         ensures { (s : _) → result ≡ Ok s → (length s.owners ≡ 0) × (length s.sparse ≡ entity_cap) × (s.cap ≡ cap) }
+        ensures { (s : _) → result ≡ Ok s → length s.dense ≡ 0 }
     {
         let mut dense: Vec<T> = Vec::new();
         let mut owners: Vec<Entity> = Vec::new();
@@ -76,6 +77,8 @@ impl<T: Copy> SparseSet<T> {
         ensures { result ≡ Err types.Stale → (length self.old.sparse ≤ e.index) × (self.new ≡ self.old) }
         ensures { result ≡ Err types.Full → (length self.old.owners ≡ self.old.cap) × (self.new ≡ self.old) }
         ensures { result ≡ Ok tt → specs.HoldsAt self.new.owners self.new.dense e v }
+        ensures { result ≡ Ok tt → specs.KeptOr self.old.dense v self.new.dense }
+        ensures { (err : _) → result ≡ Err err → self.new ≡ self.old }
         ensures { (length self.new.sparse ≡ length self.old.sparse) × (self.new.cap ≡ self.old.cap) }
     {
         let k = e.index as usize;
@@ -104,6 +107,7 @@ impl<T: Copy> SparseSet<T> {
         ensures { result ≡ None → specs.Absent self.old.owners e × (self.new ≡ self.old) }
         ensures { (v : T) → result ≡ Some v → specs.HoldsAt self.old.owners self.old.dense e v }
         ensures { (v : T) → result ≡ Some v → length self.new.owners + 1 ≡ length self.old.owners }
+        ensures { specs.Kept self.old.dense self.new.dense }
         ensures { (length self.new.sparse ≡ length self.old.sparse) × (self.new.cap ≡ self.old.cap) }
     {
         let Some(s) = self.index_of(e) else {
@@ -124,6 +128,7 @@ impl<T: Copy> SparseSet<T> {
         ensures none { result ≡ None → (length self.old.owners ≡ 0) × (self.new ≡ self.old) }
         ensures last { (v : T) → result ≡ Some v → get_elem? self.old.dense (length self.old.dense - 1) ≡ Some v }
         ensures shorter { length self.new.owners ≡ length self.old.owners - 1 }
+        ensures kept { specs.Kept self.old.dense self.new.dense }
         ensures keeps { (length self.new.sparse ≡ length self.old.sparse) × (self.new.cap ≡ self.old.cap) }
     {
         let Some(o) = self.owners.pop() else {

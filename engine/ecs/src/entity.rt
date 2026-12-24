@@ -117,6 +117,20 @@ impl Entities {
         i < self.alive.len() && self.alive[i] && self.gens[i] == e.generation
     }
 
+    /// How many slots there are.
+    #[total]
+    pub fn capacity(&self) -> u32 {
+        self.cap
+    }
+
+    /// Slot `index`'s generation and whether it is alive, or `None` past the last slot: what `state_hash` and
+    /// snapshots record of each slot.
+    #[total]
+    pub fn slot(&self, index: u32) -> Option<(u32, bool)> {
+        let i = index as usize;
+        if i < self.gens.len() && i < self.alive.len() { Some((self.gens[i], self.alive[i])) } else { None }
+    }
+
     #[total]
     pub fn alive_count(&self) -> u32
         ensures { result ≡ specs.living self.now.alive }

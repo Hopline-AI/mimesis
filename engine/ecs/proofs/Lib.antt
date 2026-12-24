@@ -12,6 +12,9 @@ from Rattle.ecs.crate.needs use
     sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-3-goal,
     sparse-impl-SparseSet-T-pop_last-invariant_of-self-2-goal, sparse-impl-SparseSet-T-remove-invariant_of-self-goal,
     sparse-impl-SparseSet-T-remove-returns-clause-unnamed-2-goal,
+    sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-4-goal,
+    sparse-impl-SparseSet-T-insert-returns-clause-unnamed-4-goal, sparse-impl-SparseSet-T-pop_last-returns-clause-kept-goal,
+    sparse-impl-SparseSet-T-remove-returns-clause-unnamed-4-goal,
     sparse-impl-SparseSet-T-with_capacity-loop-k-preserved-goal,
     entity-impl-Entities-despawn-invariant_of-self-goal, entity-impl-Entities-spawn-invariant_of-self-2-goal,
     entity-impl-Entities-with_capacity-loop-i-preserved-goal
@@ -21,7 +24,8 @@ from Rattle.ecs.crate.proofs.Living use living-nil, living-set-false, living-set
 from Rattle.ecs.crate.proofs.Sparse use
     popped-back, popped-forth, pushed-back, pushed-forth, replaced-back, replaced-forth, swapped-back, swapped-forth,
     unique-of-back
-from Rattle.ecs.specs use HoldsAt, PointsBack, PointsForth, nobody, owner
+from Rattle.ecs.crate.proofs.Values use kept-or-set, kept-or-snoc, kept-refl, kept-set-from, kept-take, kept-trans
+from Rattle.ecs.specs use HoldsAt, Kept, KeptOr, PointsBack, PointsForth, nobody, owner
 from native.List use
     get_elem?, length-append, length-set, length-take_of_le,
     elements, get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, get_or-take, length, lengths,
@@ -34,6 +38,7 @@ from std.Path use subst⁻¹, sym, ◌≡◌
 pub mod Free
 pub mod Living
 pub mod Sparse
+pub mod Values
 
 pub ruleset default_tactic = (with_elements, living-nil, living-snoc-false, living-set-true, living-set-false)
 
@@ -363,3 +368,43 @@ sparse-impl-SparseSet-T-remove-returns-clause-unnamed-2 generics known = λ v so
     grind (swapped, at_set_same (set d s sw.1) t sw.0 (grind (tl, dl, length-set d s sw.1))) in
   let vx : v ≡ sw.0 = grind (with_elements, got, top) in
   (s, hit.0, hit.1, grind (with_elements, sw.2, vx))
+
+-- What `insert` leaves: the old values, with `v` written over one of them or appended.
+pub sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-4 {𝓁}
+    : sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-4-goal {𝓁}
+sparse-impl-SparseSet-T-insert-returns-then-s-ne4294967295-clause-unnamed-4 generics known = λ _.
+  let old = known.args.self.old in
+  let v = known.args.v in
+  let ds : known.borrow-deref_mut-then-s-ne4294967295.new ≡ set old.dense known.element-value.value v = grind (with_elements) in
+  subst⁻¹ (λ x. KeptOr old.dense v x.dense) known.end-self
+    (subst⁻¹ (λ l. KeptOr old.dense v l) ds (kept-or-set old.dense known.element-value.value v))
+
+pub sparse-impl-SparseSet-T-insert-returns-clause-unnamed-4 {𝓁} : sparse-impl-SparseSet-T-insert-returns-clause-unnamed-4-goal {𝓁}
+sparse-impl-SparseSet-T-insert-returns-clause-unnamed-4 generics known = λ _.
+  let old = known.args.self.old in
+  let v = known.args.v in
+  subst⁻¹ (λ x. KeptOr old.dense v x.dense) known.end-self
+    (subst⁻¹ (λ l. KeptOr old.dense v l) known.push-2.ensures.value (kept-or-snoc old.dense v))
+
+-- `pop_last` keeps all but the last value.
+pub sparse-impl-SparseSet-T-pop_last-returns-clause-kept {𝓁} : sparse-impl-SparseSet-T-pop_last-returns-clause-kept-goal {𝓁}
+sparse-impl-SparseSet-T-pop_last-returns-clause-kept generics known =
+  let d = known.args.self.old.dense in
+  subst⁻¹ (λ x. Kept d x.dense) known.end-self
+    (subst⁻¹ (λ l. Kept d l) known.pop-v.ensures.rest (kept-take d (length d - 1) (omega)))
+
+-- `remove` swaps two of the values, which keeps them all, and then `pop_last` keeps all but one.
+pub sparse-impl-SparseSet-T-remove-returns-clause-unnamed-4 {𝓁} : sparse-impl-SparseSet-T-remove-returns-clause-unnamed-4-goal {𝓁}
+sparse-impl-SparseSet-T-remove-returns-clause-unnamed-4 generics known =
+  let d = known.args.self.old.dense in
+  let s = known.in-Some.field-0 in
+  let t = known.last.result in
+  let sw = known.swap-2.ensures.value in
+  let swapped : known.borrow-deref_mut-2.new ≡ set (set d s sw.1) t sw.0 = grind (with_elements, sw.4) in
+  let at_s : get_elem? d s ≡ Some sw.0 = grind (with_elements, sw.2) in
+  let at_t : get_elem? d t ≡ Some sw.1 = grind (with_elements, sw.3) in
+  let both : Kept d (set (set d s sw.1) t sw.0) =
+    kept-set-from d (set d s sw.1) t sw.0 s (kept-set-from d d s sw.1 t (kept-refl d) at_t) at_s in
+  subst⁻¹ (λ x. Kept d x.dense) known.end-self
+    (kept-trans d known.borrow-deref_mut-2.new known.borrow-pop_last.new.dense
+      (subst⁻¹ (λ l. Kept d l) swapped both) known.pop_last.ensures.kept)
