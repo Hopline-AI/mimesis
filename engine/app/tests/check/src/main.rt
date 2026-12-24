@@ -1,10 +1,10 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Reads an input map on stdin. Exits 0 after printing it back canonically, 1 after printing its diagnostics as JSON
-//! lines, and 3 on an IO error.
+//! Reads an input map, or a replay if the first line says so, on stdin. Exits 0 after printing it back canonically, 1
+//! after printing its diagnostics as JSON lines, and 3 on an IO error.
 
-use app::{read_map, Gesture, InputMap, KEYS};
+use app::{read_map, read_replay, write_replay, Gesture, InputMap, KEYS};
 use std::io::{self, Read, Write};
 use std::vec::Vec;
 
@@ -55,14 +55,26 @@ fn main() -> u8 {
     if io::stdin().read_to_end(&mut text).is_err() {
         return 3;
     }
-    let (out, code) = match read_map(text.as_slice()) {
-        Ok(map) => (canonical(&map), 0),
-        Err(diags) => {
-            let mut out = Vec::new();
-            for d in diags.iter() {
-                diag::write_json(d, &mut out);
+    let replay = text.len() >= 15 && &text[..15] == b"mimesis-replay ";
+    let (out, code) = if replay {
+        match read_replay(text.as_slice()) {
+            Ok(r) => (write_replay(&r), 0),
+            Err(d) => {
+                let mut out = Vec::new();
+                diag::write_json(&d, &mut out);
+                (out, 1)
             }
-            (out, 1)
+        }
+    } else {
+        match read_map(text.as_slice()) {
+            Ok(map) => (canonical(&map), 0),
+            Err(diags) => {
+                let mut out = Vec::new();
+                for d in diags.iter() {
+                    diag::write_json(d, &mut out);
+                }
+                (out, 1)
+            }
         }
     };
     if io::stdout().write_all(out.as_slice()).is_err() {

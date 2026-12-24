@@ -1,7 +1,7 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# The fixed-timestep Stepper, input and its mapping to actions, the Game trait and the headless run loop
+# The fixed-timestep Stepper, input and its mapping to actions, the Game trait, the headless run loop and text replays
 # (specs/0005-ecs-scene.md, "engine/app").
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
@@ -11,6 +11,7 @@ rattle_library(
     name = "app",
     visibility = ["//visibility:public"],
     deps = [
+        "//engine/components",
         "//engine/diag",
         "//engine/ecs",
         "//engine/fixed",
@@ -38,6 +39,27 @@ sh_test(
     data = ["//engine/app/tests/check:inputcheck"] + glob(["testdata/**"]),
 )
 
+# Every replay in testdata/good/ reads and is canonical, and every file in testdata/bad/ fails with the code its name
+# starts with.
+sh_test(
+    name = "replay_fixtures",
+    size = "small",
+    srcs = ["tests/replay_fixtures.sh"],
+    args = [
+        "$(rootpath //engine/app/tests/check:inputcheck)",
+        "$(rootpath testdata/good/digital.replay)",
+    ],
+    data = ["//engine/app/tests/check:inputcheck"] + glob(["testdata/**"]),
+)
+
+test_suite(
+    name = "replay_tests",
+    tests = [
+        ":replay_fixtures",
+        ":unit",
+    ],
+)
+
 test_suite(
     name = "input_tests",
     tests = [
@@ -50,6 +72,7 @@ test_suite(
     name = "tests",
     tests = [
         ":input_fixtures",
+        ":replay_fixtures",
         ":unit",
     ],
 )

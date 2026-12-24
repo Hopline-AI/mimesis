@@ -1,0 +1,14 @@
+mimesis-replay 1
+engine 7e9fe54bad176cfd2d16c7180d5735b35051d419 0x0000000000000000
+schema 0x8ec32495673ee5f1
+scene "engine/scene/testdata/good/example.scene" 0x91030db7ccf590cb
+data "engine/app/testdata/good/racer.actions" 0xf288d8396b4d6bc7
+data "tuning \"fast\".txt" 0x00000000000000ff
+seed 18446744073709551615
+ticks 75
+k 10 -
+k 20 U a127,255,0
+k 30 RS a-128,0,255
+h 60 0x0123456789abcdef
+k 15 - a-1,1,1
+h 75 0xfedcba9876543210

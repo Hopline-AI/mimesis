@@ -30,12 +30,18 @@ pub fn run_headless<G: Game, F: FnMut(u64, &World) + Drop + Unconditional>(
 ) {
     let mut i: u64 = 0;
     while i < ticks {
-        let actions = mapper.update(replay.next().unwrap_or(InputFrame::NONE));
-        game.step(world, &actions, &Frame { tick: world.tick, dt: DT });
-        world.tick = world.tick.saturating_add(1);
+        tick(game, world, mapper, replay.next().unwrap_or(InputFrame::NONE));
         on_tick(world.tick, world);
         i += 1;
     }
+}
+
+/// One tick: `f` through `mapper`, then `game`'s step, then the world's tick moves on.
+#[total]
+pub fn tick<G: Game>(game: &mut G, world: &mut World, mapper: &mut InputMapper, f: InputFrame) {
+    let actions = mapper.update(f);
+    game.step(world, &actions, &Frame { tick: world.tick, dt: DT });
+    world.tick = world.tick.saturating_add(1);
 }
 
 /// The world's state as one number (specs/0005-ecs-scene.md, "state_hash"), for replays' `h` lines and tests.

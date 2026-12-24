@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 123] = [
+pub static CODES: [Entry; 129] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -70,6 +70,12 @@ pub static CODES: [Entry; 123] = [
     Entry { code: *b"RND003", severity: Some(Severity::Error), meaning: "no free resource slot" },
     Entry { code: *b"RND010", severity: Some(Severity::Error), meaning: "ragged glyph rows in a font" },
     Entry { code: *b"RND011", severity: Some(Severity::Warning), meaning: "debug line limit reached" },
+    Entry { code: *b"RPL001", severity: Some(Severity::Error), meaning: "replay header is not mimesis-replay 1" },
+    Entry { code: *b"RPL002", severity: Some(Severity::Error), meaning: "replay syntax error" },
+    Entry { code: *b"RPL003", severity: Some(Severity::Error), meaning: "replay runs or hash lines don't fit its ticks" },
+    Entry { code: *b"RPL004", severity: Some(Severity::Error), meaning: "a file the replay pins has changed since it was recorded" },
+    Entry { code: *b"RPL005", severity: Some(Severity::Error), meaning: "replay from another schema" },
+    Entry { code: *b"RPL006", severity: Some(Severity::Warning), meaning: "replay recorded by another engine build" },
     Entry { code: *b"SCH001", severity: Some(Severity::Error), meaning: "a schema file doesn't start with the line mimesis-schema 1" },
     Entry { code: *b"SCH002", severity: Some(Severity::Error), meaning: "schema syntax error" },
     Entry { code: *b"SCH003", severity: Some(Severity::Error), meaning: "a schema name defined twice, or one the generated code uses" },

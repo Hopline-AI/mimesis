@@ -1,33 +1,719 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Playing back recorded input (specs/0005-ecs-scene.md, "Replay").
+//! Text replays (specs/0005-ecs-scene.md, "Replay"). A `Recorder` takes each tick's input frame and the world after
+//! it, and writes the frames as runs, with the state hash every 60 ticks and after the last. `read_replay` reads a
+//! replay back, its `Player` gives the frames back one per tick, and `verify` plays it through a game and reports the
+//! first `h` line whose hash differs. The `check_*` functions compare its header with this build and with the files
+//! it was recorded against.
 
-use crate::input::InputFrame;
+use crate::input::{column, text, words, InputFrame, InputMapper, DOWN, ESCAPE, LEFT, RETURN, RIGHT, SPACE, UP, Z};
+use crate::run::{state_hash, tick, Game};
+use components::SCHEMA_HASH;
+use diag::{Diagnostic, Severity};
+use fixed::Hasher;
+use std::string::String;
 use std::vec::Vec;
+use world::World;
+
+/// A replay has the state hash after every this many ticks, and after its last.
+pub const HASH_EVERY: u64 = 60;
+
+/// Each key's bit and its letter in a run, in the order of the bits.
+const LETTERS: [(u16, u8); 8] =
+    [(UP, b'U'), (DOWN, b'D'), (LEFT, b'L'), (RIGHT, b'R'), (SPACE, b'S'), (Z, b'Z'), (RETURN, b'N'), (ESCAPE, b'Q')];
+
+/// A file that a replay was recorded against: its path and the FNV-1a 64 of its bytes.
+#[derive(Drop)]
+pub struct Pin {
+    pub path: Vec<u8>,
+    pub hash: u64,
+}
+
+/// A replay's header.
+#[derive(Drop)]
+pub struct Meta {
+    /// The git commit of the build that recorded it, as 40 lower-case hex digits.
+    pub commit: Vec<u8>,
+    /// The FNV-1a 64 of that build's stripped image.
+    pub image: u64,
+    pub schema: u64,
+    pub scene: Pin,
+    /// The track, tuning and input-map files.
+    pub data: Vec<Pin>,
+    /// The seed of the world's RNG at the first tick.
+    pub seed: u64,
+    /// How many ticks the runs add up to.
+    pub ticks: u64,
+}
+
+/// Ticks in a row with the same input, at least one, and the state hash after the last if an `h` line follows.
+#[derive(Clone, Copy)]
+struct Run {
+    ticks: u64,
+    frame: InputFrame,
+    after: Option<u64>,
+}
 
 /// Gives recorded frames back, one per tick, in order.
 #[derive(Drop)]
 pub struct Player {
-    frames: Vec<InputFrame>,
+    runs: Vec<Run>,
+    /// The run being played, and how many of its ticks have been given.
     at: usize,
+    given: u64,
 }
 
 impl Player {
     /// A player of `frames`, from the first.
     #[total]
     pub fn from_frames(frames: Vec<InputFrame>) -> Player {
-        Player { frames, at: 0 }
+        let mut runs = Vec::new();
+        for f in frames.iter() {
+            runs.push(Run { ticks: 1, frame: *f, after: None });
+        }
+        Player { runs, at: 0, given: 0 }
     }
 
     /// The next frame, or `None` once every frame has been given.
     #[total]
     pub fn next(&mut self) -> Option<InputFrame> {
-        if self.at >= self.frames.len() {
+        if self.at >= self.runs.len() {
             return None;
         }
-        let f = self.frames[self.at];
-        self.at += 1;
-        Some(f)
+        let run = self.runs[self.at];
+        self.given = self.given.saturating_add(1);
+        if self.given >= run.ticks {
+            self.at = self.at.saturating_add(1);
+            self.given = 0;
+        }
+        Some(run.frame)
     }
+}
+
+/// A replay: its header, and its frames with the `h` lines among them.
+#[derive(Drop)]
+pub struct Replay {
+    pub meta: Meta,
+    pub player: Player,
+}
+
+impl Replay {
+    /// Each `h` line's tick and the state hash after it, in order.
+    #[total]
+    pub fn hashes(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut t: u64 = 0;
+        for run in self.player.runs.iter() {
+            t = t.saturating_add(run.ticks);
+            if let Some(h) = run.after {
+                out.push((t, h));
+            }
+        }
+        out
+    }
+}
+
+/// Records a replay as a game runs: `push` after each tick, then `finish`.
+#[derive(Drop)]
+pub struct Recorder {
+    replay: Replay,
+    /// The run not yet written: its frame and its ticks so far.
+    frame: InputFrame,
+    run: u64,
+}
+
+impl Recorder {
+    /// A recorder of a run from `meta`'s scene, files and seed. It counts `ticks` itself.
+    #[total]
+    pub fn new(meta: Meta) -> Recorder {
+        let mut meta = meta;
+        meta.ticks = 0;
+        let player = Player { runs: Vec::new(), at: 0, given: 0 };
+        Recorder { replay: Replay { meta, player }, frame: InputFrame::NONE, run: 0 }
+    }
+
+    /// One tick: the frame it was stepped with, and the world after it. The reserved key bits past Escape aren't
+    /// recorded: no key sets them.
+    #[total]
+    pub fn push(&mut self, f: InputFrame, after: &World) {
+        let keys = f.keys % 256;
+        let was = self.frame;
+        let same = keys == was.keys && f.steer == was.steer && f.throttle == was.throttle && f.brake == was.brake;
+        if self.run > 0 && !same {
+            self.flush(None);
+        }
+        self.frame = InputFrame { keys, steer: f.steer, throttle: f.throttle, brake: f.brake };
+        self.run = self.run.saturating_add(1);
+        let t = self.replay.meta.ticks.saturating_add(1);
+        self.replay.meta.ticks = t;
+        if t % HASH_EVERY == 0 {
+            self.flush(Some(state_hash(after)));
+        }
+    }
+
+    /// The replay's text, given the world after the last tick.
+    #[total]
+    pub fn finish(self, after: &World) -> Vec<u8> {
+        let mut me = self;
+        if me.run > 0 {
+            me.flush(Some(state_hash(after)));
+        }
+        write_replay(&me.replay)
+    }
+
+    /// Ends the run, with the state hash after it if an `h` line follows.
+    #[total]
+    fn flush(&mut self, after: Option<u64>) {
+        if self.run > 0 {
+            self.replay.player.runs.push(Run { ticks: self.run, frame: self.frame, after });
+            self.run = 0;
+        }
+    }
+}
+
+/// A replay as text: its header, then its runs from the first, each with its `h` line after it if it has one.
+#[total]
+pub fn write_replay(r: &Replay) -> Vec<u8> {
+    let m = &r.meta;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"mimesis-replay 1\nengine ");
+    out.extend_from_slice(m.commit.as_slice());
+    out.push(b' ');
+    write_hex(&mut out, m.image);
+    out.extend_from_slice(b"\nschema ");
+    write_hex(&mut out, m.schema);
+    out.extend_from_slice(b"\nscene ");
+    write_pin(&mut out, &m.scene);
+    for p in m.data.iter() {
+        out.extend_from_slice(b"\ndata ");
+        write_pin(&mut out, p);
+    }
+    out.extend_from_slice(b"\nseed ");
+    out.extend_from_slice(m.seed.to_string().as_bytes());
+    out.extend_from_slice(b"\nticks ");
+    out.extend_from_slice(m.ticks.to_string().as_bytes());
+    out.push(b'\n');
+    let mut t: u64 = 0;
+    for run in r.player.runs.iter() {
+        write_run(&mut out, run);
+        t = t.saturating_add(run.ticks);
+        if let Some(h) = run.after {
+            write_hash(&mut out, (t, h));
+        }
+    }
+    out
+}
+
+/// `k <ticks> <keys>`, and the axes as `a<steer>,<throttle>,<brake>` unless all three are 0.
+#[total]
+fn write_run(out: &mut Vec<u8>, run: &Run) {
+    let f = run.frame;
+    out.extend_from_slice(b"k ");
+    out.extend_from_slice(run.ticks.to_string().as_bytes());
+    out.push(b' ');
+    if f.keys % 256 == 0 {
+        out.push(b'-');
+    }
+    for &(bit, letter) in LETTERS.iter() {
+        if f.keys & bit != 0 {
+            out.push(letter);
+        }
+    }
+    if f.steer != 0 || f.throttle != 0 || f.brake != 0 {
+        out.extend_from_slice(b" a");
+        out.extend_from_slice((f.steer as i64).to_string().as_bytes());
+        out.push(b',');
+        out.extend_from_slice((f.throttle as u64).to_string().as_bytes());
+        out.push(b',');
+        out.extend_from_slice((f.brake as u64).to_string().as_bytes());
+    }
+    out.push(b'\n');
+}
+
+/// `h <tick> <hash>`.
+#[total]
+fn write_hash(out: &mut Vec<u8>, h: (u64, u64)) {
+    out.extend_from_slice(b"h ");
+    out.extend_from_slice(h.0.to_string().as_bytes());
+    out.push(b' ');
+    write_hex(out, h.1);
+    out.push(b'\n');
+}
+
+/// A path in quotes, escaped as a scene's strings are, then its hash.
+#[total]
+fn write_pin(out: &mut Vec<u8>, p: &Pin) {
+    out.push(b'"');
+    for &c in p.path.iter() {
+        if c == b'"' || c == b'\\' {
+            out.push(b'\\');
+            out.push(c);
+        } else if c == b'\n' {
+            out.extend_from_slice(b"\\n");
+        } else {
+            out.push(c);
+        }
+    }
+    out.extend_from_slice(b"\" ");
+    write_hex(out, p.hash);
+}
+
+/// `0x` and 16 lower-case hex digits.
+#[total]
+fn write_hex(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(b"0x");
+    for i in 0..16u32 {
+        let d = ((v >> (60 - 4 * i)) % 16) as u8;
+        out.push(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Code {
+    /// RPL001
+    Header,
+    /// RPL002
+    Syntax,
+    /// RPL003
+    Count,
+    /// RPL004
+    Data,
+    /// RPL005
+    Schema,
+    /// RPL006
+    Engine,
+}
+
+fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: &str) -> Diagnostic {
+    let severity = match code {
+        Code::Engine => Severity::Warning,
+        _ => Severity::Error,
+    };
+    let code = match code {
+        Code::Header => *b"RPL001",
+        Code::Syntax => *b"RPL002",
+        Code::Count => *b"RPL003",
+        Code::Data => *b"RPL004",
+        Code::Schema => *b"RPL005",
+        Code::Engine => *b"RPL006",
+    };
+    Diagnostic { code, severity, file: String::new(), line, col, message, fix: String::from(fix), edits: Vec::new() }
+}
+
+const ORDER: &str = "after `mimesis-replay 1`, a replay's header is the lines `engine`, `schema`, `scene`, any `data`, \
+                     `seed` and `ticks`, in that order";
+const RUN: &str = "write a run as `k <ticks> <keys>`, with `-` for no keys or letters from `UDLRSZNQ`, and \
+                   `a<steer>,<throttle>,<brake>` after it if an axis moves";
+const HASH: &str = "write a hash as `0x` and 1 to 16 hex digits";
+
+/// A syntax error at word `w` of line `n`: it is not `what`.
+fn not_a(n: u32, w: (usize, &[u8]), what: &[u8], fix: &str) -> Diagnostic {
+    diagnostic(Code::Syntax, n, column(w.0), text(&[b"`", w.1, b"` is not ", what]), fix)
+}
+
+/// A syntax error on line `n`, of words `ws`: it is not `form`.
+fn expected(line: &[u8], ws: &[(usize, &[u8])], form: &str, n: u32, fix: &str) -> Diagnostic {
+    let at = if ws.len() > 0 { ws[0].0 } else { 0 };
+    diagnostic(Code::Syntax, n, column(at), text(&[b"expected `", form.as_bytes(), b"`, found `", line, b"`"]), fix)
+}
+
+/// Decimal digits, if they fit a `u64`.
+#[total]
+fn uint(w: &[u8]) -> Option<u64> {
+    if w.len() == 0 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &c in w.iter() {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        let d = (c - b'0') as u64;
+        if v > (18446744073709551615 - d) / 10 {
+            return None;
+        }
+        v = v * 10 + d;
+    }
+    Some(v)
+}
+
+/// `0x` and 1 to 16 hex digits, in either case.
+#[total]
+fn hex(w: &[u8]) -> Option<u64> {
+    if w.len() < 3 || w.len() > 18 || w[0] != b'0' || w[1] != b'x' {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &c in w[2..].iter() {
+        let d = if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else if c >= b'A' && c <= b'F' {
+            c - b'A' + 10
+        } else {
+            return None;
+        };
+        // At most 16 digits, so nothing wraps.
+        v = v.wrapping_mul(16).wrapping_add(d as u64);
+    }
+    Some(v)
+}
+
+/// A git commit: 40 lower-case hex digits.
+#[total]
+fn is_commit(w: &[u8]) -> bool {
+    if w.len() != 40 {
+        return false;
+    }
+    for &c in w.iter() {
+        if !((c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A run's keys: `-` for none, else letters from `UDLRSZNQ`, in any order.
+#[total]
+fn keyset(w: &[u8]) -> Option<u16> {
+    if w == b"-" {
+        return Some(0);
+    }
+    let mut keys: u16 = 0;
+    for &c in w.iter() {
+        let mut found = false;
+        for &(bit, letter) in LETTERS.iter() {
+            if c == letter {
+                keys = keys | bit;
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(keys)
+}
+
+/// `a<steer>,<throttle>,<brake>`: steer in -128..127, throttle and brake in 0..255.
+#[total]
+fn analog(w: &[u8]) -> Option<(i8, u8, u8)> {
+    if w.len() < 6 || w[0] != b'a' {
+        return None;
+    }
+    // Each field's value, which stops growing past 1000 so that it can't overflow.
+    let mut s: u64 = 0;
+    let mut t: u64 = 0;
+    let mut b: u64 = 0;
+    let mut field: u32 = 0;
+    let mut digit = false;
+    let mut neg = false;
+    for &c in w[1..].iter() {
+        if c == b',' {
+            if !digit || field >= 2 {
+                return None;
+            }
+            field += 1;
+            digit = false;
+        } else if c == b'-' && field == 0 && !digit && !neg {
+            neg = true;
+        } else if c >= b'0' && c <= b'9' {
+            let d = (c - b'0') as u64;
+            if field == 0 {
+                s = if s < 1000 { s * 10 + d } else { s };
+            } else if field == 1 {
+                t = if t < 1000 { t * 10 + d } else { t };
+            } else {
+                b = if b < 1000 { b * 10 + d } else { b };
+            }
+            digit = true;
+        } else {
+            return None;
+        }
+    }
+    let most: u64 = if neg { 128 } else { 127 };
+    if field != 2 || !digit || s > most || t > 255 || b > 255 {
+        return None;
+    }
+    let steer = if neg { (0 - s as i64) as i8 } else { s as i8 };
+    Some((steer, t as u8, b as u8))
+}
+
+/// The `"`-quoted string that starts at `i`, with the escapes `\"`, `\\` and `\n` and at most 255 bytes, and the
+/// rest of the line after it; or where it goes wrong.
+fn quoted(line: &[u8], i: usize) -> Result<(Vec<u8>, &[u8]), usize> {
+    if i >= line.len() || line[i] != b'"' {
+        return Err(i);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut j = i + 1;
+    while j < line.len() {
+        let c = line[j];
+        if c == b'"' {
+            return Ok((out, &line[j + 1..]));
+        }
+        if out.len() >= 255 {
+            return Err(j);
+        }
+        if c == b'\\' {
+            let e = if j + 1 < line.len() { line[j + 1] } else { 0 };
+            if e == b'"' || e == b'\\' {
+                out.push(e);
+            } else if e == b'n' {
+                out.push(b'\n');
+            } else {
+                return Err(j);
+            }
+            j += 2;
+        } else {
+            out.push(c);
+            j += 1;
+        }
+    }
+    Err(i)
+}
+
+/// `<keyword> "<path>" <hash>`, the `scene` and `data` lines.
+fn pin(line: &[u8], ws: &[(usize, &[u8])], form: &str, n: u32) -> Result<Pin, Diagnostic> {
+    if ws.len() < 3 {
+        return Err(expected(line, ws, form, n, ORDER));
+    }
+    let (path, rest) = match quoted(line, ws[1].0) {
+        Ok(v) => v,
+        Err(at) => {
+            let message = String::from("expected a path in double quotes, of at most 255 bytes");
+            let fix = "quote the path, and escape only `\"` as `\\\"`, `\\` as `\\\\` and a line break as `\\n`";
+            return Err(diagnostic(Code::Syntax, n, column(at), message, fix));
+        }
+    };
+    let tail = words(rest);
+    if tail.len() != 1 {
+        return Err(expected(line, ws, form, n, ORDER));
+    }
+    let Some(hash) = hex(tail[0].1) else {
+        let at = line.len().saturating_sub(rest.len()).saturating_add(tail[0].0);
+        return Err(not_a(n, (at, tail[0].1), b"a hash", HASH));
+    };
+    Ok(Pin { path, hash })
+}
+
+/// Reads a replay, or gives the first thing wrong with it.
+pub fn read_replay(source: &[u8]) -> Result<Replay, Diagnostic> {
+    let scene = Pin { path: Vec::new(), hash: 0 };
+    let meta = Meta { commit: Vec::new(), image: 0, schema: 0, scene, data: Vec::new(), seed: 0, ticks: 0 };
+    let player = Player { runs: Vec::new(), at: 0, given: 0 };
+    let mut r = Replay { meta, player };
+    // The line read next: 0 the first, then `engine`, `schema`, `scene`, `data` or `seed`, `ticks` and the body.
+    let mut stage: u32 = 0;
+    let mut ticks_line: u32 = 0;
+    let mut sum: u64 = 0;
+    let mut n: u32 = 0;
+    let mut start: usize = 0;
+    while start < source.len() {
+        let mut end = start;
+        while end < source.len() && source[end] != b'\n' {
+            end += 1;
+        }
+        let stop = if end > start && source[end - 1] == b'\r' { end - 1 } else { end };
+        let line = &source[start..stop];
+        n = n.saturating_add(1);
+        start = end + 1;
+        if stage == 0 {
+            if line != b"mimesis-replay 1" {
+                let message = text(&[b"expected `mimesis-replay 1`, found `", line, b"`"]);
+                return Err(diagnostic(Code::Header, n, 1, message, "start the file with the line `mimesis-replay 1`"));
+            }
+            stage = 1;
+            continue;
+        }
+        let ws = words(line);
+        if ws.len() == 0 || (ws[0].1.len() > 0 && ws[0].1[0] == b'#') {
+            continue;
+        }
+        if stage == 1 {
+            if ws.len() != 3 || ws[0].1 != b"engine" {
+                return Err(expected(line, &ws, "engine <commit> <image hash>", n, ORDER));
+            }
+            if !is_commit(ws[1].1) {
+                return Err(not_a(n, ws[1], b"a git commit: 40 lower-case hex digits", ORDER));
+            }
+            let Some(image) = hex(ws[2].1) else { return Err(not_a(n, ws[2], b"a hash", HASH)) };
+            r.meta.commit.extend_from_slice(ws[1].1);
+            r.meta.image = image;
+            stage = 2;
+        } else if stage == 2 {
+            if ws.len() != 2 || ws[0].1 != b"schema" {
+                return Err(expected(line, &ws, "schema <hash>", n, ORDER));
+            }
+            let Some(schema) = hex(ws[1].1) else { return Err(not_a(n, ws[1], b"a hash", HASH)) };
+            r.meta.schema = schema;
+            stage = 3;
+        } else if stage == 3 {
+            if ws[0].1 != b"scene" {
+                return Err(expected(line, &ws, "scene \"<path>\" <hash>", n, ORDER));
+            }
+            r.meta.scene = pin(line, &ws, "scene \"<path>\" <hash>", n)?;
+            stage = 4;
+        } else if stage == 4 && ws[0].1 == b"data" {
+            let p = pin(line, &ws, "data \"<path>\" <hash>", n)?;
+            r.meta.data.push(p);
+        } else if stage == 4 {
+            if ws.len() != 2 || ws[0].1 != b"seed" {
+                return Err(expected(line, &ws, "seed <seed>", n, ORDER));
+            }
+            let Some(seed) = uint(ws[1].1) else { return Err(not_a(n, ws[1], b"a seed", ORDER)) };
+            r.meta.seed = seed;
+            stage = 5;
+        } else if stage == 5 {
+            if ws.len() != 2 || ws[0].1 != b"ticks" {
+                return Err(expected(line, &ws, "ticks <ticks>", n, ORDER));
+            }
+            let Some(ticks) = uint(ws[1].1) else { return Err(not_a(n, ws[1], b"a number of ticks", ORDER)) };
+            r.meta.ticks = ticks;
+            ticks_line = n;
+            stage = 6;
+        } else if ws[0].1 == b"k" {
+            if ws.len() != 3 && ws.len() != 4 {
+                return Err(expected(line, &ws, "k <ticks> <keys>", n, RUN));
+            }
+            let count = uint(ws[1].1).unwrap_or(0);
+            if count == 0 {
+                return Err(not_a(n, ws[1], b"a number of ticks, 1 or more", RUN));
+            }
+            let Some(keys) = keyset(ws[2].1) else { return Err(not_a(n, ws[2], b"a set of keys", RUN)) };
+            let mut f = InputFrame { keys, steer: 0, throttle: 0, brake: 0 };
+            if ws.len() == 4 {
+                let Some((steer, throttle, brake)) = analog(ws[3].1) else {
+                    return Err(not_a(n, ws[3], b"axes: steer from -128 to 127, throttle and brake from 0 to 255", RUN));
+                };
+                f = InputFrame { keys, steer, throttle, brake };
+            }
+            if count > r.meta.ticks || sum > r.meta.ticks - count {
+                let message = text(&[b"the runs pass the replay's `ticks` at `", line, b"`"]);
+                return Err(diagnostic(Code::Count, n, column(ws[1].0), message, "make the runs add up to `ticks`"));
+            }
+            sum += count;
+            r.player.runs.push(Run { ticks: count, frame: f, after: None });
+        } else if ws[0].1 == b"h" {
+            if ws.len() != 3 {
+                return Err(expected(line, &ws, "h <tick> <hash>", n, RUN));
+            }
+            let Some(t) = uint(ws[1].1) else { return Err(not_a(n, ws[1], b"a tick", RUN)) };
+            let Some(h) = hex(ws[2].1) else { return Err(not_a(n, ws[2], b"a hash", HASH)) };
+            let k = r.player.runs.len();
+            if k == 0 || r.player.runs[k - 1].after.is_some() || t != sum {
+                let message = text(&[b"`h ", ws[1].1, b"` does not follow the run that ends at tick ", ws[1].1]);
+                let fix = "put each `h` line right after the run whose last tick it gives, one per run";
+                return Err(diagnostic(Code::Count, n, column(ws[1].0), message, fix));
+            }
+            r.player.runs[k - 1].after = Some(h);
+        } else {
+            let message = text(&[b"expected a run (`k`) or a hash (`h`), found `", line, b"`"]);
+            return Err(diagnostic(Code::Syntax, n, column(ws[0].0), message, RUN));
+        }
+    }
+    if stage == 0 {
+        let message = String::from("expected `mimesis-replay 1`, found an empty file");
+        return Err(diagnostic(Code::Header, 1, 1, message, "start the file with the line `mimesis-replay 1`"));
+    }
+    if stage < 6 {
+        let next: &[u8] = match stage {
+            1 => b"engine",
+            2 => b"schema",
+            3 => b"scene",
+            4 => b"seed",
+            _ => b"ticks",
+        };
+        let message = text(&[b"the replay ends before its `", next, b"` line"]);
+        return Err(diagnostic(Code::Syntax, n.saturating_add(1), 1, message, ORDER));
+    }
+    if sum != r.meta.ticks {
+        let message = text(&[b"the runs add up to ", sum.to_string().as_bytes(), b" ticks, and `ticks` says ",
+            r.meta.ticks.to_string().as_bytes()]);
+        return Err(diagnostic(Code::Count, ticks_line, 1, message, "make the runs add up to `ticks`"));
+    }
+    Ok(r)
+}
+
+/// The first `h` line whose state hash differs, if any: its tick, its hash and the world's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub first_mismatch: Option<(u64, u64, u64)>,
+}
+
+/// Plays `replay` through `game` from `world`, which the caller has loaded from the replay's scene and seed, and
+/// compares the state hash after each `h` line's tick. It stops at the first that differs.
+#[total]
+pub fn verify<G: Game>(replay: &Replay, game: &mut G, world: &mut World, mapper: &mut InputMapper) -> VerifyReport {
+    let mut t: u64 = 0;
+    for run in replay.player.runs.iter() {
+        for _ in 0..run.ticks {
+            tick(game, world, mapper, run.frame);
+        }
+        t = t.saturating_add(run.ticks);
+        if let Some(expected) = run.after {
+            let actual = state_hash(world);
+            if actual != expected {
+                return VerifyReport { first_mismatch: Some((t, expected, actual)) };
+            }
+        }
+    }
+    VerifyReport { first_mismatch: None }
+}
+
+/// The FNV-1a 64 of a file's bytes, as a replay pins it.
+#[total]
+pub fn file_hash(bytes: &[u8]) -> u64 {
+    let mut h = Hasher::new();
+    h.write_bytes(bytes);
+    h.finish()
+}
+
+/// `0x` and the hash's 16 digits.
+pub(crate) fn hex_text(v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_hex(&mut out, v);
+    out
+}
+
+/// RPL004 unless `bytes`, the file that `pin` names, are the bytes that the replay was recorded against.
+pub fn check_file(pin: &Pin, bytes: &[u8]) -> Option<Diagnostic> {
+    let actual = file_hash(bytes);
+    if actual == pin.hash {
+        return None;
+    }
+    let (now, was) = (hex_text(actual), hex_text(pin.hash));
+    let message = text(&[b"`", pin.path.as_slice(), b"` has changed since the replay was recorded: its hash is ", &now,
+        b", not ", &was]);
+    let fix = "play the replay against the files it was recorded with, or record it again";
+    Some(diagnostic(Code::Data, 0, 0, message, fix))
+}
+
+/// RPL005 unless the replay was recorded with this build's schema.
+pub fn check_schema(meta: &Meta) -> Option<Diagnostic> {
+    if meta.schema == SCHEMA_HASH {
+        return None;
+    }
+    let (was, now) = (hex_text(meta.schema), hex_text(SCHEMA_HASH));
+    let message = text(&[b"the replay was recorded with schema ", &was, b", and this build's is ", &now]);
+    let fix = "play the replay with a build of the schema it was recorded with, or record it again";
+    Some(diagnostic(Code::Schema, 0, 0, message, fix))
+}
+
+/// RPL006, a warning, unless the build of git commit `commit` and image hash `image` recorded the replay. The replay
+/// still plays, but a hash that differs may be the build's doing rather than the game's.
+pub fn check_engine(meta: &Meta, commit: &[u8], image: u64) -> Option<Diagnostic> {
+    if meta.commit.as_slice() == commit && meta.image == image {
+        return None;
+    }
+    let (was, now) = (hex_text(meta.image), hex_text(image));
+    let message = text(&[b"the replay was recorded by commit ", meta.commit.as_slice(), b" (image ", &was,
+        b"), and this build is commit ", commit, b" (image ", &now, b")"]);
+    let fix = text(&[b"verify the replay with a build of commit ", meta.commit.as_slice(),
+        b": with another build, a hash that differs may be the build's doing"]);
+    let mut d = diagnostic(Code::Engine, 0, 0, message, "");
+    d.fix = fix;
+    Some(d)
 }

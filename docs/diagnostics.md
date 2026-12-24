@@ -69,6 +69,12 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="rnd003"></a>RND003 | error | no free resource slot |
 | <a id="rnd010"></a>RND010 | error | ragged glyph rows in a font |
 | <a id="rnd011"></a>RND011 | warning | debug line limit reached |
+| <a id="rpl001"></a>RPL001 | error | replay header is not mimesis-replay 1 |
+| <a id="rpl002"></a>RPL002 | error | replay syntax error |
+| <a id="rpl003"></a>RPL003 | error | replay runs or hash lines don't fit its ticks |
+| <a id="rpl004"></a>RPL004 | error | a file the replay pins has changed since it was recorded |
+| <a id="rpl005"></a>RPL005 | error | replay from another schema |
+| <a id="rpl006"></a>RPL006 | warning | replay recorded by another engine build |
 | <a id="sch001"></a>SCH001 | error | a schema file doesn't start with the line mimesis-schema 1 |
 | <a id="sch002"></a>SCH002 | error | schema syntax error |
 | <a id="sch003"></a>SCH003 | error | a schema name defined twice, or one the generated code uses |
