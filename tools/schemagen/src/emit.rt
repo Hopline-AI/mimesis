@@ -20,9 +20,13 @@ const IMPORTS: [(&str, &[&str]); 4] = [
     ("fixed_geom", &["Quat"]),
 ];
 
-/// Both generated files, as (repo-relative path, text).
-pub fn emit(schema: &Schema, list: &str) -> [(&'static str, String); 2] {
-    [(TYPES, types(schema, list)), (SPECS, specs(schema, list))]
+/// The generated files, as (repo-relative path, text).
+pub fn emit(schema: &Schema, list: &str) -> [(&'static str, String); 3] {
+    [
+        (TYPES, types(schema, list)),
+        (SPECS, specs(schema, list)),
+        (crate::json::PATH, crate::json::json(schema, list, &hex(schema.hash))),
+    ]
 }
 
 fn header(comment: &str, list: &str, hash: u64) -> String {
