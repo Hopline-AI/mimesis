@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 74] = [
+pub static CODES: [Entry; 85] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -50,6 +50,17 @@ pub static CODES: [Entry; 74] = [
     Entry { code: *b"RND003", severity: Some(Severity::Error), meaning: "no free resource slot" },
     Entry { code: *b"RND010", severity: Some(Severity::Error), meaning: "ragged glyph rows in a font" },
     Entry { code: *b"RND011", severity: Some(Severity::Warning), meaning: "debug line limit reached" },
+    Entry { code: *b"SCH001", severity: Some(Severity::Error), meaning: "a schema file doesn't start with the line mimesis-schema 1" },
+    Entry { code: *b"SCH002", severity: Some(Severity::Error), meaning: "schema syntax error" },
+    Entry { code: *b"SCH003", severity: Some(Severity::Error), meaning: "a schema name defined twice, or one the generated code uses" },
+    Entry { code: *b"SCH004", severity: Some(Severity::Error), meaning: "a component, resource or event id used twice or retired" },
+    Entry { code: *b"SCH005", severity: Some(Severity::Error), meaning: "unknown schema type or enum" },
+    Entry { code: *b"SCH006", severity: Some(Severity::Error), meaning: "a range the field's type doesn't allow" },
+    Entry { code: *b"SCH007", severity: Some(Severity::Error), meaning: "a default that isn't the field's type or is outside its range" },
+    Entry { code: *b"SCH008", severity: Some(Severity::Error), meaning: "an option the kind doesn't take, such as derived on a resource" },
+    Entry { code: *b"SCH009", severity: Some(Severity::Error), meaning: "a schema file or list that can't be read" },
+    Entry { code: *b"SCH010", severity: Some(Severity::Error), meaning: "a schema number out of bounds: an id, a cap, an array length or an enum value" },
+    Entry { code: *b"SCH011", severity: Some(Severity::Error), meaning: "a generated file out of date with the schema" },
     Entry { code: *b"SCN001", severity: Some(Severity::Error), meaning: "scene syntax error" },
     Entry { code: *b"SCN002", severity: Some(Severity::Error), meaning: "entity name given twice" },
     Entry { code: *b"SCN003", severity: Some(Severity::Error), meaning: "parent not an entity above" },

@@ -1,0 +1,4 @@
+mimesis-schema 1
+component A 1
+  x fx
+  x u8

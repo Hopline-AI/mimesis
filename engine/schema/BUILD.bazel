@@ -1,0 +1,10 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The schema files that tools/schemagen reads, and the list that orders them (specs/0009-assets-schema.md).
+
+filegroup(
+    name = "schema",
+    srcs = ["schema.list"] + glob(["*.txt"]),
+    visibility = ["//visibility:public"],
+)

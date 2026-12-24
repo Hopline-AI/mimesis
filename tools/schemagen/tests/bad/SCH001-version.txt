@@ -1,0 +1,2 @@
+mimesis-schema 2
+component A 1

@@ -1,0 +1,3 @@
+mimesis-schema 1
+event Hit 1
+  x fx

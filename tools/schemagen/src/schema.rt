@@ -1,0 +1,896 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Schema files (specs/0009-assets-schema.md): their syntax line by line, then what the lines mean once every file
+//! is read, then the schema hash.
+
+/// One `SCH` code of engine/diag/codes.txt each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    Header,
+    Syntax,
+    Duplicate,
+    Id,
+    Unknown,
+    Range,
+    Default,
+    Option,
+    Read,
+    Bounds,
+    Stale,
+}
+
+/// What is wrong, where, and how to fix it.
+pub struct Problem {
+    pub code: Code,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub message: String,
+    pub fix: String,
+}
+
+impl Problem {
+    /// The problem as engine/diag reports it.
+    pub fn diagnostic(self) -> diag::Diagnostic {
+        let code = match self.code {
+            Code::Header => *b"SCH001",
+            Code::Syntax => *b"SCH002",
+            Code::Duplicate => *b"SCH003",
+            Code::Id => *b"SCH004",
+            Code::Unknown => *b"SCH005",
+            Code::Range => *b"SCH006",
+            Code::Default => *b"SCH007",
+            Code::Option => *b"SCH008",
+            Code::Read => *b"SCH009",
+            Code::Bounds => *b"SCH010",
+            Code::Stale => *b"SCH011",
+        };
+        let (file, line, col, message, fix) = (self.file, self.line, self.col, self.message, self.fix);
+        diag::Diagnostic { code, severity: diag::Severity::Error, file, line, col, message, fix, edits: Vec::new() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Component,
+    Resource,
+    Event,
+}
+
+impl Kind {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Component => "component",
+            Kind::Resource => "resource",
+            Kind::Event => "event",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Elem {
+    Fx,
+    U8,
+    U16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ty {
+    Fx,
+    Fxw,
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+    U64,
+    Bool,
+    Angle,
+    Vec2,
+    Vec3,
+    Quat,
+    Entity,
+    Asset,
+    Str32,
+    Rng,
+    /// An index into `Schema::enums`.
+    Enum(usize),
+    Array(Elem, usize),
+}
+
+/// `world` on a vector, or bounds on each raw value: the value's own, or each component's for a vector or a quat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    World,
+    Bounds(i128, i128),
+}
+
+/// A `default=`, in raw units: `Fx::raw`, `Angle::bam` and so on.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Value {
+    Num(i128),
+    Bool(bool),
+    Tuple(Vec<i128>),
+    Variant(usize),
+    Text(Vec<u8>),
+}
+
+pub struct Field {
+    pub name: String,
+    pub ty: Ty,
+    pub range: Option<Range>,
+    pub default: Option<Value>,
+}
+
+pub struct Def {
+    pub kind: Kind,
+    pub name: String,
+    pub id: u32,
+    pub derived: bool,
+    pub cap: Option<u32>,
+    pub fields: Vec<Field>,
+}
+
+pub struct EnumDef {
+    pub name: String,
+    pub wide: bool,
+    pub variants: Vec<(String, u32)>,
+}
+
+pub struct Schema {
+    pub enums: Vec<EnumDef>,
+    pub defs: Vec<Def>,
+    pub hash: u64,
+}
+
+/// Half the world's width, 16,384 m, in `Fx` raw units: `range=world`.
+const WORLD: i128 = 1 << 30;
+/// One, in `Fx` raw units.
+const ONE: i128 = 65536;
+
+/// Names the generated code imports or that Rattle's prelude holds, so a schema can't define them.
+const RESERVED: [&str; 22] = [
+    "AssetRef", "Angle", "Box", "Default", "Entity", "Err", "Fx", "Fxw", "None", "Ok", "Option", "Quat", "Result",
+    "Rng", "Self", "Some", "Str32", "String", "Vec", "Vec2", "Vec3", "Vec4",
+];
+
+/// Words that can't name a field in Rattle or in the AnTT predicates.
+const KEYWORDS: [&str; 62] = [
+    "abbrev", "abstract", "always", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "data", "decreases", "do", "dyn", "elim", "else", "ensures", "enum", "extern", "false", "final", "fn", "for",
+    "from", "gen", "ghost", "if", "impl", "in", "invariant", "let", "loop", "macro", "match", "mod", "move", "mut",
+    "open", "override", "priv", "pub", "record", "ref", "requires", "return", "ruleset", "self", "static",
+    "struct", "super", "trait", "true", "try", "type", "typeof", "unfoldable", "unsafe", "use", "where", "while",
+];
+
+/// Where a token is: its file's index in the list, its line, and its 1-based column.
+#[derive(Clone, Copy)]
+struct At {
+    file: usize,
+    line: u32,
+    col: u32,
+}
+
+enum Head {
+    Enum { wide: bool },
+    Def { kind: Kind, id: u32, derived: bool, cap: Option<u32> },
+}
+
+struct RawField {
+    name: String,
+    ty: String,
+    range: Option<(String, u32)>,
+    default: Option<(String, u32)>,
+    at: At,
+    ty_col: u32,
+}
+
+struct Block {
+    name: String,
+    head: Head,
+    at: At,
+    variants: Vec<(String, u32, At)>,
+    fields: Vec<RawField>,
+}
+
+struct Retired {
+    kind: Kind,
+    id: u32,
+    at: At,
+}
+
+/// What the next indented line belongs to.
+#[derive(Clone, Copy)]
+enum Open {
+    Nothing,
+    Block(usize),
+    /// A block whose first line was wrong: its items are skipped, since they would only repeat the error.
+    Broken,
+}
+
+struct Problems<'a> {
+    files: &'a [String],
+    list: Vec<Problem>,
+}
+
+impl<'a> Problems<'a> {
+    fn add(&mut self, code: Code, at: At, message: String, fix: &str) {
+        self.list.push(Problem {
+            code,
+            file: self.files[at.file].clone(),
+            line: at.line,
+            col: at.col,
+            message,
+            fix: fix.to_string(),
+        });
+    }
+}
+
+/// Reads schema files one at a time, in list order.
+pub struct Parser<'a> {
+    problems: Problems<'a>,
+    blocks: Vec<Block>,
+    retired: Vec<Retired>,
+    /// The hashed text: every line but comments and blank ones, with spaces collapsed.
+    hashed: Vec<u8>,
+}
+
+/// The words of a line, split at spaces, each with its 1-based column.
+fn words(line: &str) -> Vec<(&str, u32)> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != b' ' {
+            i += 1;
+        }
+        out.push((&line[start..i], start as u32 + 1));
+    }
+    out
+}
+
+fn is_type_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b[0].is_ascii_uppercase() && b.iter().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_field_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+fn uint(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 19 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// The length of the literal at the start of `text`: a string to its closing quote, a tuple to its `)`, or a word.
+fn literal_len(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    if b.first() == Some(&b'"') {
+        let mut i = 1;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i += 2;
+            } else if b[i] == b'"' {
+                return Some(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        None
+    } else if b.first() == Some(&b'(') {
+        text.find(')').map(|i| i + 1)
+    } else {
+        Some(text.find(' ').unwrap_or(text.len()))
+    }
+}
+
+/// At most 40 bytes of a line, for a message.
+fn short(text: &str) -> String {
+    if text.len() <= 40 { text.to_string() } else { format!("{}...", &text[..40]) }
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(files: &'a [String]) -> Parser<'a> {
+        Parser { problems: Problems { files, list: Vec::new() }, blocks: Vec::new(), retired: Vec::new(), hashed: Vec::new() }
+    }
+
+    /// A file that couldn't be read.
+    pub fn unreadable(&mut self, file: usize, why: String) {
+        let at = At { file, line: 0, col: 0 };
+        self.problems.add(Code::Read, at, format!("can't read the file: {why}"), "fix the path in the schema list");
+    }
+
+    fn syntax(&mut self, at: At, message: &str, fix: &str) {
+        self.problems.add(Code::Syntax, at, message.to_string(), fix);
+    }
+
+    /// Adds a line to the hashed text: runs of spaces outside quotes become one, and none is kept at the end.
+    fn hash_line(&mut self, line: &str) {
+        let (mut space, mut quoted, mut escaped) = (false, false, false);
+        for &c in line.as_bytes() {
+            if quoted {
+                self.hashed.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    quoted = false;
+                }
+                continue;
+            }
+            if c == b' ' {
+                space = true;
+                continue;
+            }
+            if space {
+                self.hashed.push(b' ');
+                space = false;
+            }
+            self.hashed.push(c);
+            quoted = c == b'"';
+        }
+        self.hashed.push(b'\n');
+    }
+
+    pub fn file(&mut self, file: usize, text: &str) {
+        let mut lines = text.split('\n');
+        let first = lines.next().unwrap_or("");
+        let first = first.strip_suffix('\r').unwrap_or(first);
+        if first != "mimesis-schema 1" {
+            let at = At { file, line: 1, col: 1 };
+            let message = format!("the first line is `{}`, not `mimesis-schema 1`", short(first));
+            self.problems.add(Code::Header, at, message, "start the file with the line `mimesis-schema 1`");
+            return;
+        }
+        self.hash_line(first);
+        let mut open = Open::Nothing;
+        let mut number = 1;
+        for line in lines {
+            number += 1;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let body = line.trim_start_matches(' ');
+            if body.trim_end_matches(' ').is_empty() || body.starts_with('#') {
+                continue;
+            }
+            let at = At { file, line: number, col: 1 };
+            if !line.is_ascii() || line.contains('\t') {
+                self.syntax(at, "a schema line holds only ASCII and spaces", "replace tabs with spaces");
+                continue;
+            }
+            self.hash_line(line);
+            let indent = line.len() - body.len();
+            if indent == 0 {
+                open = self.head(file, number, line);
+            } else if indent != 2 {
+                let at = At { file, line: number, col: indent as u32 + 1 };
+                self.syntax(at, "fields and variants are indented by exactly two spaces", "indent the line by two spaces");
+            } else {
+                match open {
+                    Open::Block(b) => self.item(b, file, number, line),
+                    Open::Broken => {}
+                    Open::Nothing => self.syntax(
+                        at,
+                        "an indented line before any enum, component, resource or event",
+                        "put the line under the block it belongs to",
+                    ),
+                }
+            }
+        }
+    }
+
+    /// A line that opens a block, or a `retired` line.
+    fn head(&mut self, file: usize, line: u32, text: &str) -> Open {
+        let w = words(text);
+        let at = |col| At { file, line, col };
+        match w[0].0 {
+            "enum" => {
+                if w.len() != 3 || !is_type_name(w[1].0) {
+                    self.syntax(at(1), "an enum is `enum Name u8` or `enum Name u16`", "write the line as `enum Name u8`");
+                    return Open::Broken;
+                }
+                let wide = match w[2].0 {
+                    "u8" => false,
+                    "u16" => true,
+                    _ => {
+                        self.syntax(at(w[2].1), "an enum is stored as `u8` or `u16`", "end the line with u8 or u16");
+                        return Open::Broken;
+                    }
+                };
+                let block = Block { name: w[1].0.to_string(), head: Head::Enum { wide }, at: at(w[1].1), variants: Vec::new(), fields: Vec::new() };
+                self.blocks.push(block);
+                Open::Block(self.blocks.len() - 1)
+            }
+            "component" | "resource" | "event" => self.def(file, line, &w),
+            "retired" => {
+                let kind = match w.get(1).map(|x| x.0) {
+                    Some("component") => Some(Kind::Component),
+                    Some("resource") => Some(Kind::Resource),
+                    Some("event") => Some(Kind::Event),
+                    _ => None,
+                };
+                match (kind, w.get(2).and_then(|x| uint(x.0))) {
+                    (Some(kind), Some(id)) if w.len() == 3 => {
+                        if id < 1 || id > 65535 {
+                            self.problems.add(Code::Bounds, at(w[2].1), format!("id {id} is not in 1 to 65535"), "use an id from 1 to 65535");
+                        }
+                        self.retired.push(Retired { kind, id: id as u32, at: at(w[2].1) });
+                    }
+                    _ => self.syntax(at(1), "a retired id is `retired component 7`", "name the kind and the id"),
+                }
+                Open::Nothing
+            }
+            _ => {
+                let message = format!("unknown keyword `{}`", short(w[0].0));
+                self.syntax(at(1), &message, "start the line with enum, component, resource, event or retired");
+                Open::Broken
+            }
+        }
+    }
+
+    fn def(&mut self, file: usize, line: u32, w: &[(&str, u32)]) -> Open {
+        let at = |col| At { file, line, col };
+        let kind = match w[0].0 {
+            "component" => Kind::Component,
+            "resource" => Kind::Resource,
+            _ => Kind::Event,
+        };
+        let shape = match kind {
+            Kind::Component => "`component Name id`, then `derived` or `cap=N`",
+            Kind::Resource => "`resource Name id`",
+            Kind::Event => "`event Name id cap=N`",
+        };
+        if w.len() < 3 || !is_type_name(w[1].0) {
+            self.syntax(at(1), &format!("a {} is {shape}; a name starts with a capital letter", kind.word()), "write the line as the schema grammar says");
+            return Open::Broken;
+        }
+        let Some(id) = uint(w[2].0) else {
+            self.syntax(at(w[2].1), "the id is a whole number", "give the id as digits");
+            return Open::Broken;
+        };
+        if id < 1 || id > 65535 {
+            self.problems.add(Code::Bounds, at(w[2].1), format!("id {id} is not in 1 to 65535"), "use an id from 1 to 65535");
+        }
+        let (mut derived, mut cap) = (false, None);
+        for &(option, col) in &w[3..] {
+            if option == "derived" {
+                if derived {
+                    self.syntax(at(col), "`derived` twice", "write `derived` once");
+                } else if kind != Kind::Component {
+                    let message = format!("`derived` is for components, and this is a {}", kind.word());
+                    self.problems.add(Code::Option, at(col), message, "remove `derived`, or make it a component");
+                }
+                derived = true;
+            } else if let Some(n) = option.strip_prefix("cap=") {
+                let Some(n) = uint(n) else {
+                    self.syntax(at(col), "`cap=` takes a whole number", "write the capacity as digits");
+                    continue;
+                };
+                if cap.is_some() {
+                    self.syntax(at(col), "`cap=` twice", "write `cap=` once");
+                } else if kind == Kind::Resource {
+                    self.problems.add(Code::Option, at(col), "a resource has one value, so no `cap=`".to_string(), "remove `cap=`");
+                } else if n < 1 || n > 0xFFFF_FFFE {
+                    self.problems.add(Code::Bounds, at(col), format!("cap {n} is not in 1 to 4294967294"), "use a capacity from 1 to 4294967294");
+                }
+                cap = Some(n.min(0xFFFF_FFFE) as u32);
+            } else {
+                let message = format!("unknown option `{}`", short(option));
+                self.syntax(at(col), &message, "use `derived` or `cap=N`");
+            }
+        }
+        if kind == Kind::Event && cap.is_none() {
+            self.syntax(at(1), "an event needs `cap=`: how many can be sent in one tick", "add `cap=N` to the line");
+        }
+        let head = Head::Def { kind, id: id.min(65535) as u32, derived: derived && kind == Kind::Component, cap: if kind == Kind::Resource { None } else { cap } };
+        self.blocks.push(Block { name: w[1].0.to_string(), head, at: at(w[1].1), variants: Vec::new(), fields: Vec::new() });
+        Open::Block(self.blocks.len() - 1)
+    }
+
+    fn item(&mut self, block: usize, file: usize, line: u32, text: &str) {
+        let at = |col| At { file, line, col };
+        let w = words(text);
+        if let Head::Enum { .. } = self.blocks[block].head {
+            match (w.len(), w.first().map(|x| is_type_name(x.0)), w.get(1).and_then(|x| uint(x.0))) {
+                (2, Some(true), Some(value)) => {
+                    let value = value.min(u32::MAX as u64) as u32;
+                    self.blocks[block].variants.push((w[0].0.to_string(), value, at(w[0].1)));
+                }
+                _ => self.syntax(at(3), "a variant is `  Name value`, with a capital letter first", "write the variant as `  Name 0`"),
+            }
+            return;
+        }
+        if w.len() < 2 || !is_field_name(w[0].0) {
+            self.syntax(at(3), "a field is `  name type`, in lower case, then attributes", "write the field as `  name type`");
+            return;
+        }
+        let bytes = text.as_bytes();
+        let mut rest = (w[1].1 as usize - 1) + w[1].0.len();
+        let (mut range, mut default) = (None, None);
+        loop {
+            while rest < bytes.len() && bytes[rest] == b' ' {
+                rest += 1;
+            }
+            if rest >= bytes.len() {
+                break;
+            }
+            let col = rest as u32 + 1;
+            let tail = &text[rest..];
+            if let Some(v) = tail.strip_prefix("range=") {
+                let len = v.find(' ').unwrap_or(v.len());
+                if range.is_some() {
+                    return self.syntax(at(col), "`range=` twice", "write `range=` once");
+                }
+                range = Some((v[..len].to_string(), col));
+                rest += 6 + len;
+            } else if let Some(v) = tail.strip_prefix("default=") {
+                let Some(len) = literal_len(v) else {
+                    return self.syntax(at(col), "the default has no closing `\"` or `)`", "close the default");
+                };
+                if default.is_some() {
+                    return self.syntax(at(col), "`default=` twice", "write `default=` once");
+                }
+                default = Some((v[..len].to_string(), col));
+                rest += 8 + len;
+            } else {
+                return self.syntax(at(col), "unknown attribute", "use `range=` or `default=`");
+            }
+        }
+        let field = RawField { name: w[0].0.to_string(), ty: w[1].0.to_string(), range, default, at: at(w[0].1), ty_col: w[1].1 };
+        self.blocks[block].fields.push(field);
+    }
+
+    /// Checks what the lines mean, now that every file is read.
+    pub fn finish(self) -> Result<Schema, Vec<Problem>> {
+        let Parser { mut problems, blocks, retired, hashed } = self;
+        let mut enums: Vec<EnumDef> = Vec::new();
+        let mut defs: Vec<Def> = Vec::new();
+        for (i, b) in blocks.iter().enumerate() {
+            if RESERVED.contains(&b.name.as_str()) {
+                problems.add(Code::Duplicate, b.at, format!("`{}` is a name the generated code uses", b.name), "choose another name");
+            } else if let Some(first) = blocks[..i].iter().find(|o| o.name == b.name) {
+                let message = format!("`{}` is defined twice; first on line {}", b.name, first.at.line);
+                problems.add(Code::Duplicate, b.at, message, "rename one of them");
+            }
+        }
+        // Enums first, since fields name them.
+        for b in &blocks {
+            let Head::Enum { wide } = b.head else { continue };
+            if b.variants.is_empty() {
+                problems.add(Code::Syntax, b.at, format!("enum `{}` has no variants", b.name), "add a line `  Name 0` under it");
+            }
+            let limit = if wide { 65535 } else { 255 };
+            for (j, (name, value, at)) in b.variants.iter().enumerate() {
+                if b.variants[..j].iter().any(|v| &v.0 == name) {
+                    problems.add(Code::Duplicate, *at, format!("variant `{name}` twice"), "rename one of them");
+                } else if b.variants[..j].iter().any(|v| v.1 == *value) {
+                    problems.add(Code::Duplicate, *at, format!("value {value} twice"), "give each variant its own value");
+                }
+                if *value > limit {
+                    problems.add(Code::Bounds, *at, format!("value {value} doesn't fit the enum's type"), "use a smaller value, or u16");
+                }
+            }
+            let variants = b.variants.iter().map(|v| (v.0.clone(), v.1)).collect();
+            enums.push(EnumDef { name: b.name.clone(), wide, variants });
+        }
+        for (i, r) in retired.iter().enumerate() {
+            if retired[..i].iter().any(|o| o.kind == r.kind && o.id == r.id) {
+                problems.add(Code::Id, r.at, format!("{} id {} is retired twice", r.kind.word(), r.id), "remove one of the lines");
+            }
+        }
+        for b in &blocks {
+            let Head::Def { kind, id, derived, cap } = b.head else { continue };
+            if let Some(o) = defs.iter().find(|d| d.kind == kind && d.id == id) {
+                let message = format!("{} id {id} is also `{}`'s", kind.word(), o.name);
+                problems.add(Code::Id, b.at, message, "give each its own id; ids are never reused");
+            } else if retired.iter().any(|r| r.kind == kind && r.id == id) {
+                problems.add(Code::Id, b.at, format!("{} id {id} is retired", kind.word()), "use a new id: retired ids are never reused");
+            }
+            let mut fields = Vec::new();
+            for (j, f) in b.fields.iter().enumerate() {
+                if b.fields[..j].iter().any(|o| o.name == f.name) {
+                    problems.add(Code::Duplicate, f.at, format!("field `{}` twice", f.name), "rename one of them");
+                }
+                if KEYWORDS.contains(&f.name.as_str()) {
+                    problems.add(Code::Syntax, f.at, format!("`{}` is a reserved word", f.name), "choose another field name");
+                }
+                if let Some(field) = resolve(f, &enums, &mut problems) {
+                    fields.push(field);
+                }
+            }
+            defs.push(Def { kind, name: b.name.clone(), id, derived, cap, fields });
+        }
+        if !problems.list.is_empty() {
+            return Err(problems.list);
+        }
+        let mut hasher = fixed::Hasher::new();
+        hasher.write_bytes(&hashed);
+        Ok(Schema { enums, defs, hash: hasher.finish() })
+    }
+}
+
+/// A field's type, range and default, or `None` after reporting why not.
+fn resolve(f: &RawField, enums: &[EnumDef], problems: &mut Problems) -> Option<Field> {
+    let at = |col| At { file: f.at.file, line: f.at.line, col };
+    let ty = match ty(&f.ty, enums) {
+        Ok(ty) => ty,
+        Err((code, message, fix)) => {
+            problems.add(code, at(f.ty_col), message, fix);
+            return None;
+        }
+    };
+    let mut ok = true;
+    let range = match &f.range {
+        None => None,
+        Some((text, col)) => match range(ty, text) {
+            Ok(r) => Some(r),
+            Err(message) => {
+                problems.add(Code::Range, at(*col), message, "give a range the type allows, low end first");
+                ok = false;
+                None
+            }
+        },
+    };
+    let default = match &f.default {
+        None => None,
+        Some((text, col)) => match value(ty, text, enums) {
+            Ok(v) if inside(&v, range) => Some(v),
+            Ok(_) => {
+                problems.add(Code::Default, at(*col), "the default is outside the range".to_string(), "give a default inside the range");
+                ok = false;
+                None
+            }
+            Err(message) => {
+                problems.add(Code::Default, at(*col), message, "give a default of the field's type");
+                ok = false;
+                None
+            }
+        },
+    };
+    if ok && f.default.is_none() && !inside(&zero(ty), range) {
+        let message = "with no `default=`, the field starts at zero, which is outside its range".to_string();
+        problems.add(Code::Default, at(f.ty_col), message, "add `default=` with a value inside the range");
+        ok = false;
+    }
+    if ok { Some(Field { name: f.name.clone(), ty, range, default }) } else { None }
+}
+
+type Refusal = (Code, String, &'static str);
+
+fn ty(text: &str, enums: &[EnumDef]) -> Result<Ty, Refusal> {
+    let unknown = |what: String| (Code::Unknown, what, "use a type from the schema grammar");
+    if let Some(name) = text.strip_prefix("enum:") {
+        return match enums.iter().position(|e| e.name == name) {
+            Some(i) => Ok(Ty::Enum(i)),
+            None => Err((Code::Unknown, format!("no enum is named `{}`", short(name)), "define the enum, or fix its name")),
+        };
+    }
+    if let Some(open) = text.find('[') {
+        let elem = match &text[..open] {
+            "fx" => Elem::Fx,
+            "u8" => Elem::U8,
+            "u16" => Elem::U16,
+            _ => return Err(unknown(format!("`{}`: arrays hold fx, u8 or u16", short(text)))),
+        };
+        let Some(n) = text[open + 1..].strip_suffix(']').and_then(uint) else {
+            return Err((Code::Syntax, "an array is `fx[4]`".to_string(), "write the length as digits in brackets"));
+        };
+        if n < 1 || n > 16 {
+            return Err((Code::Bounds, format!("an array of {n}: arrays hold 1 to 16"), "use a length from 1 to 16"));
+        }
+        return Ok(Ty::Array(elem, n as usize));
+    }
+    Ok(match text {
+        "fx" => Ty::Fx,
+        "fxw" => Ty::Fxw,
+        "i8" => Ty::I8,
+        "i16" => Ty::I16,
+        "i32" => Ty::I32,
+        "u8" => Ty::U8,
+        "u16" => Ty::U16,
+        "u32" => Ty::U32,
+        "u64" => Ty::U64,
+        "bool" => Ty::Bool,
+        "angle" => Ty::Angle,
+        "vec2" => Ty::Vec2,
+        "vec3" => Ty::Vec3,
+        "quat" => Ty::Quat,
+        "entity" => Ty::Entity,
+        "asset" => Ty::Asset,
+        "str32" => Ty::Str32,
+        "rng" => Ty::Rng,
+        _ => return Err(unknown(format!("unknown type `{}`", short(text)))),
+    })
+}
+
+/// The lowest and highest raw value of a scalar, or of each component of a vector or a quat.
+pub fn limits(ty: Ty) -> (i128, i128) {
+    match ty {
+        Ty::Fxw => (i64::MIN as i128, i64::MAX as i128),
+        Ty::I8 => (-128, 127),
+        Ty::I16 => (-32768, 32767),
+        Ty::U8 => (0, 255),
+        Ty::U16 | Ty::Angle => (0, 65535),
+        Ty::U32 => (0, u32::MAX as i128),
+        Ty::U64 => (0, u64::MAX as i128),
+        _ => (i32::MIN as i128, i32::MAX as i128),
+    }
+}
+
+/// How many fx components a vector or a quat has; 0 for any other type.
+pub fn components(ty: Ty) -> usize {
+    match ty {
+        Ty::Vec2 => 2,
+        Ty::Vec3 => 3,
+        Ty::Quat => 4,
+        _ => 0,
+    }
+}
+
+/// An fx literal, as scene files read one: rounded to the nearest `Fx`.
+fn fx_raw(text: &str) -> Option<i128> {
+    let mut lexer = textio::Lexer::new(text.as_bytes());
+    let mut line = lexer.next_line()?;
+    let x = line.fx().ok()?;
+    line.end().ok()?;
+    Some(x.raw as i128)
+}
+
+fn fxw_raw(text: &str) -> Option<i128> {
+    let mut lexer = textio::Lexer::new(text.as_bytes());
+    let mut line = lexer.next_line()?;
+    let x = line.fxw().ok()?;
+    line.end().ok()?;
+    Some(x.raw as i128)
+}
+
+/// A number for a type, in its raw units.
+fn number(ty: Ty, text: &str) -> Result<i128, String> {
+    match ty {
+        Ty::Fx | Ty::Vec2 | Ty::Vec3 | Ty::Quat => {
+            fx_raw(text).ok_or(format!("`{}` is not an fx: at most 9 digits after the point, within ±32768", short(text)))
+        }
+        Ty::Fxw => fxw_raw(text).ok_or(format!("`{}` is not an fxw", short(text))),
+        Ty::Angle => {
+            let degrees = fx_raw(text).ok_or(format!("`{}` is not a number of degrees", short(text)))?;
+            // 65,536 steps make a turn: steps = degrees · 65536 / 360, rounded half up; `degrees` is already · 65536.
+            let steps = (degrees + 180).div_euclid(360);
+            if degrees < 0 || steps > 65535 {
+                return Err(format!("an angle is from 0 to below 360 degrees, not {}", short(text)));
+            }
+            Ok(steps)
+        }
+        Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => {
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            let Some(n) = uint(digits) else {
+                return Err(format!("`{}` is not a whole number", short(text)));
+            };
+            let n = if digits.len() < text.len() { -(n as i128) } else { n as i128 };
+            let (lo, hi) = limits(ty);
+            if n < lo || n > hi {
+                return Err(format!("{n} doesn't fit the type"));
+            }
+            Ok(n)
+        }
+        _ => Err("the type takes no number".to_string()),
+    }
+}
+
+fn range(ty: Ty, text: &str) -> Result<Range, String> {
+    let vector = ty == Ty::Vec2 || ty == Ty::Vec3;
+    if text == "world" && vector {
+        return Ok(Range::World);
+    }
+    if text == "world" && ty == Ty::Fx {
+        return Ok(Range::Bounds(-WORLD, WORLD));
+    }
+    if text == "unit" && (ty == Ty::Fx || vector || ty == Ty::Quat) {
+        return Ok(Range::Bounds(-ONE, ONE));
+    }
+    if text == "unit" && ty == Ty::Fxw {
+        return Ok(Range::Bounds(-(1 << 32), 1 << 32));
+    }
+    let numeric = matches!(ty, Ty::Fx | Ty::Fxw | Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Angle);
+    if !numeric && !vector && ty != Ty::Quat {
+        return Err("this type takes no range".to_string());
+    }
+    if text == "world" || text == "unit" {
+        return Err(format!("`{text}` is no range for this type"));
+    }
+    let Some((lo, hi)) = text.split_once("..") else {
+        return Err(format!("`{}` is not `lo..hi`, `world` or `unit`", short(text)));
+    };
+    let (lo, hi) = (number(ty, lo)?, number(ty, hi)?);
+    if lo > hi {
+        return Err("the low end is above the high end".to_string());
+    }
+    Ok(Range::Bounds(lo, hi))
+}
+
+fn value(ty: Ty, text: &str, enums: &[EnumDef]) -> Result<Value, String> {
+    match ty {
+        Ty::Bool => match text {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err("a bool is `true` or `false`".to_string()),
+        },
+        Ty::Vec2 | Ty::Vec3 | Ty::Quat => {
+            let n = components(ty);
+            let inner = text.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+            let parts: Vec<&str> = inner.map(|t| t.split(',').map(|p| p.trim_matches(' ')).collect()).unwrap_or_default();
+            if parts.len() != n {
+                return Err(format!("this default is {n} numbers in parentheses, as `(0,1,0)`"));
+            }
+            let mut out = Vec::new();
+            for p in parts {
+                out.push(number(ty, p)?);
+            }
+            Ok(Value::Tuple(out))
+        }
+        Ty::Enum(e) => match enums[e].variants.iter().position(|v| v.0 == text) {
+            Some(i) => Ok(Value::Variant(i)),
+            None => Err(format!("enum `{}` has no variant `{}`", enums[e].name, short(text))),
+        },
+        Ty::Str32 => {
+            let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
+                return Err("a str32 default is quoted".to_string());
+            };
+            let mut out = Vec::new();
+            let mut bytes = inner.bytes();
+            while let Some(c) = bytes.next() {
+                if c != b'\\' {
+                    out.push(c);
+                    continue;
+                }
+                match bytes.next() {
+                    Some(b'"') => out.push(b'"'),
+                    Some(b'\\') => out.push(b'\\'),
+                    Some(b'n') => out.push(b'\n'),
+                    _ => return Err("the escapes are `\\\"`, `\\\\` and `\\n`".to_string()),
+                }
+            }
+            if out.len() > 31 {
+                return Err(format!("a str32 holds 31 bytes, and this is {}", out.len()));
+            }
+            Ok(Value::Text(out))
+        }
+        Ty::Entity | Ty::Asset | Ty::Rng | Ty::Array(..) => Err("this type takes no default".to_string()),
+        _ => number(ty, text).map(Value::Num),
+    }
+}
+
+/// The value a field has without `default=`.
+pub fn zero(ty: Ty) -> Value {
+    match ty {
+        Ty::Bool => Value::Bool(false),
+        Ty::Vec2 => Value::Tuple(vec![0, 0]),
+        Ty::Vec3 => Value::Tuple(vec![0, 0, 0]),
+        Ty::Quat => Value::Tuple(vec![0, 0, 0, ONE]),
+        Ty::Enum(_) => Value::Variant(0),
+        Ty::Str32 => Value::Text(Vec::new()),
+        _ => Value::Num(0),
+    }
+}
+
+fn inside(v: &Value, range: Option<Range>) -> bool {
+    match (v, range) {
+        (_, None) => true,
+        (Value::Num(n), Some(Range::Bounds(lo, hi))) => lo <= *n && *n <= hi,
+        (Value::Tuple(xs), Some(Range::Bounds(lo, hi))) => xs.iter().all(|x| lo <= *x && *x <= hi),
+        (Value::Tuple(xs), Some(Range::World)) => xs.iter().all(|x| -WORLD <= *x && *x <= WORLD),
+        _ => true,
+    }
+}

@@ -1,0 +1,6 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What tools/schemagen writes. Run it after editing a schema file; the gate checks these are current.
+
+pub mod types;

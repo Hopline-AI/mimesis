@@ -1,0 +1,3 @@
+mimesis-schema 1
+component A 1
+  n u8 range=world

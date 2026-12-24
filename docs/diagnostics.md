@@ -49,6 +49,17 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="rnd003"></a>RND003 | error | no free resource slot |
 | <a id="rnd010"></a>RND010 | error | ragged glyph rows in a font |
 | <a id="rnd011"></a>RND011 | warning | debug line limit reached |
+| <a id="sch001"></a>SCH001 | error | a schema file doesn't start with the line mimesis-schema 1 |
+| <a id="sch002"></a>SCH002 | error | schema syntax error |
+| <a id="sch003"></a>SCH003 | error | a schema name defined twice, or one the generated code uses |
+| <a id="sch004"></a>SCH004 | error | a component, resource or event id used twice or retired |
+| <a id="sch005"></a>SCH005 | error | unknown schema type or enum |
+| <a id="sch006"></a>SCH006 | error | a range the field's type doesn't allow |
+| <a id="sch007"></a>SCH007 | error | a default that isn't the field's type or is outside its range |
+| <a id="sch008"></a>SCH008 | error | an option the kind doesn't take, such as derived on a resource |
+| <a id="sch009"></a>SCH009 | error | a schema file or list that can't be read |
+| <a id="sch010"></a>SCH010 | error | a schema number out of bounds: an id, a cap, an array length or an enum value |
+| <a id="sch011"></a>SCH011 | error | a generated file out of date with the schema |
 | <a id="scn001"></a>SCN001 | error | scene syntax error |
 | <a id="scn002"></a>SCN002 | error | entity name given twice |
 | <a id="scn003"></a>SCN003 | error | parent not an entity above |

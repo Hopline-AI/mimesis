@@ -1,0 +1,2 @@
+mimesis-schema 1
+entity A 1
