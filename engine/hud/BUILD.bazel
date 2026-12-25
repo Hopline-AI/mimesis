@@ -1,0 +1,32 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The HUD (specs/0007-render-audio.md, "HUD, sprites, billboards, debug draw"): what is drawn over and into the
+# scene besides meshes. So far debug draw.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "hud",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/components",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "//engine/gpu_cmd",
+        "//engine/lanes",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":hud",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)
