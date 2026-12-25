@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::*;
-use components::{AssetRef, GlobalTransform, Name, Parent, Str32, Transform};
+use components::{AssetRef, GlobalTransform, Name, Parent, Str32, Transform, default_line};
 use diag::Diagnostic;
 use ecs::{Entity, SparseSet};
 use fixed::{Angle, Fx, Vec3};
@@ -36,6 +36,66 @@ fn refusal(text: &[u8]) -> ([u8; 6], u32) {
     let e = w.entities.spawn().unwrap();
     let (code, _, col) = code_at(apply_comp(&mut w, e, &line(text)));
     (code, col)
+}
+
+/// An 8-entity world with two entities.
+fn two() -> (World, Entity, Entity) {
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let (a, b) = (w.entities.spawn().unwrap(), w.entities.spawn().unwrap());
+    (w, a, b)
+}
+
+#[test]
+fn each_default_line_sets_the_defaults() {
+    // Each component that scene files hold, set from its default line on one entity and from a line with no field but
+    // the mesh a renderer must have on another: both write the same lines.
+    let names: [&[u8]; 9] = [
+        b"Transform",
+        b"Name",
+        b"Velocity",
+        b"MeshRenderer",
+        b"Camera",
+        b"Controls",
+        b"Rider",
+        b"Car",
+        b"RaceProgress",
+    ];
+    let (mut w, a, b) = two();
+    for name in names.iter() {
+        assert!(apply_comp(&mut w, a, &default_line(name).unwrap()).is_ok());
+        let mut text = b"  ".to_vec();
+        text.extend_from_slice(name);
+        if *name == b"MeshRenderer" {
+            text.extend_from_slice(b" mesh=asset:\"#0000000000000000\"");
+        }
+        assert!(apply_comp(&mut w, b, &line(&text)).is_ok());
+    }
+    assert!(default_line(b"GlobalTransform").is_none() && default_line(b"Bike").is_none());
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    write_entity(&w, a, &mut x);
+    write_entity(&w, b, &mut y);
+    assert!(x == y && x.len() > 100);
+}
+
+#[test]
+fn write_entity_json_gives_every_field_in_scene_units() {
+    let mut w = World::new(&Capacities::new(8)).unwrap();
+    let e = w.entities.spawn().unwrap();
+    assert!(apply_comp(&mut w, e, &line(b"  Transform pos=(1.5,-2,0)")).is_ok());
+    assert!(apply_comp(&mut w, e, &line(b"  Name text=\"a\\\"b\"")).is_ok());
+    assert!(apply_comp(&mut w, e, &line(b"  Camera fov=90deg near=0.25")).is_ok());
+    let mut out = Vec::new();
+    write_entity_json(&w, e, &[], &mut out);
+    let want: &[u8] = b"{\"Transform\":{\"pos\":[1.5,-2,0],\"rot\":[0,0,0,1],\"scale\":1},\
+                        \"Name\":{\"text\":\"a\\\"b\"},\
+                        \"Camera\":{\"pos\":[0,0,0],\"target\":[0,0,0],\"fov\":90,\"near\":0.25,\"far\":900}}";
+    assert!(out == want);
+    out.clear();
+    write_entity_json(&w, e, &[b"Camera", b"Bike"], &mut out);
+    let want: &[u8] = b"{\"Camera\":{\"pos\":[0,0,0],\"target\":[0,0,0],\"fov\":90,\"near\":0.25,\"far\":900}}";
+    assert!(out == want);
+    assert!(has_comp(&w, e, b"Camera") == Some(true) && has_comp(&w, e, b"Bike") == Some(false));
+    assert!(has_comp(&w, e, b"Hovercraft").is_none());
 }
 
 #[test]

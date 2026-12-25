@@ -4,7 +4,8 @@
 // Schema hash: 0x650a79877e9ff69b
 
 //! Scene text for a `World`: `apply_comp` sets the component that a line names, and `write_entity` writes an
-//! entity's component lines, each through engine/components' `read_T` and `write_T`.
+//! entity's component lines, each through engine/components' `read_T` and `write_T`. For every component, `has_comp`
+//! and `write_entity_json` give the agent interface an entity's components by name.
 
 use crate::generated::world::{Capacities, World};
 use crate::stored::capacity_line;
@@ -14,6 +15,8 @@ use components::{
     read_velocity, write_camera, write_car, write_controls, write_mesh_renderer, write_name, write_race_progress,
     write_rider, write_transform, write_velocity,
 };
+use components::{Attack, BikeMode, Kind, Side};
+use crate::json::*;
 use diag::Diagnostic;
 use ecs::Entity;
 use scene_doc::{CompLine, LineProblem, line_problem};
@@ -279,4 +282,248 @@ fn write_entity_race_progress(w: &World, e: Entity, out: &mut Vec<u8>) {
     if let Some(v) = w.race_progress.get(e) {
         write_race_progress(v, out);
     }
+}
+
+/// Whether `e` has the component called `name`, or `None` if no component is called that.
+pub fn has_comp(w: &World, e: Entity, name: &[u8]) -> Option<bool> {
+    if name == b"Transform" {
+        return Some(w.transform.get(e).is_some());
+    }
+    if name == b"GlobalTransform" {
+        return Some(w.global_transform.get(e).is_some());
+    }
+    if name == b"Parent" {
+        return Some(w.parent.get(e).is_some());
+    }
+    if name == b"Name" {
+        return Some(w.name.get(e).is_some());
+    }
+    if name == b"Velocity" {
+        return Some(w.velocity.get(e).is_some());
+    }
+    if name == b"MeshRenderer" {
+        return Some(w.mesh_renderer.get(e).is_some());
+    }
+    if name == b"Camera" {
+        return Some(w.camera.get(e).is_some());
+    }
+    if name == b"Bike" {
+        return Some(w.bike.get(e).is_some());
+    }
+    if name == b"Controls" {
+        return Some(w.controls.get(e).is_some());
+    }
+    if name == b"Rider" {
+        return Some(w.rider.get(e).is_some());
+    }
+    if name == b"Car" {
+        return Some(w.car.get(e).is_some());
+    }
+    if name == b"AiDriver" {
+        return Some(w.ai_driver.get(e).is_some());
+    }
+    if name == b"RaceProgress" {
+        return Some(w.race_progress.get(e).is_some());
+    }
+    None
+}
+
+/// `e`'s components as one JSON object, `{"Transform":{"pos":[0,1.5,0],...},...}`, with every field of each, in
+/// schema order: all of them, or those that `only` names.
+pub fn write_entity_json(w: &World, e: Entity, only: &[&[u8]], out: &mut Vec<u8>) {
+    out.push(b'{');
+    let mut first = true;
+    if wanted(only, b"Transform") {
+        if let Some(x) = w.transform.get(e) {
+            json_key(out, &mut first, b"Transform");
+            out.extend_from_slice(b"{\"pos\":");
+            json_vec3(out, x.pos);
+            out.extend_from_slice(b",\"rot\":");
+            json_quat(out, x.rot);
+            out.extend_from_slice(b",\"scale\":");
+            json_fx(out, x.scale);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"GlobalTransform") {
+        if let Some(x) = w.global_transform.get(e) {
+            json_key(out, &mut first, b"GlobalTransform");
+            out.extend_from_slice(b"{\"pos\":");
+            json_vec3(out, x.pos);
+            out.extend_from_slice(b",\"rot\":");
+            json_quat(out, x.rot);
+            out.extend_from_slice(b",\"scale\":");
+            json_fx(out, x.scale);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Parent") {
+        if let Some(x) = w.parent.get(e) {
+            json_key(out, &mut first, b"Parent");
+            out.extend_from_slice(b"{\"entity\":");
+            json_entity(out, x.entity);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Name") {
+        if let Some(x) = w.name.get(e) {
+            json_key(out, &mut first, b"Name");
+            out.extend_from_slice(b"{\"text\":");
+            json_str32(out, &x.text);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Velocity") {
+        if let Some(x) = w.velocity.get(e) {
+            json_key(out, &mut first, b"Velocity");
+            out.extend_from_slice(b"{\"linear\":");
+            json_vec3(out, x.linear);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"MeshRenderer") {
+        if let Some(x) = w.mesh_renderer.get(e) {
+            json_key(out, &mut first, b"MeshRenderer");
+            out.extend_from_slice(b"{\"mesh\":");
+            json_asset(out, x.mesh);
+            out.extend_from_slice(b",\"material\":");
+            json_int(out, x.material as i64);
+            out.extend_from_slice(b",\"tint\":");
+            json_int(out, x.tint as i64);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Camera") {
+        if let Some(x) = w.camera.get(e) {
+            json_key(out, &mut first, b"Camera");
+            out.extend_from_slice(b"{\"pos\":");
+            json_vec3(out, x.pos);
+            out.extend_from_slice(b",\"target\":");
+            json_vec3(out, x.target);
+            out.extend_from_slice(b",\"fov\":");
+            json_angle(out, x.fov);
+            out.extend_from_slice(b",\"near\":");
+            json_fx(out, x.near);
+            out.extend_from_slice(b",\"far\":");
+            json_fx(out, x.far);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Bike") {
+        if let Some(x) = w.bike.get(e) {
+            json_key(out, &mut first, b"Bike");
+            out.extend_from_slice(b"{\"s\":");
+            json_fx(out, x.s);
+            out.extend_from_slice(b",\"d\":");
+            json_fx(out, x.d);
+            out.extend_from_slice(b",\"prev_s\":");
+            json_fx(out, x.prev_s);
+            out.extend_from_slice(b",\"heading\":");
+            json_angle(out, x.heading);
+            out.extend_from_slice(b",\"course\":");
+            json_angle(out, x.course);
+            out.extend_from_slice(b",\"speed\":");
+            json_fx(out, x.speed);
+            out.extend_from_slice(b",\"lean\":");
+            json_fx(out, x.lean);
+            out.extend_from_slice(b",\"v_lat\":");
+            json_fx(out, x.v_lat);
+            out.extend_from_slice(b",\"mode\":");
+            match x.mode { BikeMode::Grid => json_enum(out, b"Grid"), BikeMode::Riding => json_enum(out, b"Riding"), BikeMode::Drifting => json_enum(out, b"Drifting"), BikeMode::Wheelie => json_enum(out, b"Wheelie"), BikeMode::Wobble => json_enum(out, b"Wobble"), BikeMode::Crashing => json_enum(out, b"Crashing"), BikeMode::Respawning => json_enum(out, b"Respawning"), BikeMode::Finished => json_enum(out, b"Finished") }
+            out.extend_from_slice(b",\"timer\":");
+            json_int(out, x.timer as i64);
+            out.extend_from_slice(b",\"dist\":");
+            json_fxw(out, x.dist);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Controls") {
+        if let Some(x) = w.controls.get(e) {
+            json_key(out, &mut first, b"Controls");
+            out.extend_from_slice(b"{\"throttle\":");
+            json_fx(out, x.throttle);
+            out.extend_from_slice(b",\"brake\":");
+            json_fx(out, x.brake);
+            out.extend_from_slice(b",\"steer\":");
+            json_fx(out, x.steer);
+            out.extend_from_slice(b",\"attack\":");
+            match x.attack { Attack::None => json_enum(out, b"None"), Attack::Auto => json_enum(out, b"Auto"), Attack::Left => json_enum(out, b"Left"), Attack::Right => json_enum(out, b"Right") }
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Rider") {
+        if let Some(x) = w.rider.get(e) {
+            json_key(out, &mut first, b"Rider");
+            out.extend_from_slice(b"{\"balance\":");
+            json_int(out, x.balance as i64);
+            out.extend_from_slice(b",\"strike_t\":");
+            json_int(out, x.strike_t as i64);
+            out.extend_from_slice(b",\"strike_side\":");
+            match x.strike_side { Side::Left => json_enum(out, b"Left"), Side::Right => json_enum(out, b"Right") }
+            out.extend_from_slice(b",\"strike_kind\":");
+            match x.strike_kind { Kind::Punch => json_enum(out, b"Punch"), Kind::Kick => json_enum(out, b"Kick") }
+            out.extend_from_slice(b",\"cooldown\":");
+            json_int(out, x.cooldown as i64);
+            out.extend_from_slice(b",\"invuln\":");
+            json_int(out, x.invuln as i64);
+            out.extend_from_slice(b",\"slick\":");
+            json_int(out, x.slick as i64);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"Car") {
+        if let Some(x) = w.car.get(e) {
+            json_key(out, &mut first, b"Car");
+            out.extend_from_slice(b"{\"s\":");
+            json_fx(out, x.s);
+            out.extend_from_slice(b",\"d\":");
+            json_fx(out, x.d);
+            out.extend_from_slice(b",\"speed\":");
+            json_fx(out, x.speed);
+            out.extend_from_slice(b",\"lane\":");
+            json_int(out, x.lane as i64);
+            out.extend_from_slice(b",\"dir\":");
+            json_int(out, x.dir as i64);
+            out.extend_from_slice(b",\"kind\":");
+            json_int(out, x.kind as i64);
+            out.extend_from_slice(b",\"brake_timer\":");
+            json_int(out, x.brake_timer as i64);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"AiDriver") {
+        if let Some(x) = w.ai_driver.get(e) {
+            json_key(out, &mut first, b"AiDriver");
+            out.extend_from_slice(b"{\"skill\":");
+            json_fx(out, x.skill);
+            out.extend_from_slice(b",\"aggression\":");
+            json_fx(out, x.aggression);
+            out.extend_from_slice(b",\"line_bias\":");
+            json_fx(out, x.line_bias);
+            out.extend_from_slice(b",\"rng\":");
+            json_rng(out, &x.rng);
+            out.push(b'}');
+        }
+    }
+    if wanted(only, b"RaceProgress") {
+        if let Some(x) = w.race_progress.get(e) {
+            json_key(out, &mut first, b"RaceProgress");
+            out.extend_from_slice(b"{\"lap\":");
+            json_int(out, x.lap as i64);
+            out.extend_from_slice(b",\"next_cp\":");
+            json_int(out, x.next_cp as i64);
+            out.extend_from_slice(b",\"lap_start\":");
+            json_int(out, x.lap_start as i64);
+            out.extend_from_slice(b",\"best_lap\":");
+            json_int(out, x.best_lap as i64);
+            out.extend_from_slice(b",\"last_lap\":");
+            json_int(out, x.last_lap as i64);
+            out.extend_from_slice(b",\"finish_tick\":");
+            json_int(out, x.finish_tick as i64);
+            out.extend_from_slice(b",\"wrong_way\":");
+            json_int(out, x.wrong_way as i64);
+            out.push(b'}');
+        }
+    }
+    out.push(b'}');
 }

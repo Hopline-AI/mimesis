@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The text codecs (specs/0009-assets-schema.md): engine/components' `read_T` and `write_T` for each component that
-//! scene files hold, their round-trip test, and engine/world's `scene_io`, which dispatches a component line by name
+//! scene files hold, `default_line`, their round-trip test, and engine/world's `scene_io`, which dispatches a component
+//! line by name
 //! and writes an entity's lines. Each function only calls the hand-written field readers in
 //! engine/components/src/text_field.rt, so nothing generated needs a proof of its own.
 //!
@@ -10,7 +11,7 @@
 //! entity (a scene names its parent on the entity line), `fxw`, `u64`, `vec2`, an RNG or an array.
 
 use crate::emit::header;
-use crate::schema::{limits, member, Def, Kind, Range, Schema, Ty, Value};
+use crate::schema::{limits, member, Def, Elem, Kind, Range, Schema, Ty, Value};
 
 pub const TEXT: &str = "engine/components/src/generated/text.rt";
 pub const TESTS: &str = "engine/components/src/generated/text_tests.rt";
@@ -164,7 +165,8 @@ pub fn text(schema: &Schema, list: &str) -> String {
     let defs = held(schema);
     let mut out = header("//", list, schema.hash);
     out.push_str("
-//! Each component that scene files hold, read from a component line and written back in canonical form.
+//! Each component that scene files hold, read from a component line and written back in canonical form, and its line
+//! with every field at its default.
 
 ");
     let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
@@ -182,11 +184,37 @@ pub fn text(schema: &Schema, list: &str) -> String {
         out.push_str("use crate::text_field::*;\n");
         out.push_str("use diag::Diagnostic;\nuse scene_doc::{CompLine, RawValue, write_line};\nuse std::vec::Vec;\n");
     }
-    for def in defs {
+    for def in defs.iter() {
         read_fn(&mut out, schema, def);
         write_fn(&mut out, schema, def);
     }
+    if !defs.is_empty() {
+        defaults_fn(&mut out, schema, &defs);
+    }
     out
+}
+
+/// `default_line`: for each component that scene files hold, its line with every field at its default.
+fn defaults_fn(out: &mut String, schema: &Schema, defs: &[&Def]) {
+    out.push_str("
+/// The line of component `name` with every field at its default, if scene files hold it: the kind of value each field
+/// takes, and what a field left out of a line is.
+pub fn default_line(name: &[u8]) -> Option<CompLine> {
+");
+    for def in defs {
+        let t = &def.name;
+        out.push_str(&format!("    if name == b\"{t}\" {{\n"));
+        if def.fields.is_empty() {
+            out.push_str(&format!("        return Some(comp_line(b\"{t}\"));\n    }}\n"));
+            continue;
+        }
+        out.push_str(&format!("        let x = {t}::default();\n        let mut c = comp_line(b\"{t}\");\n"));
+        for f in &def.fields {
+            out.push_str(&format!("        {}\n", writer(f.ty, &f.name, schema)));
+        }
+        out.push_str("        return Some(c);\n    }\n");
+    }
+    out.push_str("    None\n}\n");
 }
 
 fn read_fn(out: &mut String, schema: &Schema, def: &Def) {
@@ -389,7 +417,8 @@ pub fn scene_io(schema: &Schema, list: &str) -> String {
     let mut out = header("//", list, schema.hash);
     out.push_str("
 //! Scene text for a `World`: `apply_comp` sets the component that a line names, and `write_entity` writes an
-//! entity's component lines, each through engine/components' `read_T` and `write_T`.
+//! entity's component lines, each through engine/components' `read_T` and `write_T`. For every component, `has_comp`
+//! and `write_entity_json` give the agent interface an entity's components by name.
 
 ");
     out.push_str("use crate::generated::world::{Capacities, World};\n");
@@ -404,6 +433,20 @@ pub fn scene_io(schema: &Schema, list: &str) -> String {
         }
         fns.sort();
         out.push_str(&use_list("components", &fns));
+    }
+    let mut enums: Vec<String> = schema
+        .enums
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| comps.iter().any(|d| d.fields.iter().any(|f| f.ty == Ty::Enum(*i))))
+        .map(|(_, e)| e.name.clone())
+        .collect();
+    enums.sort();
+    if !enums.is_empty() {
+        out.push_str(&use_list("components", &enums));
+    }
+    if !comps.is_empty() {
+        out.push_str("use crate::json::*;\n");
     }
     out.push_str("use diag::Diagnostic;
 use ecs::Entity;
@@ -485,5 +528,82 @@ fn write_entity_{snake}(w: &World, e: Entity, out: &mut Vec<u8>) {{
 "
         ));
     }
+    if !comps.is_empty() {
+        json_fns(&mut out, schema, &comps);
+    }
     out
+}
+
+/// The statement that writes field `name` of `x`, of type `ty`, as a JSON value.
+fn json_writer(ty: Ty, name: &str, schema: &Schema) -> String {
+    match ty {
+        Ty::Fx => format!("json_fx(out, x.{name});"),
+        Ty::Fxw => format!("json_fxw(out, x.{name});"),
+        Ty::U64 => format!("json_u64(out, x.{name});"),
+        Ty::Bool => format!("json_bool(out, x.{name});"),
+        Ty::Angle => format!("json_angle(out, x.{name});"),
+        Ty::Vec2 => format!("json_vec2(out, x.{name});"),
+        Ty::Vec3 => format!("json_vec3(out, x.{name});"),
+        Ty::Quat => format!("json_quat(out, x.{name});"),
+        Ty::Entity => format!("json_entity(out, x.{name});"),
+        Ty::Asset => format!("json_asset(out, x.{name});"),
+        Ty::Str32 => format!("json_str32(out, &x.{name});"),
+        Ty::Rng => format!("json_rng(out, &x.{name});"),
+        Ty::Enum(e) => {
+            let def = &schema.enums[e];
+            let arms: Vec<String> =
+                def.variants.iter().map(|(v, _)| format!("{}::{v} => json_enum(out, b\"{v}\")", def.name)).collect();
+            format!("match x.{name} {{ {} }}", arms.join(", "))
+        }
+        Ty::Array(elem, n) => {
+            let one = match elem {
+                Elem::Fx => format!("json_fx(out, x.{name}[i]);"),
+                _ => format!("json_int(out, x.{name}[i] as i64);"),
+            };
+            format!("out.push(b'['); for i in 0..{n} {{ if i > 0 {{ out.push(b','); }} {one} }} out.push(b']');")
+        }
+        _ => format!("json_int(out, x.{name} as i64);"),
+    }
+}
+
+/// `has_comp` and `write_entity_json`, over every component.
+fn json_fns(out: &mut String, schema: &Schema, comps: &[&Def]) {
+    out.push_str("
+/// Whether `e` has the component called `name`, or `None` if no component is called that.
+pub fn has_comp(w: &World, e: Entity, name: &[u8]) -> Option<bool> {
+");
+    for d in comps {
+        let snake = member(Kind::Component, &d.name);
+        let t = &d.name;
+        out.push_str(&format!("    if name == b\"{t}\" {{\n"));
+        out.push_str(&format!("        return Some(w.{snake}.get(e).is_some());\n    }}\n"));
+    }
+    out.push_str("    None\n}\n");
+    out.push_str("
+/// `e`'s components as one JSON object, `{\"Transform\":{\"pos\":[0,1.5,0],...},...}`, with every field of each, in
+/// schema order: all of them, or those that `only` names.
+pub fn write_entity_json(w: &World, e: Entity, only: &[&[u8]], out: &mut Vec<u8>) {
+    out.push(b'{');
+    let mut first = true;
+");
+    for d in comps {
+        let (t, snake) = (&d.name, member(Kind::Component, &d.name));
+        out.push_str(&format!("    if wanted(only, b\"{t}\") {{\n"));
+        if d.fields.is_empty() {
+            out.push_str(&format!("        if w.{snake}.get(e).is_some() {{\n"));
+            out.push_str(&format!("            json_key(out, &mut first, b\"{t}\");\n"));
+            out.push_str("            out.extend_from_slice(b\"{}\");\n");
+        } else {
+            out.push_str(&format!("        if let Some(x) = w.{snake}.get(e) {{\n"));
+            out.push_str(&format!("            json_key(out, &mut first, b\"{t}\");\n"));
+            for (i, f) in d.fields.iter().enumerate() {
+                let open = if i == 0 { "{" } else { "," };
+                out.push_str(&format!("            out.extend_from_slice(b\"{open}\\\"{}\\\":\");\n", f.name));
+                out.push_str(&format!("            {}\n", json_writer(f.ty, &f.name, schema)));
+            }
+            out.push_str("            out.push(b'}');\n");
+        }
+        out.push_str("        }\n    }\n");
+    }
+    out.push_str("    out.push(b'}');\n}\n");
 }
