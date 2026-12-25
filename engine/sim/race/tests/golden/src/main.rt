@@ -1,0 +1,673 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The race's golden replays (specs/0006-sim-physics.md, "Verification"): four races played through `sim_race`'s
+//! step, each pinned by its state hash every 60 ticks.
+//!
+//! - `lap`: the player alone on coast_loop.track: a drift, a rail crash, a respawn and a full lap.
+//! - `melee`: the player between two rivals, with punches, kicks and a mutual hit.
+//! - `traffic`: the player alone in dense traffic, with a crash into a car.
+//! - `ai`: seven rivals racing three laps with an idle player.
+//!
+//! `golden record KIND` prints the replay, its input made by a pilot that drives the player. `golden verify KIND
+//! REPLAY` plays it, checks every `h` line and that the race did what the replay is for, then checks that recording
+//! again gives the same bytes. `golden noalloc` runs 1,000 ticks of golden_lap under a counting allocator, exits 0
+//! only if they made no call to it, and prints how long a tick of golden_ai takes.
+
+#![targets("x86_64-linux")]
+
+use alloc_count::Counting;
+use app::input::SPACE;
+use app::{
+    check_file, check_schema, file_hash, read_map, read_replay, tick, verify, Actions, Game, InputFrame, InputMapper,
+    Meta, Pin, Recorder, Replay,
+};
+use components::{AiDriver, Attack, Bike, BikeMode, Car, Controls, Kind, RacePhase, Rider, SCHEMA_HASH};
+use ecs::Frame;
+use fixed::{Fx, Rng};
+use scene::FileMap;
+use sim_ai::drive;
+use sim_race::{enter, Course, MAX_RIDERS, TRAFFIC_CAP};
+use std::alloc::Heap;
+use std::io::{self, Write};
+use std::string::String;
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
+use std::vec::Vec;
+use track::{build, parse};
+use world::World;
+
+#[global_allocator]
+static HEAP: Counting = Counting(Heap, AtomicU64::new(0));
+
+const M: i64 = 65536;
+const MAP: &[u8] = b"engine/sim/testdata/racer.actions";
+const SCENE: &[u8] = b"engine/sim/testdata/race.scene";
+const COAST: &[u8] = b"engine/track/testdata/coast_loop.track";
+const BUSY: &[u8] = b"engine/sim/testdata/busy_loop.track";
+
+/// Which race.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Race {
+    Lap,
+    Melee,
+    Traffic,
+    Ai,
+}
+
+/// A race's scene, track and seed, and the most ticks it runs. Each starts from the same empty scene, with the
+/// riders `grid` puts there.
+#[derive(Clone, Copy)]
+struct Setup {
+    scene: &'static [u8],
+    track: &'static [u8],
+    seed: u64,
+    most: u64,
+}
+
+fn setup(race: Race) -> Setup {
+    match race {
+        Race::Lap => Setup { scene: SCENE, track: COAST, seed: 11, most: 9000 },
+        Race::Melee => Setup { scene: SCENE, track: COAST, seed: 12, most: 9000 },
+        Race::Traffic => Setup { scene: SCENE, track: BUSY, seed: 13, most: 6000 },
+        Race::Ai => Setup { scene: SCENE, track: COAST, seed: 14, most: 20000 },
+    }
+}
+
+fn name(race: Race) -> &'static str {
+    match race {
+        Race::Lap => "lap",
+        Race::Melee => "melee",
+        Race::Traffic => "traffic",
+        Race::Ai => "ai",
+    }
+}
+
+fn race_of(name: &str) -> Option<Race> {
+    match name {
+        "lap" => Some(Race::Lap),
+        "melee" => Some(Race::Melee),
+        "traffic" => Some(Race::Traffic),
+        "ai" => Some(Race::Ai),
+        _ => None,
+    }
+}
+
+/// The files the races read, as `main` reads them: their own IO stays there.
+#[derive(Drop)]
+struct Files {
+    scene: Vec<u8>,
+    coast: Vec<u8>,
+    busy: Vec<u8>,
+    map: Vec<u8>,
+}
+
+impl Files {
+    /// The file at `path`, empty for any other.
+    fn at(&self, path: &[u8]) -> &[u8] {
+        if path == SCENE {
+            self.scene.as_slice()
+        } else if path == COAST {
+            self.coast.as_slice()
+        } else if path == BUSY {
+            self.busy.as_slice()
+        } else if path == MAP {
+            self.map.as_slice()
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Every file the races read, relative to the workspace, or the first that can't be read.
+#[unconfined]
+#[partial]
+fn read_all() -> Result<Files, &'static str> {
+    let read = |path: &'static [u8]| -> Result<Vec<u8>, &'static str> {
+        let Ok(name) = std::str::from_utf8(path) else {
+            return Err("a path isn't text");
+        };
+        std::fs::read(name).map_err(|_| "can't read a race file: run it from the workspace")
+    };
+    Ok(Files { scene: read(SCENE)?, coast: read(COAST)?, busy: read(BUSY)?, map: read(MAP)? })
+}
+
+/// What happened in a race, counted after each tick.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    drifts: u32,
+    rail_crashes: u32,
+    car_crashes: u32,
+    respawns: u32,
+    /// The player's laps, and the riders that finished.
+    laps: u32,
+    finished: u32,
+    punches: u32,
+    kicks: u32,
+    /// Ticks with two riders hitting each other.
+    mutual: u32,
+    most_cars: u32,
+}
+
+/// The game: the race's step, and what it saw.
+#[derive(Drop)]
+struct Racing {
+    course: Course,
+    seen: Seen,
+    /// Each entity's mode after the last tick, by entity index.
+    modes: [BikeMode; 64],
+}
+
+impl Game for Racing {
+    fn step(&mut self, w: &mut World, input: &Actions, f: &Frame) {
+        self.course.step(w, input, f);
+        self.watch(w);
+    }
+}
+
+impl Racing {
+    fn watch(&mut self, w: &World) {
+        let s = &mut self.seen;
+        let mut finished: u32 = 0;
+        for i in 0..w.bike.len() {
+            let (e, b) = (w.bike.owner_at(i), *w.bike.value_at(i));
+            let at = e.index as usize;
+            let was = if at < 64 { self.modes[at] } else { b.mode };
+            if b.mode != was {
+                match b.mode {
+                    BikeMode::Drifting => s.drifts = s.drifts.saturating_add(1),
+                    BikeMode::Respawning => s.respawns = s.respawns.saturating_add(1),
+                    BikeMode::Crashing => {
+                        if near_car(w, &b) {
+                            s.car_crashes = s.car_crashes.saturating_add(1);
+                        } else {
+                            s.rail_crashes = s.rail_crashes.saturating_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if at < 64 {
+                self.modes[at] = b.mode;
+            }
+            if b.mode == BikeMode::Finished {
+                finished = finished.saturating_add(1);
+            }
+            if w.ai_driver.get(e).is_none() {
+                if let Some(p) = w.race_progress.get(e) {
+                    s.laps = p.lap as u32;
+                }
+            }
+        }
+        s.finished = finished;
+        let hits = w.ev_hit.iter_prev();
+        for h in hits {
+            match h.kind {
+                Kind::Punch => s.punches = s.punches.saturating_add(1),
+                Kind::Kick => s.kicks = s.kicks.saturating_add(1),
+            }
+            for o in hits {
+                if o.attacker == h.target && o.target == h.attacker && h.attacker.index < o.attacker.index {
+                    s.mutual = s.mutual.saturating_add(1);
+                }
+            }
+        }
+        let cars = if w.car.len() < 1000 { w.car.len() as u32 } else { 1000 };
+        s.most_cars = if cars > s.most_cars { cars } else { s.most_cars };
+    }
+}
+
+/// Whether a car is within 4 m along and 2.5 m across of `b`: a crash there is into the car.
+fn near_car(w: &World, b: &Bike) -> bool {
+    for i in 0..w.car.len() {
+        let c = w.car.value_at(i);
+        let (along, across) = ((c.s.raw as i64 - b.s.raw as i64).abs(), (c.d.raw as i64 - b.d.raw as i64).abs());
+        if along < 4 * M && across < 5 * M / 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The world `setup` loads, with its seed, the game for it, and the input map; or why not.
+fn start(race: Race, files: &Files) -> Result<(World, Racing, InputMapper), String> {
+    let s = setup(race);
+    let mut w = match scene::load(s.scene, files.at(s.scene), &FileMap::new()) {
+        Ok(w) => w,
+        Err(ds) => {
+            let why = match ds.first() {
+                Some(d) => format!("line {}: {}", d.line, d.message),
+                None => String::new(),
+            };
+            return Err(format!("the scene doesn't load: {why}"));
+        }
+    };
+    w.rng = Rng::from_seed(s.seed);
+    if !grid(race, &mut w) {
+        return Err(String::from("the scene has no room for the riders"));
+    }
+    let Ok(def) = parse(files.at(s.track)) else {
+        return Err(String::from("the track doesn't parse"));
+    };
+    let Ok(t) = build(&def) else {
+        return Err(String::from("the track doesn't build"));
+    };
+    let course = Course::new(t, &w.bike_tuning);
+    let Ok(map) = read_map(files.at(MAP)) else {
+        return Err(String::from("the input map doesn't read"));
+    };
+    Ok((w, Racing { course, seen: Seen::default(), modes: [BikeMode::Grid; 64] }, InputMapper::with_map(map)))
+}
+
+/// Seven rivals' skill, aggression and line offset, raw, as 0013's riders.txt would give them.
+const SKILL: [i32; 7] = [65536, 63570, 62259, 60948, 59638, 58327, 56361];
+const AGGRESSION: [i32; 7] = [13107, 52429, 26214, 45875, 6554, 39322, 19661];
+const BIAS: [i32; 7] = [0, 39322, -39322, 19661, -19661, 52429, -52429];
+
+/// A rival's driver.
+fn rival(skill: i32, aggression: i32, line_bias: i32) -> Option<AiDriver> {
+    Some(AiDriver {
+        skill: Fx { raw: skill },
+        aggression: Fx { raw: aggression },
+        line_bias: Fx { raw: line_bias },
+        ..AiDriver::default()
+    })
+}
+
+/// Puts `race`'s riders on the grid: the player alone 30 m past the line; or between two rivals that strike as often
+/// as any does and ride 1.2 m either side of it; or at the back of eight, in pairs 4 m apart from 30 m, 1.5 m either
+/// side of the centre. Whether there was room.
+fn grid(race: Race, w: &mut World) -> bool {
+    let at = |m: i64| Fx { raw: (m * M) as i32 };
+    match race {
+        Race::Lap | Race::Traffic => enter(w, at(30), at(0), None).is_some(),
+        Race::Melee => {
+            enter(w, at(30), at(0), None).is_some()
+                && enter(w, at(30), Fx { raw: -78643 }, rival(62259, 65536, -78643)).is_some()
+                && enter(w, at(30), Fx { raw: 78643 }, rival(62259, 65536, 78643)).is_some()
+        }
+        Race::Ai => {
+            let mut ok = true;
+            for k in 0..8usize {
+                let s = at(30 - 4 * ((7 - k) / 2) as i64);
+                let d = Fx { raw: if k % 2 == 0 { 98304 } else { -98304 } };
+                let ai = if k == 0 { None } else { rival(SKILL[k - 1], AGGRESSION[k - 1], BIAS[k - 1]) };
+                ok = ok && enter(w, s, d, ai).is_some();
+            }
+            ok
+        }
+    }
+}
+
+/// What the pilot sees: the riders and cars, and which rider is the player.
+#[derive(Clone, Copy)]
+struct View {
+    bikes: [Bike; MAX_RIDERS],
+    riders: [Rider; MAX_RIDERS],
+    ai: [Option<AiDriver>; MAX_RIDERS],
+    n: usize,
+    me: usize,
+    cars: [Car; TRAFFIC_CAP],
+    cars_n: usize,
+}
+
+fn view(w: &World) -> View {
+    let mut v = View {
+        bikes: [Bike::default(); MAX_RIDERS],
+        riders: [Rider::default(); MAX_RIDERS],
+        ai: [None; MAX_RIDERS],
+        n: 0,
+        me: 0,
+        cars: [Car::default(); TRAFFIC_CAP],
+        cars_n: 0,
+    };
+    for i in 0..w.bike.len() {
+        if v.n < MAX_RIDERS {
+            let e = w.bike.owner_at(i);
+            v.bikes[v.n] = *w.bike.value_at(i);
+            v.riders[v.n] = w.rider.get(e).copied().unwrap_or(Rider::default());
+            v.ai[v.n] = w.ai_driver.get(e).copied();
+            if v.ai[v.n].is_none() {
+                v.me = v.n;
+            }
+            v.n += 1;
+        }
+    }
+    for i in 0..w.car.len() {
+        if v.cars_n < TRAFFIC_CAP {
+            v.cars[v.cars_n] = *w.car.value_at(i);
+            v.cars_n += 1;
+        }
+    }
+    v
+}
+
+/// The input that gives `c`, with Space held if `attack`.
+fn frame(c: Controls, attack: bool) -> InputFrame {
+    let steer = c.steer.raw as i64 * 127 / M;
+    let (throttle, brake) = (c.throttle.raw as i64 * 255 / M, c.brake.raw as i64 * 255 / M);
+    let steer = if steer < -127 { -127 } else if steer > 127 { 127 } else { steer };
+    let throttle = if throttle < 0 { 0 } else if throttle > 255 { 255 } else { throttle };
+    let brake = if brake < 0 { 0 } else if brake > 255 { 255 } else { brake };
+    let keys = if attack { SPACE } else { 0 };
+    InputFrame { keys, steer: steer as i8, throttle: throttle as u8, brake: brake as u8 }
+}
+
+/// The player's driver: the rival controller at 0.95 skill, and what it has done of its script.
+#[derive(Clone, Copy)]
+struct Pilot {
+    ai: AiDriver,
+    drift: u32,
+    crashed: bool,
+    space: bool,
+}
+
+/// Whether another rider is in reach of the player for a strike: 0.4 to 1.7 m across, at most 1.2 m along.
+fn in_reach(v: &View) -> bool {
+    if v.me >= MAX_RIDERS {
+        return false;
+    }
+    let me = v.bikes[v.me];
+    let n = if v.n < MAX_RIDERS { v.n } else { MAX_RIDERS };
+    for k in 0..n {
+        let b = v.bikes[k];
+        let along = (b.s.raw as i64 - me.s.raw as i64).abs();
+        let across = (b.d.raw as i64 - me.d.raw as i64).abs();
+        if k != v.me && along <= 78643 && 26214 <= across && across <= 111411 {
+            return true;
+        }
+    }
+    false
+}
+
+impl Pilot {
+    fn new() -> Pilot {
+        let ai = AiDriver { skill: Fx { raw: 62259 }, rng: Rng::from_seed(1), ..AiDriver::default() };
+        Pilot { ai, drift: 0, crashed: false, space: false }
+    }
+
+    /// The player's input this tick in `race`.
+    fn next(&mut self, race: Race, course: &Course, w: &World) -> InputFrame {
+        if race == Race::Ai || w.race_clock.phase != RacePhase::Racing {
+            return InputFrame::NONE;
+        }
+        let v = view(w);
+        let n = if v.n < MAX_RIDERS { v.n } else { MAX_RIDERS };
+        let me = v.bikes[if v.me < MAX_RIDERS { v.me } else { 0 }];
+        let blind = race == Race::Traffic && !self.crashed && w.race_clock.ticks > 1200;
+        // Riding blind in the oncoming lane until it meets a car.
+        self.ai.line_bias = Fx { raw: if blind { -147456 } else { 0 } };
+        let cars_n = if blind { 0 } else { v.cars_n };
+        let tuning = w.bike_tuning;
+        let mut c = drive(&course.plan, &course.track, v.me, v.me, &v.bikes, &v.riders, v.n, &v.cars, cars_n, &tuning,
+            &mut self.ai);
+        match me.mode {
+            BikeMode::Crashing => self.crashed = true,
+            _ => {}
+        }
+        let t = w.race_clock.ticks;
+        if race == Race::Lap {
+            // A drift into the first right-hander, then, on the harbour straight, full lock left into the rail.
+            if self.drift < 40 && (self.drift > 0 || (t > 400 && me.speed.raw as i64 > 22 * M)) {
+                self.drift += 1;
+                c = Controls { brake: Fx { raw: 49152 }, steer: Fx { raw: 49152 }, ..c };
+            } else if !self.crashed && t > 1500 {
+                c = Controls { throttle: Fx { raw: 65536 }, brake: Fx { raw: 0 }, steer: Fx { raw: -65536 }, ..c };
+            }
+        }
+        if race == Race::Melee {
+            // Level with the nearest rival, so that each is in the other's reach.
+            let mut gap: i32 = 0;
+            for k in 0..n {
+                let ds = course.track.wrap_delta(me.s, v.bikes[k].s).raw;
+                if k != v.me && (gap == 0 || (ds as i64).abs() < (gap as i64).abs()) {
+                    gap = ds;
+                }
+            }
+            let gap = gap as i64;
+            if gap > M / 4 {
+                c = Controls { throttle: Fx { raw: 65536 }, brake: Fx { raw: 0 }, ..c };
+            } else if gap < -M / 4 {
+                c = Controls { throttle: Fx { raw: 0 }, brake: Fx { raw: 19661 }, ..c };
+            }
+        }
+        // In the melee, Space on each tick a rival strikes, which its own driver, run on a copy, foretells: both
+        // strikes start together, so each lands on the other in the same tick.
+        let mut struck = false;
+        for k in 0..n {
+            if let Some(a) = v.ai[k] {
+                let mut copy = a;
+                let moving = !matches!(v.bikes[k].mode, BikeMode::Grid | BikeMode::Crashing);
+                let rc = drive(&course.plan, &course.track, k, v.me, &v.bikes, &v.riders, v.n, &v.cars, v.cars_n,
+                    &tuning, &mut copy);
+                struck = struck || (moving && rc.attack == Attack::Auto);
+            }
+        }
+        let attack = race == Race::Melee && !self.space && struck && in_reach(&v);
+        self.space = attack;
+        frame(c, attack)
+    }
+}
+
+/// Whether `race` has run long enough: `lap` and `traffic` until a lap is done after what they're for, `melee` 1,200
+/// ticks and until it has a punch, a kick and a mutual hit, `ai` until every rival finishes.
+fn done(race: Race, w: &World, seen: &Seen) -> bool {
+    match race {
+        Race::Lap => seen.laps >= 1 && seen.respawns >= 1,
+        Race::Melee => w.tick >= 1200 && seen.punches >= 1 && seen.kicks >= 1 && seen.mutual >= 1,
+        Race::Traffic => seen.car_crashes >= 1 && seen.laps >= 1,
+        Race::Ai => seen.finished >= 7 && w.race_clock.phase == RacePhase::Racing,
+    }
+}
+
+/// The replay's header: no build stamps it, so its `engine` line is all zeros.
+fn meta(race: Race, files: &Files) -> Meta {
+    let s = setup(race);
+    let mut commit = Vec::new();
+    for _ in 0..40u32 {
+        commit.push(b'0');
+    }
+    let pin = |path: &[u8]| Pin { path: path.to_vec(), hash: file_hash(files.at(path)) };
+    let mut data = Vec::new();
+    data.push(pin(s.track));
+    data.push(pin(MAP));
+    Meta { commit, image: 0, schema: SCHEMA_HASH, scene: pin(s.scene), data, seed: s.seed, ticks: 0 }
+}
+
+/// The replay of `race`, and what happened in it.
+fn record(race: Race, files: &Files) -> Result<(Vec<u8>, Seen), String> {
+    let (mut w, mut game, mut mapper) = start(race, files)?;
+    let mut rec = Recorder::new(meta(race, files));
+    let mut pilot = Pilot::new();
+    let mut t: u64 = 0;
+    while t < setup(race).most && !done(race, &w, &game.seen) {
+        let f = pilot.next(race, &game.course, &w);
+        tick(&mut game, &mut w, &mut mapper, f);
+        rec.push(f, &w);
+        t += 1;
+    }
+    Ok((rec.finish(&w), game.seen))
+}
+
+/// Whether `seen` has what `race` is for, or what it lacks.
+fn wants(race: Race, s: &Seen) -> Option<String> {
+    let lacks = match race {
+        Race::Lap if s.drifts == 0 => "a drift",
+        Race::Lap if s.rail_crashes == 0 => "a rail crash",
+        Race::Lap if s.respawns == 0 => "a respawn",
+        Race::Lap if s.laps == 0 => "a lap",
+        Race::Melee if s.punches == 0 => "a punch",
+        Race::Melee if s.kicks == 0 => "a kick",
+        Race::Melee if s.mutual == 0 => "a mutual hit",
+        Race::Traffic if s.car_crashes == 0 => "a crash into a car",
+        Race::Traffic if s.most_cars < 20 => "dense traffic",
+        Race::Ai if s.finished < 7 => "seven rivals finishing",
+        _ => return None,
+    };
+    Some(format!(
+        "the race lacks {lacks}: it has {} drifts, {} rail and {} car crashes, {} respawns, {} laps, {} punches, {} \
+         kicks, {} mutual hits, {} finished and up to {} cars",
+        s.drifts, s.rail_crashes, s.car_crashes, s.respawns, s.laps, s.punches, s.kicks, s.mutual, s.finished,
+        s.most_cars
+    ))
+}
+
+/// Plays `text` and checks every `h` line, the files it pins, what the race is for, and that recording again gives
+/// the same bytes. Its ticks, `h` lines and what happened, or why it fails.
+fn check(race: Race, text: &[u8], files: &Files) -> Result<(u64, usize, Seen), String> {
+    let replay = read_replay(text).map_err(|d| d.message)?;
+    if let Some(d) = check_schema(&replay.meta) {
+        return Err(d.message);
+    }
+    let s = setup(race);
+    if let Some(d) = check_file(&replay.meta.scene, files.at(s.scene)) {
+        return Err(d.message);
+    }
+    for pin in replay.meta.data.iter() {
+        if let Some(d) = check_file(pin, files.at(&pin.path)) {
+            return Err(d.message);
+        }
+    }
+    let (mut w, mut game, mut mapper) = start(race, files)?;
+    if let Some((t, want, got)) = verify(&replay, &mut game, &mut w, &mut mapper).first_mismatch {
+        return Err(format!("after tick {t} the replay's hash is {want:#018x} and the world's is {got:#018x}"));
+    }
+    if let Some(why) = wants(race, &game.seen) {
+        return Err(why);
+    }
+    let (again, _) = record(race, files)?;
+    if again.as_slice() != text {
+        return Err(String::from("recording it again gives other bytes"));
+    }
+    Ok((replay.meta.ticks, replay.hashes().len(), game.seen))
+}
+
+/// A race being played from its replay.
+#[derive(Drop)]
+struct Playing {
+    w: World,
+    game: Racing,
+    mapper: InputMapper,
+    replay: Replay,
+}
+
+/// `race` set up to play `text`.
+fn play(race: Race, text: &[u8], files: &Files) -> Result<Playing, String> {
+    let replay = read_replay(text).map_err(|d| d.message)?;
+    let (w, game, mapper) = start(race, files)?;
+    Ok(Playing { w, game, mapper, replay })
+}
+
+/// `ticks` more ticks of `p`'s replay.
+fn run(p: &mut Playing, ticks: u32) {
+    for _ in 0..ticks {
+        let f = p.replay.player.next().unwrap_or(InputFrame::NONE);
+        tick(&mut p.game, &mut p.w, &mut p.mapper, f);
+    }
+}
+
+/// How many calls 1,000 ticks of golden_lap make to the allocator.
+fn calls(lap: &[u8], files: &Files) -> Result<u64, String> {
+    let mut p = play(Race::Lap, lap, files)?;
+    let before = HEAP.calls();
+    run(&mut p, 1000);
+    Ok(HEAP.calls().wrapping_sub(before))
+}
+
+/// The nanoseconds a tick of golden_ai's first 3,000 takes, at the median of three 1,000-tick runs.
+#[unconfined]
+#[partial]
+fn tick_ns(ai: &[u8], files: &Files) -> Result<u64, String> {
+    let mut p = play(Race::Ai, ai, files)?;
+    let mut runs: [u64; 3] = [0; 3];
+    for r in 0..3 {
+        let at = Instant::now();
+        run(&mut p, 1000);
+        let ns = at.elapsed().as_nanos();
+        runs[r] = if ns < 1_000_000_000_000 { ns as u64 / 1000 } else { u64::MAX };
+    }
+    let (a, b, c) = (runs[0], runs[1], runs[2]);
+    Ok(a.max(b.min(c)).min(b.max(c)))
+}
+
+const USAGE: &str =
+    "usage: golden record KIND, golden verify KIND REPLAY or golden noalloc LAP AI; KIND is lap, melee, traffic or ai";
+
+// Reading files and writing stdout may do any IO, so `main` has to be unconfined. The race it runs is proved.
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = args.get(0).map(|s| s.as_str()).unwrap_or("");
+    let files = match read_all() {
+        Ok(f) => f,
+        Err(why) => {
+            eprintln!("golden: {why}");
+            return 2;
+        }
+    };
+    if mode == "noalloc" {
+        let (Some(Ok(lap)), Some(Ok(ai))) = (args.get(1).map(std::fs::read), args.get(2).map(std::fs::read)) else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        // The allocator in use is this one: a box is one call.
+        let first = HEAP.calls();
+        let boxed = Box::new(1u32);
+        let counting = HEAP.calls() != first && *boxed == 1;
+        drop(boxed);
+        return match (calls(&lap, &files), tick_ns(&ai, &files)) {
+            (Ok(calls), Ok(ns)) => {
+                println!("golden_lap, 1,000 ticks: {calls} allocator calls; golden_ai: {ns} ns a tick");
+                if counting && calls == 0 { 0 } else { 1 }
+            }
+            (Err(why), _) | (_, Err(why)) => {
+                eprintln!("golden: {why}");
+                1
+            }
+        };
+    }
+    let Some(race) = args.get(1).and_then(|k| race_of(k)) else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    if mode == "record" {
+        return match record(race, &files) {
+            Ok((text, _)) => {
+                if io::stdout().write_all(text.as_slice()).is_err() { 3 } else { 0 }
+            }
+            Err(why) => {
+                eprintln!("golden: {why}");
+                1
+            }
+        };
+    }
+    if mode == "verify" {
+        let Some(Ok(text)) = args.get(2).map(std::fs::read) else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        let kind = name(race);
+        return match check(race, &text, &files) {
+            Ok((ticks, hashes, s)) => {
+                println!(
+                    "golden_{kind}: {ticks} ticks, {hashes} h lines match; {} drifts, {} rail and {} car crashes, \
+                     {} respawns, {} punches, {} kicks, {} mutual hits, {} finished, up to {} cars",
+                    s.drifts, s.rail_crashes, s.car_crashes, s.respawns, s.punches, s.kicks, s.mutual, s.finished,
+                    s.most_cars
+                );
+                0
+            }
+            Err(why) => {
+                println!("golden_{kind}: {why}.");
+                println!("If the change is meant, regenerate it with");
+                println!("  bazel run //engine/sim/race:golden_record -- {kind} \\");
+                println!("    engine/sim/testdata/golden_{kind}.replay");
+                println!("and say in the PR why the hashes moved.");
+                1
+            }
+        };
+    }
+    eprintln!("{USAGE}");
+    2
+}

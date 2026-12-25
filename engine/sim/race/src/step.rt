@@ -1,0 +1,438 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The race step (specs/0006-sim-physics.md, "The step"): every racer system, in 0006's order, over the `World`, for
+//! the game's schedule (0013) to call once a tick.
+//!
+//! Riders are the entities with a `Bike`, taken in entity-index order. The player is the first of them without an
+//! `AiDriver`; a rider with neither input keeps whatever `Controls` it has. Cars are the entities with a `Car`, also
+//! in entity-index order: traffic spawns an entity for each car it brings in and despawns each car it drops.
+
+use crate::contact::clamp;
+use crate::*;
+use app::Actions;
+use components::{AiDriver, Attack, Bike, BikeMode, BikeTuning, Car, Controls, RaceClock, RacePhase, RaceProgress};
+use components::{Rider, Transform, TriggerEnter};
+use ecs::{Entity, Frame, SparseSet};
+use fixed::{Angle, Fx, Rng};
+use fixed_geom::Quat;
+use sim_ai::{Plan, drive, plan};
+use sim_bike::bike_step;
+use track::Track;
+use world::{Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+/// The `attack` action's bit: the fifth action of 0013's input.actions.
+pub const ATTACK: u32 = 1 << 4;
+
+const M: i64 = 65536;
+/// The race `Rng`'s streams for traffic and for crashes. The rivals' streams are their entity indices.
+const TRAFFIC: u64 = 1 << 32;
+const CRASHES: u64 = (1 << 32) + 1;
+/// A full lean, drawn: 45°, in BAM.
+const LEAN_BAM: i64 = 8192;
+/// Half grip on a slick, but not under `BikeTuning`'s floor of 0.01.
+const GRIP_FLOOR: i32 = 656;
+
+/// What a race needs besides the `World`: its track, and the rivals' plan, made once when the track loads.
+#[derive(Drop)]
+pub struct Course {
+    pub track: Track,
+    pub plan: Plan,
+}
+
+/// The riders, in entity-index order, as the systems take them.
+#[derive(Clone, Copy)]
+struct Riders {
+    n: usize,
+    who: [Entity; MAX_RIDERS],
+    ids: [u32; MAX_RIDERS],
+    bikes: [Bike; MAX_RIDERS],
+    riders: [Rider; MAX_RIDERS],
+    race: [RaceProgress; MAX_RIDERS],
+    controls: [Controls; MAX_RIDERS],
+    ai: [AiDriver; MAX_RIDERS],
+    rival: [bool; MAX_RIDERS],
+}
+
+/// The cars, in entity-index order.
+#[derive(Clone, Copy)]
+struct Cars {
+    n: usize,
+    who: [Entity; TRAFFIC_CAP],
+    cars: [Car; TRAFFIC_CAP],
+}
+
+const NOBODY: Entity = Entity { index: 0, generation: 0 };
+
+/// Sets `e`'s value in `set` to `v` if `v` is in range, which every system's result is; otherwise it keeps the old.
+/// A writer keeps the `World`'s invariant with it.
+#[total]
+pub fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        world::stored::remove(set, e);
+        let _ = set.insert(e, v);
+    }
+}
+
+/// Whether `bike_step` moves a bike in `mode`: everything but the grid and a crash.
+#[total]
+fn moving(mode: BikeMode) -> bool {
+    match mode {
+        BikeMode::Grid | BikeMode::Crashing => false,
+        _ => true,
+    }
+}
+
+#[total]
+fn grid(phase: RacePhase) -> bool {
+    match phase {
+        RacePhase::Grid => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn racing(phase: RacePhase) -> bool {
+    match phase {
+        RacePhase::Racing => true,
+        _ => false,
+    }
+}
+
+/// Where each of the first `n` of `keys`, which differ, goes in order, smallest first: `order[rank] = k`.
+#[total]
+fn order_of(keys: &[u32; TRAFFIC_CAP], n: usize) -> [usize; TRAFFIC_CAP] {
+    let n = if n < TRAFFIC_CAP { n } else { TRAFFIC_CAP };
+    let mut order = [0usize; TRAFFIC_CAP];
+    for k in 0..n {
+        let mut rank: usize = 0;
+        for j in 0..n {
+            if keys[j] < keys[k] && rank < TRAFFIC_CAP - 1 {
+                rank += 1;
+            }
+        }
+        let rank = if rank < TRAFFIC_CAP { rank } else { TRAFFIC_CAP - 1 };
+        order[rank] = k;
+    }
+    order
+}
+
+/// The riders in `w`, with their components or the defaults.
+#[total]
+fn riders(w: &World) -> Riders {
+    let len = w.bike.len();
+    let n = if len < MAX_RIDERS { len } else { MAX_RIDERS };
+    let mut keys = [0u32; TRAFFIC_CAP];
+    for i in 0..n {
+        keys[i] = w.bike.owner_at(i).index;
+    }
+    let order = order_of(&keys, n);
+    let mut r = Riders {
+        n,
+        who: [NOBODY; MAX_RIDERS],
+        ids: [0; MAX_RIDERS],
+        bikes: [Bike::default(); MAX_RIDERS],
+        riders: [Rider::default(); MAX_RIDERS],
+        race: [RaceProgress::default(); MAX_RIDERS],
+        controls: [Controls::default(); MAX_RIDERS],
+        ai: [AiDriver::default(); MAX_RIDERS],
+        rival: [false; MAX_RIDERS],
+    };
+    for k in 0..n {
+        let i = order[k];
+        if i < w.bike.len() {
+            let e = w.bike.owner_at(i);
+            r.who[k] = e;
+            r.ids[k] = e.index;
+            r.bikes[k] = *w.bike.value_at(i);
+            r.riders[k] = match w.rider.get(e) {
+                Some(x) => *x,
+                None => Rider::default(),
+            };
+            r.race[k] = match w.race_progress.get(e) {
+                Some(x) => *x,
+                None => RaceProgress::default(),
+            };
+            r.controls[k] = match w.controls.get(e) {
+                Some(x) => *x,
+                None => Controls::default(),
+            };
+            if let Some(a) = w.ai_driver.get(e) {
+                r.ai[k] = *a;
+                r.rival[k] = true;
+            }
+        }
+    }
+    r
+}
+
+/// The cars in `w`.
+#[total]
+fn cars(w: &World) -> Cars {
+    let len = w.car.len();
+    let n = if len < TRAFFIC_CAP { len } else { TRAFFIC_CAP };
+    let mut keys = [0u32; TRAFFIC_CAP];
+    for i in 0..n {
+        keys[i] = w.car.owner_at(i).index;
+    }
+    let order = order_of(&keys, n);
+    let mut c = Cars { n, who: [NOBODY; TRAFFIC_CAP], cars: [Car::default(); TRAFFIC_CAP] };
+    for k in 0..n {
+        let i = order[k];
+        if i < w.car.len() {
+            c.who[k] = w.car.owner_at(i);
+            c.cars[k] = *w.car.value_at(i);
+        }
+    }
+    c
+}
+
+/// The first rider without an `AiDriver`, or `n` if every rider has one.
+#[total]
+fn player(r: &Riders) -> usize {
+    let n = if r.n < MAX_RIDERS { r.n } else { MAX_RIDERS };
+    let mut p = n;
+    for k in 0..n {
+        if !r.rival[k] && p == n {
+            p = k;
+        }
+    }
+    p
+}
+
+/// `t` with half the grip, for a rider on a slick.
+#[total]
+fn slick(t: BikeTuning) -> BikeTuning {
+    let half = t.grip_rate.raw / 2;
+    BikeTuning { grip_rate: Fx { raw: if half > GRIP_FLOOR { half } else { GRIP_FLOOR } }, ..t }
+}
+
+/// Rider `k`'s components back into `w`.
+#[total]
+fn store_rider(w: &mut World, r: &Riders, k: usize) {
+    if k < MAX_RIDERS {
+        let e = r.who[k];
+        put(&mut w.bike, e, r.bikes[k]);
+        put(&mut w.rider, e, r.riders[k]);
+        put(&mut w.race_progress, e, r.race[k]);
+        put(&mut w.controls, e, r.controls[k]);
+        if r.rival[k] {
+            put(&mut w.ai_driver, e, r.ai[k]);
+        }
+    }
+}
+
+/// Car slot `i` back into `w`, where `old` cars were and `n` are now: an entity spawned for a new car if there is
+/// room, and a dropped car's despawned. How many cars there are now: `i` if a new car found no room.
+#[total]
+fn store_car(w: &mut World, c: &mut Cars, i: usize, old: usize, n: usize) -> usize {
+    if i >= TRAFFIC_CAP {
+        return n;
+    }
+    if i < n {
+        if i >= old {
+            match w.entities.spawn() {
+                Ok(e) => c.who[i] = e,
+                Err(_) => return i,
+            }
+        }
+        put(&mut w.car, c.who[i], c.cars[i]);
+    } else if i < old {
+        let _ = w.despawn(c.who[i]);
+    }
+    n
+}
+
+/// The pose of something at `s` and `d` on `track`, turned `heading` from the road and leaning `lean` (+ right).
+#[total]
+fn pose(track: &Track, s: Fx, d: Fx, heading: Angle, lean: Fx) -> Transform {
+    let p = track.sample_at(s);
+    // A track's heading is clockwise from −z; a yaw is anticlockwise about +y.
+    let road = Angle::atan2(p.tangent.x, Fx { raw: -clamp(p.tangent.z.raw as i64, -M, M) as i32 });
+    let yaw = Angle { bam: 0 }.sub(road.add(heading));
+    // Leaning right is a negative roll about the forward axis, −z.
+    let roll = clamp(lean.raw as i64, -M, M) * LEAN_BAM / M;
+    let roll = Angle { bam: (-roll).rem_euclid(65536) as u16 };
+    let rot = Quat::from_yaw_pitch_roll(yaw, Angle { bam: 0 }, roll);
+    Transform { pos: track.to_world(s, d, Fx { raw: 0 }), rot, scale: Fx { raw: 65536 } }
+}
+
+/// The race Rng's traffic and crash streams for this tick, and the race Rng moved on a tick.
+#[total]
+fn streams(w: &mut World) -> (Rng, Rng) {
+    let (traffic, crash) = (w.rng.fork(TRAFFIC), w.rng.fork(CRASHES));
+    let _ = w.rng.next_u64();
+    (traffic, crash)
+}
+
+/// The race clock, if it is in range, which `race_clock` keeps it.
+#[total]
+fn set_clock(w: &mut World, clock: RaceClock) {
+    if clock.valid() {
+        w.race_clock = clock;
+    }
+}
+
+/// The events sent this tick become the ones read next tick.
+#[total]
+fn swap_events(w: &mut World) {
+    w.ev_hit.swap();
+    w.ev_trigger_enter.swap();
+}
+
+/// `Transform` for `e`, from `pose`.
+#[total]
+fn place(w: &mut World, e: Entity, t: Transform) {
+    put(&mut w.transform, e, t);
+}
+
+/// Rider `k`'s hit and trigger this tick, as events.
+#[total]
+fn send(w: &mut World, r: &Riders, k: usize, hit: Option<Hit>, entered: Option<components::Trigger>) {
+    if k >= MAX_RIDERS {
+        return;
+    }
+    if let Some(h) = hit {
+        let (a, b) = (h.attacker as usize, h.target as usize);
+        if a < MAX_RIDERS && b < MAX_RIDERS {
+            let _ = w.ev_hit.send(components::Hit { attacker: r.who[a], target: r.who[b], kind: h.kind });
+        }
+    }
+    if let Some(trigger) = entered {
+        let _ = w.ev_trigger_enter.send(TriggerEnter { rider: r.who[k], trigger });
+    }
+}
+
+/// Spawns a rider on the grid at `s` and `d`, a rival driven by `ai` if one is given: its bike, rider, progress and
+/// controls. None if the world has no room for it.
+#[total]
+pub fn enter(w: &mut World, s: Fx, d: Fx, ai: Option<AiDriver>) -> Option<Entity> {
+    if w.bike.len() >= MAX_RIDERS {
+        return None;
+    }
+    let Ok(e) = w.entities.spawn() else {
+        return None;
+    };
+    put(&mut w.bike, e, Bike { s, prev_s: s, d, ..Bike::default() });
+    put(&mut w.rider, e, Rider::default());
+    put(&mut w.race_progress, e, RaceProgress::default());
+    put(&mut w.controls, e, Controls::default());
+    if let Some(a) = ai {
+        put(&mut w.ai_driver, e, a);
+    }
+    Some(e)
+}
+
+impl Course {
+    /// The course for `track`, with its plan for bikes tuned as `tuning`.
+    pub fn new(track: Track, tuning: &BikeTuning) -> Course {
+        let v_max = Fx { raw: clamp(tuning.v_max.raw as i64, M, 80 * M) as i32 };
+        let plan = plan(&track, v_max);
+        Course { track, plan }
+    }
+
+    /// One tick of the race, in 0006's order: `player_controls → race_clock → ai_controls → bike_dynamics →
+    /// traffic_update → sort_by_s → rider_contacts → car_contacts → melee_select → melee_apply → crash_respawn →
+    /// progress → triggers → transforms_from_track → events_swap`. It allocates nothing.
+    #[total]
+    pub fn step(&self, w: &mut World, actions: &Actions, f: &Frame) {
+        let t = &self.track;
+        let mut r = riders(w);
+        let mut c = cars(w);
+        let n = if r.n < MAX_RIDERS { r.n } else { MAX_RIDERS };
+        let old_cars = c.n;
+        let me = player(&r);
+        let p = if me < n { me } else { 0 };
+        let tuning = w.bike_tuning;
+        // Each rival draws from its own stream of the race Rng, set while the race is on the grid; traffic and
+        // crashes draw from theirs, and the race Rng moves on a tick.
+        if grid(w.race_clock.phase) {
+            for k in 0..n {
+                r.ai[k] = AiDriver { rng: w.rng.fork(r.ids[k] as u64), ..r.ai[k] };
+            }
+        }
+        let (mut traffic_rng, mut crash_rng) = streams(w);
+        // player_controls
+        if me < n {
+            let attack = if actions.pressed & ATTACK != 0 { Attack::Auto } else { Attack::None };
+            let (throttle, brake, steer) = (actions.throttle, actions.brake, actions.steer);
+            r.controls[me] = Controls { throttle, brake, steer, attack };
+        }
+        // race_clock
+        let clock = race_clock(w.race_clock, &mut r.bikes, n);
+        // ai_controls
+        for k in 0..n {
+            if r.rival[k] && moving(r.bikes[k].mode) {
+                let (bikes, riders) = (r.bikes, r.riders);
+                r.controls[k] = drive(&self.plan, t, k, p, &bikes, &riders, n, &c.cars, c.n, &tuning, &mut r.ai[k]);
+            }
+        }
+        // bike_dynamics, at half grip on a slick
+        for k in 0..n {
+            let b = r.bikes[k];
+            let tk = if r.riders[k].slick > 0 { slick(tuning) } else { tuning };
+            if moving(b.mode) && b.in_range() && tk.in_range() {
+                r.bikes[k] = bike_step(b, r.controls[k], &tk, t);
+            }
+        }
+        // traffic_update
+        let player_bike = r.bikes[p];
+        c.n = traffic(t, &mut c.cars, c.n, &player_bike, &r.bikes, n, &mut traffic_rng);
+        // sort_by_s and rider_contacts
+        let mut invuln = [0u16; MAX_RIDERS];
+        for k in 0..n {
+            invuln[k] = r.riders[k].invuln;
+        }
+        let pushes = contacts(t, &r.bikes, &r.ids, &invuln, n);
+        for k in 0..n {
+            let b = r.bikes[k];
+            if b.in_range() {
+                r.bikes[k] = apply(b, pushes[k]);
+            }
+        }
+        // car_contacts
+        car_contacts(t, &mut r.bikes, n, &mut c.cars, c.n);
+        // melee_select and melee_apply
+        let mut attack = [Attack::None; MAX_RIDERS];
+        for k in 0..n {
+            attack[k] = r.controls[k].attack;
+        }
+        let hits = melee(t, &mut r.bikes, &mut r.riders, &attack, &r.ids, n, f.tick);
+        // crash_respawn: render would draw each tumble from its seed, which nothing keeps yet.
+        let _ = crashes(t, &mut r.bikes, &mut r.riders, &r.ids, n, &c.cars, c.n, &mut crash_rng);
+        // progress
+        if racing(clock.phase) {
+            progress(t, &mut r.bikes, &mut r.riders, &mut r.race, n, clock.ticks);
+        }
+        // triggers
+        let entered = triggers(t, &mut r.bikes, &mut r.riders, n, &tuning);
+        // Back into the world, with this tick's events.
+        set_clock(w, clock);
+        for k in 0..n {
+            store_rider(w, &r, k);
+            send(w, &r, k, hits[k], entered[k]);
+        }
+        let (old, mut now) = (if old_cars < TRAFFIC_CAP { old_cars } else { TRAFFIC_CAP }, c.n);
+        for i in 0..TRAFFIC_CAP {
+            now = store_car(w, &mut c, i, old, now);
+        }
+        c.n = if now < TRAFFIC_CAP { now } else { TRAFFIC_CAP };
+        // transforms_from_track
+        for k in 0..n {
+            let b = r.bikes[k];
+            place(w, r.who[k], pose(t, b.s, b.d, b.heading, b.lean));
+        }
+        for i in 0..c.n {
+            let car = c.cars[i];
+            let heading = Angle { bam: if car.dir < 0 { 32768 } else { 0 } };
+            place(w, c.who[i], pose(t, car.s, car.d, heading, Fx { raw: 0 }));
+        }
+        // events_swap
+        swap_events(w);
+    }
+}

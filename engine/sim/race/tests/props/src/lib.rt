@@ -1,0 +1,337 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! sim_race's property tests (specs/0006-sim-physics.md, "Verification"): 1,000 seeds of 600 ticks of random
+//! `Controls` on coast_loop.track, checking the race's invariants after every tick; a mirrored race giving the
+//! mirrored outcome; and the same traffic from the same seed. This is their harness; the tests are in `props`.
+//!
+//! Each test races 1,000 seeds for 600 ticks after the countdown, every rider driven by random `Controls`, each held
+//! for 1 to 60 ticks: the player's through `Actions`, the others' written to the world before each step.
+
+use app::Actions;
+use components::{Attack, BikeMode, BikeTuning, Controls, RacePhase};
+use ecs::{DT, Entity, Frame};
+use fixed::{Fx, Rng};
+use sim_race::{ATTACK, Course, MAX_RIDERS, enter, put};
+use std::string::String;
+use track::{Barrier, build, parse};
+use world::{Capacities, World};
+
+const M: i64 = 65536;
+pub(crate) const SEEDS: u64 = 1000;
+pub(crate) const TICKS: u32 = 600;
+
+/// engine/track/testdata/coast_loop.track, without its traffic line, which `COAST` adds back.
+pub(crate) const PLAIN: &str = "mimesis-track 1
+track \"Harbour Loop\"
+seed 7
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 300
+segment curve right radius 90 angle 60 bank 4
+segment hill rise 8 length 120
+segment curve left radius 60 angle 40
+segment curve right radius 32 angle 160
+segment straight 620
+segment curve right radius 70 angle 100 bank 5
+segment straight 116
+segment curve right radius 50 angle 80
+segment hill rise -8 length 161
+close auto
+feature cliffs side left from 0 to 550
+feature lighthouse at 600 side left
+feature sea side right from 646 to 1265
+feature lamps every 40 side right
+feature tunnel from 1390 to 1500
+checkpoint at 600
+checkpoint at 1200
+";
+
+/// `PLAIN` mirrored: each curve turns the other way and each feature is on the other side.
+pub(crate) const MIRRORED: &str = "mimesis-track 1
+track \"Harbour Loop\"
+seed 7
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 300
+segment curve left radius 90 angle 60 bank 4
+segment hill rise 8 length 120
+segment curve right radius 60 angle 40
+segment curve left radius 32 angle 160
+segment straight 620
+segment curve left radius 70 angle 100 bank 5
+segment straight 116
+segment curve left radius 50 angle 80
+segment hill rise -8 length 161
+close auto
+feature cliffs side right from 0 to 550
+feature lighthouse at 600 side right
+feature sea side left from 646 to 1265
+feature lamps every 40 side left
+feature tunnel from 1390 to 1500
+checkpoint at 600
+checkpoint at 1200
+";
+
+#[partial]
+pub(crate) fn course(text: &str, traffic: bool) -> Course {
+    let mut text = String::from(text);
+    if traffic {
+        text.push_str("traffic density 0.6\n");
+    }
+    match parse(text.as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => Course::new(t, &BikeTuning::default()),
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// A world seeded `seed` with `riders` riders on the grid in pairs 4 m apart from 30 m, 1.5 m either side of the
+/// centre, or one on the centreline; none of them a rival, so all but the first keep the controls the test writes.
+#[partial]
+pub(crate) fn world(riders: usize, seed: u64) -> (World, [Entity; MAX_RIDERS]) {
+    let Ok(mut w) = World::new(&Capacities::new(64)) else {
+        panic!();
+    };
+    let mut who = [Entity { index: 0, generation: 0 }; MAX_RIDERS];
+    for k in 0..riders {
+        assert!(k < MAX_RIDERS);
+        let s = Fx { raw: ((30 - 4 * (k / 2) as i64) * M) as i32 };
+        let d = Fx { raw: if riders == 1 { 0 } else if k % 2 == 0 { 98304 } else { -98304 } };
+        match enter(&mut w, s, d, None) {
+            Some(e) => who[k] = e,
+            None => panic!(),
+        }
+    }
+    w.rng = Rng::from_seed(seed);
+    (w, who)
+}
+
+/// A rider's random driving: new controls held for 1 to 60 ticks.
+#[derive(Clone, Copy)]
+pub(crate) struct Random {
+    rng: Rng,
+    c: Controls,
+    left: u32,
+}
+
+impl Random {
+    pub(crate) fn new(seed: u64, k: u64) -> Random {
+        Random { rng: Rng::from_seed(seed).fork(k), c: Controls::default(), left: 0 }
+    }
+
+    /// This tick's controls, striking sometimes if `strikes`.
+    pub(crate) fn next(&mut self, strikes: bool) -> Controls {
+        if self.left == 0 {
+            let throttle = self.rng.unit();
+            let brake = if self.rng.chance(Fx { raw: 16384 }) { self.rng.unit() } else { Fx::ZERO };
+            let steer = self.rng.range(Fx { raw: -65536 }, Fx { raw: 65536 });
+            let strike = self.rng.chance(Fx { raw: 13107 });
+            let attack = if strikes && strike { Attack::Auto } else { Attack::None };
+            self.c = Controls { throttle, brake, steer, attack };
+            self.left = 1 + self.rng.below(60);
+        }
+        self.left = if self.left > 0 { self.left - 1 } else { 0 };
+        self.c
+    }
+}
+
+/// The actions that give the player `c`.
+pub(crate) fn act(c: Controls) -> Actions {
+    let pressed = if c.attack == Attack::Auto { ATTACK } else { 0 };
+    Actions { held: 0, pressed, released: 0, steer: c.steer, throttle: c.throttle, brake: c.brake }
+}
+
+/// Writes `c` as `e`'s controls.
+pub(crate) fn drive(w: &mut World, e: Entity, c: Controls) {
+    put(&mut w.controls, e, c);
+}
+
+/// One step with `a`, moving the world's tick on.
+#[partial]
+pub(crate) fn go(c: &Course, w: &mut World, a: &Actions) {
+    c.step(w, a, &Frame { tick: w.tick, dt: DT });
+    assert!(w.tick < 1000000);
+    w.tick += 1;
+}
+
+/// Steps with no input until the race is on: 1 to leave the grid and 180 of countdown.
+#[partial]
+pub(crate) fn to_the_start(c: &Course, w: &mut World) {
+    for _ in 0..181 {
+        go(c, w, &act(Controls::default()));
+    }
+    assert!(w.race_clock.phase == RacePhase::Racing);
+}
+
+/// What a rider was after the last tick, by entity index: where it was along the track, its distance, laps, mode
+/// and timer, and the ticks since its last crash began, until it rides again, not counting those it was held for.
+#[derive(Clone, Copy)]
+pub(crate) struct Was {
+    s: i32,
+    dist: i64,
+    lap: u8,
+    mode: BikeMode,
+    timer: u16,
+    crashed: u32,
+    held: u32,
+}
+
+/// Whether a bike is under its rider's control.
+pub(crate) fn ridden(m: BikeMode) -> bool {
+    match m {
+        BikeMode::Riding | BikeMode::Drifting | BikeMode::Wheelie | BikeMode::Wobble | BikeMode::Finished => true,
+        _ => false,
+    }
+}
+
+/// What each rider is now, by entity index.
+#[partial]
+pub(crate) fn now(w: &World) -> [Was; 64] {
+    let mut was = [Was { s: 0, dist: 0, lap: 0, mode: BikeMode::Grid, timer: 0, crashed: 0, held: 0 }; 64];
+    for i in 0..w.bike.len() {
+        let (e, b) = (w.bike.owner_at(i), *w.bike.value_at(i));
+        let lap = match w.race_progress.get(e) {
+            Some(p) => p.lap,
+            None => panic!(),
+        };
+        let at = e.index as usize;
+        assert!(at < 64);
+        was[at] = Was { s: b.s.raw, dist: b.dist.raw, lap, mode: b.mode, timer: b.timer, crashed: 0, held: 0 };
+    }
+    was
+}
+
+/// How far a rider moved along a loop of `length` from `from` to `to`, raw: the shorter way round.
+pub(crate) fn moved(from: i32, to: i32, length: i32) -> i64 {
+    let (ds, l) = (to as i64 - from as i64, length as i64);
+    if ds > l / 2 {
+        ds - l
+    } else if ds < -l / 2 {
+        ds + l
+    } else {
+        ds
+    }
+}
+
+/// After a tick: every component in range, every rider inside the rails, laps not fallen, `dist` moved the way the
+/// rider did along the track, balance at most 100, and no crash more than 151 ticks without riding again.
+///
+/// 0006's kinematics add `ds = speed · cos(course) · dt / (1 − κ·d)` to `dist`, so it falls for a rider facing
+/// backwards, which random controls make of most riders sooner or later; "`dist` never decreases" holds for a rider
+/// moving forwards, which is what this checks: `dist` falls only when the rider went backwards along the track, and
+/// rises only when it went forwards or from 0, where `dist` stops (a tick can hold both a step backwards and a crash
+/// slide forwards).
+///
+/// A crashed bike respawns where nobody would overlap it, so a crowd level with it holds it at the end of its 90
+/// ticks until a spot clears; the 151 ticks don't count the ticks it was held.
+#[partial]
+pub(crate) fn check(c: &Course, w: &World, was: &mut [Was; 64]) {
+    for i in 0..w.bike.len() {
+        let (e, b) = (w.bike.owner_at(i), *w.bike.value_at(i));
+        assert!(b.in_range());
+        let at = e.index as usize;
+        assert!(at < 64);
+        let road = c.track.sample_at(b.s);
+        let edge = road.half_width.raw as i64 + road.shoulder.raw as i64;
+        let barrier = if b.d.raw >= 0 { road.barrier_r } else { road.barrier_l };
+        let wall = match barrier {
+            Barrier::None => 12 * M,
+            _ => edge,
+        };
+        let d = b.d.raw as i64;
+        assert!(-wall <= d && d <= wall);
+        let ds = moved(was[at].s, b.s.raw, c.track.length.raw);
+        let (fell, rose) = (b.dist.raw < was[at].dist, b.dist.raw > was[at].dist);
+        assert!((!fell || ds < 0) && (!rose || ds > 0 || was[at].dist == 0));
+        let lap = match w.race_progress.get(e) {
+            Some(p) => p.lap,
+            None => panic!(),
+        };
+        assert!(lap >= was[at].lap);
+        let crashing = b.mode == BikeMode::Crashing;
+        let held = crashing && was[at].mode == BikeMode::Crashing && b.timer == 90 && was[at].timer == 90;
+        let (crashed, held) = if crashing && was[at].mode != BikeMode::Crashing {
+            (1, 0)
+        } else if was[at].crashed > 0 && !ridden(b.mode) {
+            let was_at = was[at];
+            if held {
+                (was_at.crashed, was_at.held.saturating_add(1))
+            } else {
+                (was_at.crashed.saturating_add(1), was_at.held)
+            }
+        } else {
+            (0, 0)
+        };
+        assert!(crashed <= 151 && held < 600);
+        was[at] = Was { s: b.s.raw, dist: b.dist.raw, lap, mode: b.mode, timer: b.timer, crashed, held };
+    }
+    for i in 0..w.rider.len() {
+        let r = w.rider.value_at(i);
+        assert!(r.in_range() && r.balance <= 100);
+    }
+    for i in 0..w.race_progress.len() {
+        assert!(w.race_progress.value_at(i).in_range());
+    }
+    for i in 0..w.controls.len() {
+        assert!(w.controls.value_at(i).in_range());
+    }
+    for i in 0..w.car.len() {
+        assert!(w.car.value_at(i).in_range());
+    }
+}
+
+/// Seeds `from` to `to`, each eight riders racing with traffic: the invariants after every tick. How many crashes
+/// and strikes there were, so that a test can see they happened.
+#[partial]
+pub(crate) fn race(from: u64, to: u64) -> (u32, u32) {
+    let c = course(PLAIN, true);
+    let (mut crashes, mut hits) = (0u32, 0u32);
+    for seed in from..to {
+        let (mut w, who) = world(MAX_RIDERS, seed);
+        to_the_start(&c, &mut w);
+        let mut drivers = [Random::new(seed, 0); MAX_RIDERS];
+        for k in 0..MAX_RIDERS {
+            drivers[k] = Random::new(seed, k as u64);
+        }
+        let mut was = now(&w);
+        for _ in 0..TICKS {
+            let mut player = Controls::default();
+            for k in 0..MAX_RIDERS {
+                let ck = drivers[k].next(true);
+                if k == 0 {
+                    player = ck;
+                } else {
+                    drive(&mut w, who[k], ck);
+                }
+            }
+            go(&c, &mut w, &act(player));
+            check(&c, &w, &mut was);
+            for i in 0..w.bike.len() {
+                let b = w.bike.value_at(i);
+                let at = w.bike.owner_at(i).index as usize;
+                if at < 64 && was[at].crashed == 1 && b.mode == BikeMode::Crashing && crashes < 1000000 {
+                    crashes += 1;
+                }
+            }
+            let n = w.ev_hit.iter_prev().len();
+            hits = if hits < 1000000 && n < 1000 { hits + n as u32 } else { hits };
+        }
+    }
+    (crashes, hits)
+}
+
+/// `c` steered the other way.
+pub(crate) fn mirror(c: Controls) -> Controls {
+    let steer = c.steer.raw as i64;
+    Controls { steer: Fx { raw: (if steer < -M { M } else if steer > M { -M } else { -steer }) as i32 }, ..c }
+}
+
+#[cfg(test)]
+mod props;

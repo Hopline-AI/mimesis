@@ -1,0 +1,26 @@
+mimesis-track 1
+track "Busy Harbour Loop"
+seed 7
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 300
+segment curve right radius 90 angle 60 bank 4
+segment hill rise 8 length 120
+segment curve left radius 60 angle 40
+segment curve right radius 32 angle 160          # lighthouse hairpin
+segment straight 620                             # harbour straight
+segment curve right radius 70 angle 100 bank 5
+segment straight 116
+segment curve right radius 50 angle 80
+segment hill rise -8 length 161
+close auto
+feature cliffs side left from 0 to 550
+feature lighthouse at 600 side left
+feature sea side right from 646 to 1265
+feature lamps every 40 side right
+feature tunnel from 1390 to 1500
+traffic density 3 oncoming 0.5
+checkpoint at 600
+checkpoint at 1200

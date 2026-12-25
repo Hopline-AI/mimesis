@@ -1,0 +1,8 @@
+mimesis-input 1
+# specs/0013-game-racer.md's layout, without its F11 line, which 0005's keys don't have
+action throttle hold Up
+action brake hold Down
+action steer_left hold Left
+action steer_right hold Right
+action attack tap Space|Return
+action pause tap Escape

@@ -1,0 +1,28 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# sim_race's property tests (specs/0006-sim-physics.md, "Verification"), in a crate of their own so that
+# //engine/sim/race:props runs only them.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "props",
+    deps = [
+        "//engine/app",
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/sim/race:sim_race",
+        "//engine/track",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "medium",
+    crate = ":props",
+    visibility = ["//engine/sim/race:__pkg__"],
+)

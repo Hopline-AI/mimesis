@@ -116,7 +116,7 @@ fn in_way(v: View, ahead: i64, closing: i64, at: i64, to: i64) -> bool {
 }
 
 /// The slowest along-track speed, raw, of what is in the way of a path to `to`: a car, or another rider going
-/// slower; none if nothing is.
+/// slower or standing; none if nothing is.
 #[total]
 fn blocker(
     track: &Track,
@@ -133,7 +133,7 @@ fn blocker(
     for j in 0..n {
         let b = bikes[j];
         let theirs = clamp(b.speed.raw as i64, 0, 80 * M);
-        if theirs < speed && in_way(v, along(track, v.s, b.s), speed - theirs, b.d.raw as i64, to) {
+        if (theirs < speed || theirs == 0) && in_way(v, along(track, v.s, b.s), speed - theirs, b.d.raw as i64, to) {
             slowest = Some(match slowest {
                 Some(x) if x < theirs => x,
                 _ => theirs,

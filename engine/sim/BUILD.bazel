@@ -8,3 +8,10 @@ filegroup(
     srcs = ["components.txt"],
     visibility = ["//tools/schemagen:__pkg__"],
 )
+
+# The race's scenes, tracks, input map and golden replays (specs/0006-sim-physics.md, "Verification").
+filegroup(
+    name = "testdata",
+    srcs = glob(["testdata/**"]),
+    visibility = ["//engine/sim/race:__pkg__"],
+)

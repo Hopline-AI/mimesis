@@ -1,20 +1,26 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# sim_race: the race (specs/0006-sim-physics.md, "Contacts, combat, crashes (sim_race)"). So far the neighbour
-# order, rider-vs-rider contact, melee, crashes and respawns, traffic, and progress.
+# sim_race: the race (specs/0006-sim-physics.md, "Contacts, combat, crashes (sim_race)"): the neighbour order,
+# rider-vs-rider contact, melee, crashes and respawns, traffic, progress, and the step that runs them over the World.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 rattle_library(
     name = "sim_race",
     visibility = ["//visibility:public"],
     deps = [
+        "//engine/app",
         "//engine/components",
+        "//engine/ecs",
         "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
         "//engine/sim/ai:sim_ai",
         "//engine/sim/bike:sim_bike",
         "//engine/track",
+        "//engine/world",
         "@rattle//library/std",
     ],
 )
@@ -34,4 +40,51 @@ test_suite(
 test_suite(
     name = "ai_tests",
     tests = [":unit"],
+)
+
+# The property tests (specs/0006-sim-physics.md, "Verification"), in engine/sim/race/tests/props.
+test_suite(
+    name = "props",
+    tests = ["//engine/sim/race/tests/props:unit"],
+)
+
+# The race's data: scenes, tracks, the input map and the golden replays.
+_GOLDEN_DATA = [
+    "//engine/sim:testdata",
+    "//engine/sim/race/tests/golden",
+    "//engine/track:testdata/coast_loop.track",
+]
+
+# The golden replays (specs/0006-sim-physics.md, "Verification"): every `h` line of each of
+# engine/sim/testdata/golden_{lap,melee,traffic,ai}.replay matches, each race does what it is for, and recording it
+# again gives the same bytes.
+sh_test(
+    name = "golden",
+    size = "medium",
+    srcs = ["tests/golden.sh"],
+    args = [
+        "$(rootpath //engine/sim/race/tests/golden)",
+        "verify",
+    ],
+    data = _GOLDEN_DATA,
+)
+
+# 1,000 ticks of golden_lap make no call to the allocator.
+sh_test(
+    name = "no_alloc",
+    size = "small",
+    srcs = ["tests/golden.sh"],
+    args = [
+        "$(rootpath //engine/sim/race/tests/golden)",
+        "noalloc",
+    ],
+    data = _GOLDEN_DATA,
+)
+
+# `bazel run //engine/sim/race:golden_record -- KIND engine/sim/testdata/golden_KIND.replay` records one again.
+sh_binary(
+    name = "golden_record",
+    srcs = ["tests/golden_record.sh"],
+    args = ["$(rootpath //engine/sim/race/tests/golden)"],
+    data = _GOLDEN_DATA,
 )
