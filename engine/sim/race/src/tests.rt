@@ -189,6 +189,23 @@ fn overlapping_riders_separate_by_half_the_overlap_each() {
 
 #[test]
 #[partial]
+fn a_push_stops_at_the_rail_and_runs_on_where_there_is_none() {
+    let t = straight();
+    // 0.2 m apart, the outer 5 cm inside the rail at 6 m: its 0.125 m push stops at the rail, on either side.
+    let p = touch(&t, &two(bike(100 * M, -389939, 0, 20 * M), bike(100 * M, -376832, 0, 20 * M)), &IDS, 2);
+    assert!(p[0].d == -3277 && p[1].d == 8192);
+    let p = touch(&t, &two(bike(100 * M, 376832, 0, 20 * M), bike(100 * M, 389939, 0, 20 * M)), &IDS, 2);
+    assert!(p[0].d == -8192 && p[1].d == 3277);
+    // With no barrier on that side, the road runs on to 12 m.
+    let mut text = String::from("mimesis-track 1\ntrack \"Open\"\nstart 0 0 0 heading 0\n");
+    text.push_str("segment straight 2000\nsegment straight 2000\nsegment straight 1000\nbarrier none side left\n");
+    let open = track(&text);
+    let p = touch(&open, &two(bike(100 * M, -389939, 0, 20 * M), bike(100 * M, -376832, 0, 20 * M)), &IDS, 2);
+    assert!(p[0].d == -8192 && p[1].d == 8192);
+}
+
+#[test]
+#[partial]
 fn closing_riders_exchange_lateral_velocity_at_restitution_0_4_and_wobble_above_3_m_s() {
     let t = straight();
     // 2 m/s each, closing at 4: each changes by 0.7 · 4 = 2.8 m/s, leaving ∓0.8.

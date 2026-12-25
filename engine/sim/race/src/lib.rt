@@ -1,15 +1,16 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The race (specs/0006-sim-physics.md, "Contacts, combat, crashes (sim_race)"). So far the order riders and cars are
-//! walked in, rider-vs-rider contact, melee, crashes and respawns, traffic, and progress: the race clock, laps, the
-//! ranking, wrong way and triggers.
+//! The race (specs/0006-sim-physics.md, "Contacts, combat, crashes (sim_race)"): the order riders and cars are walked
+//! in, rider-vs-rider contact, melee, crashes and respawns, traffic, progress (the race clock, laps, the ranking, wrong
+//! way and triggers), and the step that runs them all over the `World`.
 
 mod contact;
 mod crash;
 mod melee;
 mod order;
 mod progress;
+mod step;
 mod traffic;
 
 pub use contact::{Push, apply, contacts};
@@ -17,6 +18,7 @@ pub use crash::{TRAFFIC_CAP, crash_tick, crashes};
 pub use melee::{Hit, melee, struck};
 pub use order::{MAX_BODIES, MAX_RIDERS, Place, sort};
 pub use progress::{progress, race_clock, ranking, triggers};
+pub use step::{ATTACK, Course, enter, put};
 pub use traffic::{car_contacts, traffic};
 
 #[cfg(test)]
@@ -27,6 +29,8 @@ mod crash_tests;
 mod melee_tests;
 #[cfg(test)]
 mod progress_tests;
+#[cfg(test)]
+mod step_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

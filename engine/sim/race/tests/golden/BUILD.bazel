@@ -1,0 +1,29 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The race's golden replays and its allocation check (specs/0006-sim-physics.md, "Verification"): one program that
+# records and verifies engine/sim/testdata/golden_*.replay and counts the allocator calls of 1,000 ticks. Built at O3
+# as one program, so the time it prints for a tick is a release build's.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "golden",
+    const_eval = True,
+    o3 = True,
+    visibility = ["//engine/sim/race:__pkg__"],
+    whole_program = True,
+    deps = [
+        "//engine/app",
+        "//engine/app/alloc_count",
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/scene",
+        "//engine/sim/ai:sim_ai",
+        "//engine/sim/race:sim_race",
+        "//engine/track",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)

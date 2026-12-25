@@ -1,0 +1,106 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The property tests, on the harness in lib.rt.
+
+use crate::*;
+use components::{BikeMode, Controls};
+use sim_race::MAX_RIDERS;
+
+#[test]
+#[partial]
+fn ranges_rails_laps_balance_and_respawns_hold_over_seeds_0_to_250() {
+    let (crashes, hits) = race(0, 250);
+    assert!(crashes > 0 && hits > 0);
+}
+
+#[test]
+#[partial]
+fn ranges_rails_laps_balance_and_respawns_hold_over_seeds_250_to_500() {
+    let (crashes, hits) = race(250, 500);
+    assert!(crashes > 0 && hits > 0);
+}
+
+#[test]
+#[partial]
+fn ranges_rails_laps_balance_and_respawns_hold_over_seeds_500_to_750() {
+    let (crashes, hits) = race(500, 750);
+    assert!(crashes > 0 && hits > 0);
+}
+
+#[test]
+#[partial]
+fn ranges_rails_laps_balance_and_respawns_hold_over_seeds_750_to_1000() {
+    let (crashes, hits) = race(750, SEEDS);
+    assert!(crashes > 0 && hits > 0);
+}
+
+#[test]
+#[partial]
+fn a_mirrored_race_has_the_mirrored_outcome() {
+    let (a, b) = (course(PLAIN, false), course(MIRRORED, false));
+    let mut crashes = 0u32;
+    for seed in 0..SEEDS {
+        let (mut w, one) = world(1, seed);
+        let (mut m, other) = world(1, seed);
+        to_the_start(&a, &mut w);
+        to_the_start(&b, &mut m);
+        let mut r = Random::new(seed, 0);
+        let mut was = BikeMode::Grid;
+        for _ in 0..TICKS {
+            let c = r.next(false);
+            go(&a, &mut w, &act(c));
+            go(&b, &mut m, &act(mirror(c)));
+            let (Some(x), Some(y)) = (w.bike.get(one[0]), m.bike.get(other[0])) else {
+                panic!();
+            };
+            assert!(x.s == y.s && x.d.raw == -y.d.raw && x.prev_s == y.prev_s);
+            assert!(x.heading.bam == 0u16.wrapping_sub(y.heading.bam));
+            assert!(x.course.bam == 0u16.wrapping_sub(y.course.bam));
+            assert!(x.speed == y.speed && x.lean.raw == -y.lean.raw && x.v_lat.raw == -y.v_lat.raw);
+            assert!(x.mode == y.mode && x.timer == y.timer && x.dist.raw == y.dist.raw);
+            if x.mode == BikeMode::Crashing && was != BikeMode::Crashing && crashes < 1000000 {
+                crashes += 1;
+            }
+            was = x.mode;
+        }
+    }
+    assert!(crashes > 0);
+}
+
+#[test]
+#[partial]
+fn identical_seeds_give_identical_traffic() {
+    let c = course(PLAIN, true);
+    let mut most = 0usize;
+    for seed in 0..SEEDS {
+        let (mut w, who) = world(MAX_RIDERS, seed);
+        let (mut v, _) = world(MAX_RIDERS, seed);
+        to_the_start(&c, &mut w);
+        to_the_start(&c, &mut v);
+        let mut drivers = [Random::new(seed, 0); MAX_RIDERS];
+        for k in 0..MAX_RIDERS {
+            drivers[k] = Random::new(seed, k as u64);
+        }
+        for _ in 0..TICKS {
+            let mut player = Controls::default();
+            for k in 0..MAX_RIDERS {
+                let ck = drivers[k].next(true);
+                if k == 0 {
+                    player = ck;
+                } else {
+                    drive(&mut w, who[k], ck);
+                    drive(&mut v, who[k], ck);
+                }
+            }
+            go(&c, &mut w, &act(player));
+            go(&c, &mut v, &act(player));
+            assert!(w.car.len() == v.car.len());
+            for i in 0..w.car.len() {
+                assert!(i < v.car.len() && *w.car.value_at(i) == *v.car.value_at(i));
+            }
+            most = if w.car.len() > most { w.car.len() } else { most };
+        }
+    }
+    assert!(most > 0);
+}

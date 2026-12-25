@@ -7,6 +7,12 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+# The track the race's golden replays run on (specs/0006-sim-physics.md, "Verification").
+exports_files(
+    ["testdata/coast_loop.track"],
+    visibility = ["//engine/sim/race:__pkg__"],
+)
+
 rattle_library(
     name = "track",
     deps = [

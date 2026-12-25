@@ -4,12 +4,12 @@
 //! Rider-vs-rider contact (0006): riders are capsules 0.45 m wide and 2.0 m long in `(s, d)`. Pairs are found by
 //! walking the riders in `(s, entity index)` order, within 5 m and across the line on a loop. Each pair is resolved
 //! from the state at the start of the phase, and a rider's pushes are summed and applied together, so the result
-//! does not depend on the order the riders are given in.
+//! does not depend on the order the riders are given in. A push stops at the rail, which no rider passes.
 
 use crate::order::{MAX_BODIES, MAX_RIDERS, Place, sort};
 use components::{Bike, BikeMode};
 use fixed::{Fx, isqrt_u64};
-use track::Track;
+use track::{Barrier, Track};
 
 ghost { from Rattle.sim_bike.specs.Bike use BikeInRange };
 
@@ -23,6 +23,9 @@ const SPINE: i64 = 101581;
 /// Lateral closing speed above which both riders wobble, 3 m/s, and for how long.
 const JOLT: i64 = 196608;
 const JOLT_TICKS: u16 = 30;
+/// Where a rail stands at most, and a side with no barrier ends (0006).
+const MAX_EDGE: i64 = 11 * M;
+const RUNOFF: i64 = 12 * M;
 
 /// What contact does to one rider in a tick, summed over every rider it touches: raw changes to `d` and `v_lat`,
 /// raw speed lost, and whether it wobbles.
@@ -119,7 +122,8 @@ fn add(p: Push, q: Push) -> Push {
 }
 
 /// The contact pushes on the first `n` of `bikes`, whose entity indices are `ids` (all different) and remaining
-/// invulnerability `invuln`. Only ridden bikes with no invulnerability left take part.
+/// invulnerability `invuln`. Only ridden bikes with no invulnerability left take part, and none is pushed past the
+/// rail on the side it ends on.
 #[total]
 pub fn contacts(
     track: &Track,
@@ -160,7 +164,25 @@ pub fn contacts(
             }
         }
     }
+    for k in 0..n {
+        pushes[k] = held(track, &bikes[k], pushes[k]);
+    }
     pushes
+}
+
+/// `p` with its `d` cut short so that it leaves `b` inside the rails, `half_width + shoulder` from the centre on a
+/// side with a barrier and 12 m on one without, as `sim_bike::rails` holds them.
+#[total]
+fn held(track: &Track, b: &Bike, p: Push) -> Push {
+    let road = track.sample_at(b.s);
+    let d = clamp(b.d.raw as i64, -RUNOFF, RUNOFF) + p.d as i64;
+    let barrier = if d >= 0 { road.barrier_r } else { road.barrier_l };
+    let wall = match barrier {
+        Barrier::None => RUNOFF,
+        _ => clamp(road.half_width.raw as i64 + road.shoulder.raw as i64, 0, MAX_EDGE),
+    };
+    let to = clamp(d, -wall, wall);
+    Push { d: clamp(p.d as i64 - (d - to), -2 * RUNOFF, 2 * RUNOFF) as i32, ..p }
 }
 
 /// `b` after its contact push. A ridden bike that wobbles gets 30 ticks of `Wobble`, or keeps a longer one;
