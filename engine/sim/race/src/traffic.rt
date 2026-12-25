@@ -1,0 +1,291 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Traffic (0006): a pool of 48 cars, reserved as a fixed array, in a window from 150 m behind the player to 400 m
+//! ahead. Cars hold their lane centres and come in at the far end of the window as the player rides on: for every
+//! metre it uncovers, one roll per lane against the `TrafficSpan` there, from the race `Rng`'s traffic stream. A car
+//! close behind another in its lane matches its speed, and never comes within 6 m of it. Riders who run into a car
+//! crash if they close on it faster than 8 m/s end on, and are bumped otherwise; a bumped car stands for 60 ticks.
+
+use crate::contact::{clamp, ridden};
+use crate::crash::TRAFFIC_CAP;
+use crate::order::MAX_RIDERS;
+use components::{Bike, BikeMode, Car};
+use fixed::{Fx, Rng};
+use track::Track;
+
+ghost { from Rattle.sim_bike.specs.Bike use BikeInRange };
+
+const M: i64 = 65536;
+/// The window around the player.
+const BEHIND: i64 = 150 * M;
+const AHEAD: i64 = 400 * M;
+/// Cruising speeds: 15–22 m/s with the race, 18–25 m/s oncoming.
+const SAME_LO: i32 = 983040;
+const SAME_HI: i32 = 1441792;
+const ONCOMING_LO: i32 = 1179648;
+const ONCOMING_HI: i32 = 1638400;
+/// A car follows one ahead closer than `max(8, 1.5 · speed)` m, and keeps 6 m from it.
+const FOLLOW: i64 = 8 * M;
+const KEEP: i64 = 6 * M;
+/// A car comes in only with no car in its lane within 12 m, and no rider within 12 m along and 2 m across.
+const ROOM: i64 = 12 * M;
+const ROOM_ACROSS: i64 = 2 * M;
+/// Metres of road uncovered in a tick that get rolls: the window moves at most 80 / 60 m a tick.
+const MOST_METRES: i64 = 4;
+const BRAKE_TICKS: u8 = 60;
+/// A rider's capsule, 0.45 × 2.0 m, touches a car's box, 1.9 × 4.4 m, within half the sums.
+const ALONG: i64 = 209715;
+const ACROSS: i64 = 77005;
+/// Closing faster than 8 m/s end on crashes; a side bump sends the rider off at 2 m/s.
+const CRASHING: i64 = 8 * M;
+const BUMP: i64 = 2 * M;
+
+/// How far `to` is from `from`, the short way round on a loop.
+#[total]
+fn delta(track: &Track, from: Fx, to: Fx) -> i64
+    ensures { (pos 0 -ℤ pos 393216000 ≤ℤ result) × (result ≤ℤ pos 393216000) }
+{
+    clamp(track.wrap_delta(from, to).raw as i64, -6000 * M, 6000 * M)
+}
+
+/// The car ahead of car `k` in its lane and direction, nearest first, and how far ahead it is.
+#[total]
+fn leader(track: &Track, cars: &[Car; TRAFFIC_CAP], n: usize, k: usize) -> Option<(usize, i64)> {
+    let n = if n < TRAFFIC_CAP { n } else { TRAFFIC_CAP };
+    if k >= TRAFFIC_CAP {
+        return None;
+    }
+    let c = cars[k];
+    let mut best: Option<(usize, i64)> = None;
+    for j in 0..n {
+        let o = cars[j];
+        if j != k && o.lane == c.lane && o.dir == c.dir {
+            let gap = delta(track, c.s, o.s);
+            let gap = if c.dir < 0 { -gap } else { gap };
+            let nearer = match best {
+                None => true,
+                Some((_, was)) => gap < was,
+            };
+            if gap >= 0 && nearer {
+                best = Some((j, gap));
+            }
+        }
+    }
+    best
+}
+
+/// A new cruising speed for a car going `dir`.
+#[total]
+fn cruise(rng: &mut Rng, dir: i8) -> Fx {
+    if dir < 0 {
+        rng.range(Fx { raw: ONCOMING_LO }, Fx { raw: ONCOMING_HI })
+    } else {
+        rng.range(Fx { raw: SAME_LO }, Fx { raw: SAME_HI })
+    }
+}
+
+/// Where `s` is along the track, round the loop or `None` past an open track's ends.
+#[total]
+fn on_track(track: &Track, s: i64) -> Option<Fx> {
+    let length = clamp(track.length.raw as i64, 1, 6000 * M);
+    let s = clamp(s, -12000 * M, 12000 * M);
+    if track.looped {
+        Some(Fx { raw: s.rem_euclid(length) as i32 })
+    } else if 0 <= s && s <= length {
+        Some(Fx { raw: s as i32 })
+    } else {
+        None
+    }
+}
+
+/// The traffic at `s`, cars per 100 m per lane and the oncoming share, from the last span over it; none without one.
+#[total]
+fn span_at(track: &Track, s: Fx) -> (Fx, Fx) {
+    let mut out = (Fx { raw: 0 }, Fx { raw: 0 });
+    for span in track.traffic.iter() {
+        if span.from.raw <= s.raw && s.raw < span.to.raw {
+            out = (span.density, span.oncoming);
+        }
+    }
+    out
+}
+
+/// Whether a car can come in at `s` and `d` in `lane`: no car in that lane within 12 m, nor rider within 12 m along
+/// and 2 m across.
+#[total]
+fn room(
+    track: &Track,
+    cars: &[Car; TRAFFIC_CAP],
+    n: usize,
+    bikes: &[Bike; MAX_RIDERS],
+    riders_n: usize,
+    s: Fx,
+    d: Fx,
+    lane: i8,
+) -> bool {
+    let n = if n < TRAFFIC_CAP { n } else { TRAFFIC_CAP };
+    let riders_n = if riders_n < MAX_RIDERS { riders_n } else { MAX_RIDERS };
+    for j in 0..n {
+        let gap = delta(track, s, cars[j].s);
+        if cars[j].lane == lane && -ROOM < gap && gap < ROOM {
+            return false;
+        }
+    }
+    for k in 0..riders_n {
+        let gap = delta(track, s, bikes[k].s);
+        let across = clamp(bikes[k].d.raw as i64, -12 * M, 12 * M) - clamp(d.raw as i64, -12 * M, 12 * M);
+        if -ROOM < gap && gap < ROOM && -ROOM_ACROSS < across && across < ROOM_ACROSS {
+            return false;
+        }
+    }
+    true
+}
+
+/// One tick of the `n` cars in `cars` around `player`, with `riders_n` riders in `bikes`: speeds from the start of
+/// the tick (a bumped car stands, then cruises again at a new speed; a car close behind another matches it), moves
+/// that keep 6 m to the car ahead, cars outside the window dropped, and cars coming in at the far end. Returns how
+/// many cars there are now, never more than 48.
+#[total]
+pub fn traffic(
+    track: &Track,
+    cars: &mut [Car; TRAFFIC_CAP],
+    n: usize,
+    player: &Bike,
+    bikes: &[Bike; MAX_RIDERS],
+    riders_n: usize,
+    rng: &mut Rng,
+) -> usize
+    ensures { result ≤ 48 }
+{
+    let n = if n < TRAFFIC_CAP { n } else { TRAFFIC_CAP };
+    let old = *cars;
+    // Speeds and moves, from the start of the tick.
+    for k in 0..n {
+        let c = old[k];
+        let lead = leader(track, &old, n, k);
+        let speed = if c.brake_timer > 1 {
+            Fx { raw: 0 }
+        } else if c.brake_timer == 1 {
+            cruise(rng, c.dir)
+        } else {
+            match lead {
+                Some((j, gap)) if j < TRAFFIC_CAP => {
+                    let reach = clamp(c.speed.raw as i64, 0, 30 * M) * 3 / 2;
+                    if gap < (if reach > FOLLOW { reach } else { FOLLOW }) { old[j].speed } else { c.speed }
+                }
+                _ => c.speed,
+            }
+        };
+        let speed = clamp(speed.raw as i64, 0, 30 * M);
+        let step = speed / 60;
+        let step = match lead {
+            Some((_, gap)) => clamp(step, 0, clamp(clamp(gap, 0, 6000 * M) - KEEP, 0, step)),
+            None => step,
+        };
+        let moved = clamp(c.s.raw as i64, 0, 6000 * M) + if c.dir < 0 { -step } else { step };
+        // Past an open track's end, it is dropped below.
+        let s = match on_track(track, moved) {
+            Some(s) => s,
+            None => Fx { raw: -1 },
+        };
+        cars[k] = Car {
+            s,
+            speed: Fx { raw: speed as i32 },
+            brake_timer: if c.brake_timer > 0 { c.brake_timer - 1 } else { 0 },
+            ..c
+        };
+    }
+    // Drop the cars outside the window, keeping the order of the rest.
+    let mut kept: usize = 0;
+    for k in 0..n {
+        let c = cars[k];
+        let gap = delta(track, player.s, c.s);
+        if c.s.raw >= 0 && -BEHIND <= gap && gap <= AHEAD && kept < TRAFFIC_CAP {
+            cars[kept] = c;
+            kept += 1;
+        }
+    }
+    // The metres the far end of the window passed this tick.
+    let moved = clamp(delta(track, player.prev_s, player.s), 0, MOST_METRES * M);
+    let edge = clamp(player.prev_s.raw as i64, 0, 6000 * M) + AHEAD;
+    let (first, last) = (edge / M + 1, (edge + moved) / M);
+    let fwd = clamp(track.lanes_fwd as i64, 0, 8);
+    let onc = clamp(track.lanes_onc as i64, 0, 8);
+    for mark in first..(last + 1) {
+        if let Some(at) = on_track(track, mark * M) {
+            let (density, share) = span_at(track, at);
+            let chance = Fx { raw: clamp(density.raw as i64 / 100, 0, M) as i32 };
+            for _ in 0..(fwd + onc) {
+                if density.raw > 0 && rng.chance(chance) {
+                    let oncoming = onc > 0 && (fwd == 0 || rng.chance(share));
+                    let lane: i8 = if oncoming {
+                        -1 - rng.below(onc as u32).min(7) as i8
+                    } else {
+                        rng.below(fwd as u32).min(7) as i8
+                    };
+                    let dir: i8 = if oncoming { -1 } else { 1 };
+                    let speed = cruise(rng, dir);
+                    let kind = rng.below(3).min(2) as u8;
+                    let d = Fx { raw: clamp(track.lane_center(lane).raw as i64, -12 * M, 12 * M) as i32 };
+                    if kept < TRAFFIC_CAP && room(track, cars, kept, bikes, riders_n, at, d, lane) {
+                        cars[kept] = Car { s: at, d, speed, lane, dir, kind, brake_timer: 0 };
+                        kept += 1;
+                    }
+                }
+            }
+        }
+    }
+    if kept < TRAFFIC_CAP { kept } else { TRAFFIC_CAP }
+}
+
+/// Rider-vs-car contact for the first `n` riders against the `cars_n` cars. A ridden bike overlapping a car end on
+/// (overlapping less along the road than across it) crashes if it closes on the car faster than 8 m/s; slower, it
+/// drops to the car's speed less 1 m/s from behind, rises to the car's speed plus 1 m/s ahead of it, or stops
+/// against an oncoming car. Overlapping from the side, it goes off at 2 m/s away from the car. The car is not moved
+/// and stands for 60 ticks. Cars are taken in their order, which is the same for the same seed.
+#[total]
+pub fn car_contacts(
+    track: &Track,
+    bikes: &mut [Bike; MAX_RIDERS],
+    n: usize,
+    cars: &mut [Car; TRAFFIC_CAP],
+    cars_n: usize,
+) {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    let cars_n = if cars_n < TRAFFIC_CAP { cars_n } else { TRAFFIC_CAP };
+    for k in 0..n {
+        for j in 0..cars_n {
+            let b = bikes[k];
+            let c = cars[j];
+            if ridden(b.mode) && b.in_range() {
+                let along = delta(track, b.s, c.s);
+                let across = clamp(c.d.raw as i64, -12 * M, 12 * M) - clamp(b.d.raw as i64, -12 * M, 12 * M);
+                let (far, wide) = (if along < 0 { -along } else { along }, if across < 0 { -across } else { across });
+                if far < ALONG && wide < ACROSS {
+                    let speed = clamp(b.speed.raw as i64, 0, 80 * M);
+                    let car = if c.brake_timer > 0 { 0 } else { clamp(c.speed.raw as i64, 0, 30 * M) };
+                    let car_along = if c.dir < 0 { -car } else { car };
+                    let hit = if ALONG - far < ACROSS - wide {
+                        // End on: the rider is behind the car if it is ahead.
+                        let closing = if along > 0 { speed - car_along } else { car_along - speed };
+                        if closing > CRASHING {
+                            Some(Bike { mode: BikeMode::Crashing, timer: 0, ..b })
+                        } else if closing > 0 {
+                            let to = if c.dir < 0 { 0 } else if along > 0 { car - M } else { car + M };
+                            Some(Bike { speed: Fx { raw: clamp(to, 0, 80 * M) as i32 }, ..b })
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(Bike { v_lat: Fx { raw: (if across > 0 { -BUMP } else { BUMP }) as i32 }, ..b })
+                    };
+                    if let Some(after) = hit {
+                        bikes[k] = after;
+                        cars[j] = Car { brake_timer: BRAKE_TICKS, ..c };
+                    }
+                }
+            }
+        }
+    }
+}

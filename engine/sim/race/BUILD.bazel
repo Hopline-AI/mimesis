@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # sim_race: the race (specs/0006-sim-physics.md, "Contacts, combat, crashes (sim_race)"). So far the neighbour
-# order, rider-vs-rider contact, melee, and crashes and respawns.
+# order, rider-vs-rider contact, melee, crashes and respawns, and traffic.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
