@@ -1,0 +1,27 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# sim_ai: rivals (specs/0006-sim-physics.md, "Rivals (sim_ai)"). So far their racing line and target speeds.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "sim_ai",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/fixed",
+        "//engine/track",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":sim_ai",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)

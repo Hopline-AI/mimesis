@@ -1,0 +1,163 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Rivals (specs/0006-sim-physics.md, "Rivals (sim_ai)"). So far the plan they follow, computed once each time the
+//! track loads: at every sample, the racing line to steer for and the speed to hold.
+
+use fixed::{Fx, isqrt_u64};
+use std::vec::Vec;
+use track::Track;
+
+/// How far towards the inside of a corner the line moves, per 1/m of curvature and metre of half width.
+pub const K_LINE: i64 = 25;
+/// The lateral acceleration rivals corner at, in m/s².
+pub const A_LAT: i64 = 12;
+/// The deceleration rivals brake at before a corner, in m/s².
+pub const BRAKE_AI: i64 = 10;
+/// The gap the line keeps from the edge of the road: 1.2 m, raw.
+pub const MARGIN: i64 = 78643;
+/// Curvature is averaged over this many samples (metres) either side.
+const WINDOW: usize = 40;
+/// The line is smoothed over this many samples either side, 9 in all.
+const TAPS: usize = 4;
+/// One metre, or 1/m, raw.
+const M: i64 = 65536;
+
+/// Rivals' plan for a track: one entry per sample, so per metre of `s`.
+#[derive(Drop)]
+pub struct Plan {
+    /// The racing line's offset from the centreline, + to the right, within `half_width - MARGIN` of it.
+    pub line: Vec<Fx>,
+    /// The target speed, at most `v_max`, low enough before each corner to brake into it at `BRAKE_AI`.
+    pub speed: Vec<Fx>,
+}
+
+#[total]
+fn clamp(v: i64, lo: i64, hi: i64) -> i64
+    requires { lo ≤ℤ hi }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// The sample `o - w` places after `i`: round a loop, or held at the ends of an open track.
+#[total]
+fn near(i: usize, o: usize, w: usize, n: usize, looped: bool) -> usize
+    requires { i < n }
+    ensures { result < n }
+{
+    let j = i.saturating_add(o);
+    if looped {
+        j.saturating_add(n.saturating_mul(w)).saturating_sub(w) % n
+    } else if j < w {
+        0
+    } else if j - w < n {
+        j - w
+    } else {
+        n - 1
+    }
+}
+
+/// Sample `i`'s curvature, raw, held to ±1/m.
+#[total]
+fn bend(t: &Track, i: usize) -> i64 {
+    match t.samples.get(i) {
+        Some(x) => clamp(x.curvature.raw as i64, -M, M),
+        None => 0,
+    }
+}
+
+/// The room either side of the centreline for the line at sample `i`, raw, at most 16 m.
+#[total]
+fn room(t: &Track, i: usize) -> i64
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 1048576) }
+{
+    match t.samples.get(i) {
+        Some(x) => clamp(x.half_width.raw as i64 - MARGIN, 0, 16 * M),
+        None => 0,
+    }
+}
+
+#[total]
+fn at(v: &Vec<i64>, i: usize) -> i64 {
+    match v.get(i) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+/// The highest speed (raw) from which braking at `BRAKE_AI` over one metre reaches `next`.
+#[total]
+fn braking_from(next: i64) -> i64 {
+    let n = clamp(next, 0, 128 * M) as u64;
+    isqrt_u64(n.saturating_mul(n).saturating_add((2 * BRAKE_AI as u64) << 32)) as i64
+}
+
+/// Rivals' plan for `t` when bikes reach `v_max` m/s: 0006's racing line and target speeds. The line is the
+/// curvature averaged over 40 m either side, times `K_LINE` and the half width, held `MARGIN` inside the road's
+/// edges, then smoothed over 9 samples and held there again. The speed is the one at which the averaged curve
+/// takes `A_LAT`, at most `v_max`, then lowered, from each sample back, to what braking at `BRAKE_AI` allows.
+#[total]
+pub fn plan(t: &Track, v_max: Fx) -> Plan
+    requires { (pos 65536 ≤ℤ v_max.raw) × (v_max.raw ≤ℤ pos 5242880) }
+{
+    let n = t.samples.len();
+    let vm = v_max.raw as i64;
+    let mut raw: Vec<i64> = Vec::with_capacity(n);
+    let mut speed: Vec<i64> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut sum: i64 = 0;
+        for o in 0..(2 * WINDOW + 1) {
+            sum = sum.saturating_add(bend(t, near(i, o, WINDOW, n, t.looped)));
+        }
+        let k = clamp(sum / (2 * WINDOW as i64 + 1), -M, M);
+        let r = room(t, i);
+        raw.push(clamp(K_LINE.saturating_mul(k).saturating_mul(r + MARGIN) / M, -r, r));
+        let sharp = if k < 0 { -k } else { k };
+        speed.push(if sharp == 0 || sharp.saturating_mul(vm).saturating_mul(vm) <= A_LAT << 48 {
+            vm
+        } else {
+            // Below `vm`: here `sharp * vm² > A_LAT << 48`, so the quotient is below `vm²`.
+            isqrt_u64(((A_LAT << 48) / sharp) as u64) as i64
+        });
+    }
+    // Braking, back from the slowest sample on a loop (which nothing lowers) or from the end of an open track, so
+    // each sample is lowered after the one it brakes into.
+    let mut slowest = 0;
+    for i in 0..n {
+        if at(&speed, i) < at(&speed, slowest) {
+            slowest = i;
+        }
+    }
+    let start = if t.looped { slowest } else { n.saturating_sub(1) };
+    for j in 1..n {
+        let i = start.saturating_add(n).saturating_sub(j) % n;
+        let cap = braking_from(at(&speed, i.saturating_add(1) % n));
+        if let Some(v) = speed.get_mut(i) {
+            if *v > cap {
+                *v = cap;
+            }
+        }
+    }
+    let mut line: Vec<Fx> = Vec::with_capacity(n);
+    let mut target: Vec<Fx> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut sum: i64 = 0;
+        for o in 0..(2 * TAPS + 1) {
+            sum = sum.saturating_add(at(&raw, near(i, o, TAPS, n, t.looped)));
+        }
+        let r = room(t, i);
+        line.push(Fx { raw: clamp(sum / (2 * TAPS as i64 + 1), -r, r) as i32 });
+        target.push(Fx { raw: clamp(at(&speed, i), 0, vm) as i32 });
+    }
+    Plan { line, speed: target }
+}
+
+#[cfg(test)]
+mod tests;
