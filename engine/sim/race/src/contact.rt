@@ -1,0 +1,187 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Rider-vs-rider contact (0006): riders are capsules 0.45 m wide and 2.0 m long in `(s, d)`. Pairs are found by
+//! walking the riders in `(s, entity index)` order, within 5 m and across the line on a loop. Each pair is resolved
+//! from the state at the start of the phase, and a rider's pushes are summed and applied together, so the result
+//! does not depend on the order the riders are given in.
+
+use crate::order::{MAX_BODIES, MAX_RIDERS, Place, sort};
+use components::{Bike, BikeMode};
+use fixed::{Fx, isqrt_u64};
+use track::Track;
+
+ghost { from Rattle.sim_bike.specs.Bike use BikeInRange };
+
+const M: i64 = 65536;
+/// Pairs are looked for within 5 m along the track.
+const WINDOW: i64 = 327680;
+/// A capsule's width, 0.45 m: two touch when their spines are this close.
+const WIDTH: i64 = 29491;
+/// A capsule's spine, 2.0 − 0.45 m.
+const SPINE: i64 = 101581;
+/// Lateral closing speed above which both riders wobble, 3 m/s, and for how long.
+const JOLT: i64 = 196608;
+const JOLT_TICKS: u16 = 30;
+
+/// What contact does to one rider in a tick, summed over every rider it touches: raw changes to `d` and `v_lat`,
+/// raw speed lost, and whether it wobbles.
+#[derive(Clone, Copy)]
+pub struct Push {
+    pub d: i32,
+    pub v_lat: i32,
+    pub slow: i32,
+    pub wobble: bool,
+}
+
+const NONE: Push = Push { d: 0, v_lat: 0, slow: 0, wobble: false };
+
+#[total]
+fn clamp(x: i64, lo: i64, hi: i64) -> i64
+    requires { lo ≤ℤ hi }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Whether a bike in `mode` is ridden, and so meets other riders.
+#[total]
+fn ridden(mode: BikeMode) -> bool {
+    match mode {
+        BikeMode::Riding | BikeMode::Drifting | BikeMode::Wheelie | BikeMode::Wobble => true,
+        _ => false,
+    }
+}
+
+/// How fast `b` moves across the road, raw m/s, positive to the right.
+#[total]
+fn lateral(b: &Bike) -> i64
+    ensures { (pos 0 -ℤ pos 6291456 ≤ℤ result) × (result ≤ℤ pos 6291456) }
+{
+    let speed = clamp(b.speed.raw as i64, 0, 80 * M);
+    let across = clamp(speed * clamp(b.course.sin().raw as i64, -M, M) / M, -80 * M, 80 * M);
+    across + clamp(b.v_lat.raw as i64, -16 * M, 16 * M)
+}
+
+/// The pushes on `back` and `front`, `gap` apart along the track with `back` behind, if their capsules overlap:
+/// separated along `d` by half the overlap each; their lateral velocities, if closing, exchanged as equal masses
+/// at restitution 0.4; above 3 m/s closing, both wobble; and if their capsules meet end to end, `back` loses
+/// `min(Δspeed, 4 m/s)`.
+#[total]
+fn pair(back: &Bike, front: &Bike, back_id: u32, front_id: u32, gap: i64) -> (Push, Push) {
+    let gap = clamp(gap, 0, WINDOW);
+    let ends = clamp(gap - SPINE, 0, WINDOW);
+    if ends >= WIDTH {
+        return (NONE, NONE);
+    }
+    // How far apart across the road the capsules just touch.
+    let reach = clamp(isqrt_u64((WIDTH * WIDTH - ends * ends) as u64) as i64, 0, WIDTH);
+    let across = clamp(front.d.raw as i64, -12 * M, 12 * M) - clamp(back.d.raw as i64, -12 * M, 12 * M);
+    let apart = if across < 0 { -across } else { across };
+    if apart >= reach {
+        return (NONE, NONE);
+    }
+    // +1 when `front` is to the right of `back`; level, the lower entity index is on the left.
+    let side: i64 = if across > 0 || (across == 0 && back_id < front_id) { 1 } else { -1 };
+    let half = (reach - apart) / 2;
+    let closing = (lateral(back) - lateral(front)) * side;
+    // Equal masses at restitution 0.4 each change by (1 + 0.4) / 2 of the closing speed.
+    let swap = if closing > 0 { clamp(closing * 7 / 10, 0, 16 * M) } else { 0 };
+    let wobble = closing > JOLT;
+    let faster = clamp(back.speed.raw as i64, 0, 80 * M) - clamp(front.speed.raw as i64, 0, 80 * M);
+    let slow = if ends > 0 { clamp(faster, 0, 4 * M) } else { 0 };
+    (
+        Push { d: (-side * half) as i32, v_lat: (-side * swap) as i32, slow: slow as i32, wobble },
+        Push { d: (side * half) as i32, v_lat: (side * swap) as i32, slow: 0, wobble },
+    )
+}
+
+/// How far `to` is ahead of `from`, `lap` added across the line.
+#[total]
+fn a_gap(from: Fx, to: Fx, lap: i64) -> i64 {
+    clamp(to.raw as i64, -6000 * M, 6000 * M) - clamp(from.raw as i64, -6000 * M, 6000 * M) + clamp(lap, 0, 6000 * M)
+}
+
+#[total]
+fn add(p: Push, q: Push) -> Push {
+    Push {
+        d: clamp(p.d as i64 + q.d as i64, -24 * M, 24 * M) as i32,
+        v_lat: clamp(p.v_lat as i64 + q.v_lat as i64, -32 * M, 32 * M) as i32,
+        slow: clamp(p.slow as i64 + q.slow as i64, 0, 80 * M) as i32,
+        wobble: p.wobble || q.wobble,
+    }
+}
+
+/// The contact pushes on the first `n` of `bikes`, whose entity indices are `ids` (all different) and remaining
+/// invulnerability `invuln`. Only ridden bikes with no invulnerability left take part.
+#[total]
+pub fn contacts(
+    track: &Track,
+    bikes: &[Bike; MAX_RIDERS],
+    ids: &[u32; MAX_RIDERS],
+    invuln: &[u16; MAX_RIDERS],
+    n: usize,
+) -> [Push; MAX_RIDERS] {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    let mut places = [Place { s: Fx { raw: 0 }, index: 0 }; MAX_BODIES];
+    for k in 0..n {
+        places[k] = Place { s: bikes[k].s, index: ids[k] };
+    }
+    let order = sort(&places, n);
+    let length = clamp(track.length.raw as i64, 0, 6000 * M);
+    let mut pushes = [NONE; MAX_RIDERS];
+    for k in 0..n {
+        let back = order[k] as usize;
+        for step in 1..n {
+            // Past the last in order, a loop goes on from the first, across the line.
+            let wrapped = k + step >= n;
+            if wrapped && !track.looped {
+                break;
+            }
+            let front = order[if wrapped { k + step - n } else { k + step }] as usize;
+            if back >= MAX_RIDERS || front >= MAX_RIDERS {
+                break;
+            }
+            let (a, b) = (&bikes[back], &bikes[front]);
+            let gap = a_gap(a.s, b.s, if wrapped { length } else { 0 });
+            if gap >= WINDOW {
+                break;
+            }
+            if ridden(a.mode) && ridden(b.mode) && invuln[back] == 0 && invuln[front] == 0 {
+                let (p, q) = pair(a, b, ids[back], ids[front], gap);
+                pushes[back] = add(pushes[back], p);
+                pushes[front] = add(pushes[front], q);
+            }
+        }
+    }
+    pushes
+}
+
+/// `b` after its contact push. A ridden bike that wobbles gets 30 ticks of `Wobble`, or keeps a longer one;
+/// contact never crashes a bike.
+#[total]
+pub fn apply(b: Bike, p: Push) -> Bike
+    requires { BikeInRange b }
+    ensures { BikeInRange result }
+{
+    let d = clamp(b.d.raw as i64 + p.d as i64, -12 * M, 12 * M);
+    let v_lat = clamp(b.v_lat.raw as i64 + p.v_lat as i64, -16 * M, 16 * M);
+    let speed = clamp(clamp(b.speed.raw as i64, 0, 80 * M) - clamp(p.slow as i64, 0, 80 * M), 0, 80 * M);
+    let b = Bike { d: Fx { raw: d as i32 }, v_lat: Fx { raw: v_lat as i32 }, speed: Fx { raw: speed as i32 }, ..b };
+    if !p.wobble || !ridden(b.mode) {
+        return b;
+    }
+    let timer = match b.mode {
+        BikeMode::Wobble => {
+            if b.timer > JOLT_TICKS { b.timer } else { JOLT_TICKS }
+        }
+        _ => JOLT_TICKS,
+    };
+    Bike { mode: BikeMode::Wobble, timer, ..b }
+}

@@ -1,0 +1,48 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The order bodies are walked in each tick: by `(s, entity index)`, insertion-sorted in a fixed array, so nothing
+//! is allocated (0006's "Ordering").
+
+use fixed::Fx;
+
+/// Riders in a race (0013).
+pub const MAX_RIDERS: usize = 8;
+/// Riders and the traffic pool (0013's `TRAFFIC_CAP` of 48).
+pub const MAX_BODIES: usize = 56;
+
+/// Where a body is along the track, and its entity index, which breaks ties.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub s: Fx,
+    pub index: u32,
+}
+
+#[total]
+fn before(a: Place, b: Place) -> bool {
+    a.s.raw < b.s.raw || (a.s.raw == b.s.raw && a.index < b.index)
+}
+
+/// The first `n` of `places` by `(s, entity index)`: entry `k` is the position in `places` of the `k`th. Entries
+/// from `n` on are unused.
+#[total]
+pub fn sort(places: &[Place; MAX_BODIES], n: usize) -> [u8; MAX_BODIES] {
+    let n = if n < MAX_BODIES { n } else { MAX_BODIES };
+    let mut order = [0u8; MAX_BODIES];
+    for k in 0..n {
+        order[k] = k as u8;
+    }
+    for i in 1..n {
+        // Move entry `i` back past every later place before it.
+        for step in 0..i {
+            let j = i - step;
+            let (here, back) = (order[j] as usize, order[j - 1] as usize);
+            if here >= MAX_BODIES || back >= MAX_BODIES || !before(places[here], places[back]) {
+                break;
+            }
+            order[j] = back as u8;
+            order[j - 1] = here as u8;
+        }
+    }
+    order
+}

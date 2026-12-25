@@ -1,0 +1,30 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# sim_race: the race (specs/0006-sim-physics.md, "Contacts, combat, crashes (sim_race)"). So far the neighbour
+# order and rider-vs-rider contact.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "sim_race",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/components",
+        "//engine/fixed",
+        "//engine/sim/bike:sim_bike",
+        "//engine/track",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":sim_race",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)
