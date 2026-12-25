@@ -37,7 +37,7 @@ pub struct Push {
 const NONE: Push = Push { d: 0, v_lat: 0, slow: 0, wobble: false };
 
 #[total]
-fn clamp(x: i64, lo: i64, hi: i64) -> i64
+pub(crate) fn clamp(x: i64, lo: i64, hi: i64) -> i64
     requires { lo ≤ℤ hi }
     ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
 {
@@ -52,7 +52,7 @@ fn clamp(x: i64, lo: i64, hi: i64) -> i64
 
 /// Whether a bike in `mode` is ridden, and so meets other riders.
 #[total]
-fn ridden(mode: BikeMode) -> bool {
+pub(crate) fn ridden(mode: BikeMode) -> bool {
     match mode {
         BikeMode::Riding | BikeMode::Drifting | BikeMode::Wheelie | BikeMode::Wobble => true,
         _ => false,

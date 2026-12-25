@@ -1,0 +1,388 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Melee, on a 5 km straight and a 1,885 m circle.
+
+use crate::*;
+use components::{Attack, Bike, BikeMode, Kind, Rider, Side};
+use fixed::Fx;
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+const NONE: [Attack; MAX_RIDERS] = [Attack::None; MAX_RIDERS];
+const IDS: [u32; MAX_RIDERS] = [4, 9, 1, 6, 3, 8, 2, 7];
+
+#[partial]
+fn track(text: &str) -> Track {
+    match parse(String::from(text).as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+fn straight() -> Track {
+    track("mimesis-track 1\ntrack \"Straight\"\nstart 0 0 0 heading 0\nsegment straight 2000\nsegment straight 2000\n")
+}
+
+/// Riders on the road, the rest of the arrays unused.
+#[derive(Clone, Copy)]
+struct Race {
+    bikes: [Bike; MAX_RIDERS],
+    riders: [Rider; MAX_RIDERS],
+    n: usize,
+}
+
+/// A riding bike at `s` and `d`, at 20 m/s.
+#[partial]
+fn bike(s: i64, d: i64) -> Bike {
+    assert!(0 <= s && s <= 6000 * M && -12 * M <= d && d <= 12 * M);
+    let b = Bike {
+        s: Fx { raw: s as i32 },
+        prev_s: Fx { raw: s as i32 },
+        d: Fx { raw: d as i32 },
+        speed: Fx { raw: (20 * M) as i32 },
+        mode: BikeMode::Riding,
+        ..Bike::default()
+    };
+    assert!(b.in_range());
+    b
+}
+
+/// Riders at 100 m plus `ahead[k]` along and `across[k]` across, for the first `n`.
+#[partial]
+fn race(ahead: &[i64], across: &[i64]) -> Race {
+    let n = ahead.len();
+    assert!(n == across.len() && n <= MAX_RIDERS);
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    for k in 0..n {
+        assert!(-100 * M <= ahead[k] && ahead[k] <= 100 * M);
+        bikes[k] = bike(100 * M + ahead[k], across[k]);
+    }
+    Race { bikes, riders: [Rider::default(); MAX_RIDERS], n }
+}
+
+/// One tick's hits, by attacker.
+type Hits = [Option<Hit>; MAX_RIDERS];
+
+/// `ticks` ticks from race tick 1, with `attack` held for the first `hold` of them; the hits of each tick.
+#[partial]
+fn run(t: &Track, r: &mut Race, attack: &[Attack; MAX_RIDERS], hold: u64, ticks: u64) -> Vec<Hits> {
+    assert!(ticks <= 100000);
+    let mut out = Vec::new();
+    for tick in 1..(ticks + 1) {
+        let held = if tick <= hold { *attack } else { NONE };
+        out.push(melee(t, &mut r.bikes, &mut r.riders, &held, &IDS, r.n, tick));
+    }
+    out
+}
+
+/// How many hits rider `a` landed over a run, and the last target and kind.
+#[partial]
+fn landed(hits: &Vec<Hits>, a: usize) -> (u32, u8, Kind) {
+    let mut count: u32 = 0;
+    let mut last = (255u8, Kind::Punch);
+    for h in hits.iter() {
+        assert!(a < MAX_RIDERS);
+        if let Some(hit) = h[a] {
+            assert!(hit.attacker as usize == a && count < 1000);
+            count += 1;
+            last = (hit.target, hit.kind);
+        }
+    }
+    (count, last.0, last.1)
+}
+
+/// `attack` for rider 0 alone.
+#[partial]
+fn first(attack: Attack) -> [Attack; MAX_RIDERS] {
+    let mut a = NONE;
+    a[0] = attack;
+    a
+}
+
+#[test]
+#[partial]
+fn simultaneous_mutual_strikes_both_land() {
+    let t = straight();
+    let mut r = race(&[0, 0], &[-M / 2, M / 2]);
+    let mut both = NONE;
+    both[0] = Attack::Right;
+    both[1] = Attack::Left;
+    let hits = run(&t, &mut r, &both, 1, 12);
+    // Started on tick 1, both land on tick 4, the first active tick, and only then.
+    assert!(hits.len() == 12);
+    for (i, h) in hits.iter().enumerate() {
+        assert!(h[0].is_some() == (i == 3) && h[1].is_some() == (i == 3));
+    }
+    assert!(landed(&hits, 0).1 == 1 && landed(&hits, 1).1 == 0);
+    // Level, so both kicks: 20 balance, 3 m/s away from the attacker and 20 ticks of wobble, of which 8 are gone.
+    for k in 0..2 {
+        assert!(r.riders[k].balance == 80 && r.bikes[k].mode == BikeMode::Wobble);
+    }
+    assert!(r.bikes[0].v_lat.raw as i64 == -3 * M && r.bikes[1].v_lat.raw as i64 == 3 * M);
+}
+
+#[test]
+#[partial]
+fn reach_is_0_4_to_1_7_m_across_and_1_2_m_along() {
+    let t = straight();
+    // (along, across, in reach): 1.8 m across is out of reach.
+    let cases: [(i64, i64, bool); 8] = [
+        (0, 117965, false),
+        (0, 111411, true),
+        (0, 111412, false),
+        (0, 26214, true),
+        (0, 26213, false),
+        (78643, M, true),
+        (-78643, M, true),
+        (78644, M, false),
+    ];
+    for (ahead, across, hit) in cases {
+        let mut r = race(&[0, ahead], &[0, across]);
+        let hits = run(&t, &mut r, &first(Attack::Right), 1, 12);
+        assert!((landed(&hits, 0).0 == 1) == hit);
+        // On the other side, never.
+        let mut r = race(&[0, ahead], &[0, across]);
+        assert!(landed(&run(&t, &mut r, &first(Attack::Left), 1, 12), 0).0 == 0);
+    }
+}
+
+#[test]
+#[partial]
+fn a_strike_lands_only_in_its_ticks_4_to_7() {
+    let t = straight();
+    // The rival steps into reach after `out` ticks of the strike: it is hit on tick 7 at the latest.
+    for out in [3u64, 6, 7] {
+        assert!(out <= 12);
+        let mut r = race(&[0, 0], &[0, 2 * M]);
+        run(&t, &mut r, &first(Attack::Right), 1, out);
+        r.bikes[1] = Bike { d: Fx { raw: (M) as i32 }, ..r.bikes[1] };
+        let hits = run(&t, &mut r, &NONE, 0, 12 - out);
+        assert!((landed(&hits, 0).0 == 1) == (out < 7));
+    }
+}
+
+#[test]
+#[partial]
+fn auto_strikes_towards_the_nearer_rival_right_on_a_tie() {
+    let t = straight();
+    // (left rival across, right rival across, side): 1.0 m left against 1.5 m right, and the other way round.
+    let cases: [(i64, i64, Side); 3] = [(-M, 98304, Side::Left), (-98304, M, Side::Right), (-M, M, Side::Right)];
+    for (left, right, side) in cases {
+        let mut r = race(&[0, 0, 0], &[0, left, right]);
+        let hits = run(&t, &mut r, &first(Attack::Auto), 1, 12);
+        let target = landed(&hits, 0).1;
+        assert!(r.riders[0].strike_side == side && (target == 1) == (side == Side::Left));
+    }
+}
+
+#[test]
+#[partial]
+fn with_nobody_in_reach_auto_follows_the_lean_and_a_whiff_still_costs_the_cooldown() {
+    let t = straight();
+    for lean in [-32768i32, 0, 32768] {
+        let mut r = race(&[0, 0], &[0, 3 * M]);
+        r.bikes[0] = Bike { lean: Fx { raw: lean }, ..r.bikes[0] };
+        // Held throughout: strikes start on ticks 1, 43 and 85, 12 ticks of strike and 30 of cooldown apart.
+        let mut started = 0;
+        for tick in 1..100 {
+            let was = r.riders[0].strike_t;
+            let hits = melee(&t, &mut r.bikes, &mut r.riders, &first(Attack::Auto), &IDS, r.n, tick);
+            assert!(hits[0].is_none());
+            let now = r.riders[0];
+            let starts = was == 0 && now.strike_t == 1;
+            assert!(starts == (tick == 1 || tick == 43 || tick == 85));
+            if starts {
+                assert!(now.strike_side == if lean < 0 { Side::Left } else { Side::Right } && started < 10);
+                started += 1;
+            }
+            if tick == 13 {
+                assert!(now.strike_t == 0 && now.cooldown == 30);
+            }
+        }
+        assert!(started == 3);
+    }
+}
+
+#[test]
+#[partial]
+fn strikes_are_impossible_while_crashing_respawning_on_the_grid_or_in_a_wheelie() {
+    let t = straight();
+    for mode in [BikeMode::Crashing, BikeMode::Respawning, BikeMode::Grid, BikeMode::Wheelie] {
+        let mut r = race(&[0, 0], &[0, M]);
+        r.bikes[0] = Bike { mode, ..r.bikes[0] };
+        let hits = run(&t, &mut r, &first(Attack::Right), 20, 20);
+        assert!(landed(&hits, 0).0 == 0 && r.riders[0].strike_t == 0 && r.riders[1].balance == 100);
+    }
+    // A strike under way lands nothing once its rider is crashing.
+    let mut r = race(&[0, 0], &[0, M]);
+    run(&t, &mut r, &first(Attack::Right), 1, 2);
+    r.bikes[0] = Bike { mode: BikeMode::Crashing, ..r.bikes[0] };
+    assert!(landed(&run(&t, &mut r, &NONE, 0, 10), 0).0 == 0 && r.riders[1].balance == 100);
+}
+
+#[test]
+#[partial]
+fn ahead_of_the_shoulder_is_a_punch_otherwise_a_kick() {
+    let t = straight();
+    // 0.3 m ahead: a punch, 14 balance and nothing else.
+    let mut r = race(&[0, 19661], &[0, M]);
+    let hits = run(&t, &mut r, &first(Attack::Right), 1, 12);
+    assert!(landed(&hits, 0).2 == Kind::Punch && r.riders[0].strike_kind == Kind::Punch);
+    assert!(r.riders[1].balance == 86 && r.bikes[1].v_lat.raw == 0 && r.bikes[1].mode == BikeMode::Riding);
+    // 0.2 m ahead, or behind: a kick.
+    for ahead in [13107, -M / 2] {
+        let mut r = race(&[0, ahead], &[0, M]);
+        let hits = run(&t, &mut r, &first(Attack::Right), 1, 12);
+        assert!(landed(&hits, 0).2 == Kind::Kick && r.riders[1].balance == 80);
+        assert!(r.bikes[1].v_lat.raw as i64 == 3 * M && r.bikes[1].mode == BikeMode::Wobble);
+    }
+}
+
+#[test]
+#[partial]
+fn a_strike_lands_once_on_the_nearest_target_along_then_the_lower_entity_index() {
+    let t = straight();
+    // Riders 1 (id 9) 0.5 m ahead and 2 (id 1) 0.3 m behind: 2 is nearer.
+    let mut r = race(&[0, M / 2, -19661], &[0, M, M]);
+    let hits = run(&t, &mut r, &first(Attack::Right), 1, 12);
+    let (count, target, _) = landed(&hits, 0);
+    assert!(count == 1 && target == 2 && r.riders[1].balance == 100);
+    // Level along: id 1 before id 9.
+    let mut r = race(&[0, M / 2, -(M / 2)], &[0, M, M]);
+    assert!(landed(&run(&t, &mut r, &first(Attack::Right), 1, 12), 0).1 == 2);
+    // Invulnerable or crashing rivals are passed over; an invulnerable rider can't strike.
+    let mut r = race(&[0, 0, M / 2], &[0, M, M]);
+    r.riders[1] = Rider { invuln: 30, ..r.riders[1] };
+    assert!(landed(&run(&t, &mut r, &first(Attack::Right), 1, 12), 0).1 == 2);
+    let mut r = race(&[0, 0, M / 2], &[0, M, M]);
+    r.bikes[1] = Bike { mode: BikeMode::Crashing, ..r.bikes[1] };
+    assert!(landed(&run(&t, &mut r, &first(Attack::Right), 1, 12), 0).1 == 2);
+    let mut r = race(&[0, 0], &[0, M]);
+    r.riders[0] = Rider { invuln: 30, ..r.riders[0] };
+    assert!(landed(&run(&t, &mut r, &first(Attack::Right), 1, 12), 0).0 == 0 && r.riders[0].strike_t == 0);
+}
+
+#[test]
+#[partial]
+fn balance_at_0_crashes_and_comes_back_a_point_every_20_ticks() {
+    let t = straight();
+    for left in [14, 10] {
+        let mut r = race(&[0, 19661], &[0, M]);
+        r.riders[1] = Rider { balance: left, ..r.riders[1] };
+        run(&t, &mut r, &first(Attack::Right), 1, 4);
+        assert!(r.riders[1].balance == 0 && r.bikes[1].mode == BikeMode::Crashing && r.bikes[1].timer == 0);
+    }
+    let mut r = race(&[0], &[0]);
+    r.riders[0] = Rider { balance: 50, ..r.riders[0] };
+    run(&t, &mut r, &NONE, 0, 59);
+    assert!(r.riders[0].balance == 52);
+    run(&t, &mut r, &NONE, 0, 1);
+    assert!(r.riders[0].balance == 52);
+}
+
+#[test]
+#[partial]
+fn reach_crosses_the_line_on_a_loop() {
+    let t = track(
+        "mimesis-track 1
+track \"Circle\"
+start 0 0 0 heading 0
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+close auto
+",
+    );
+    let end = t.length.raw as i64 - 19661;
+    let mut r = Race { bikes: [Bike::default(); MAX_RIDERS], riders: [Rider::default(); MAX_RIDERS], n: 2 };
+    r.bikes[0] = bike(end, 0);
+    r.bikes[1] = bike(19661, M);
+    let hits = run(&t, &mut r, &first(Attack::Right), 1, 12);
+    // 0.6 m ahead across the line: a punch.
+    assert!(landed(&hits, 0).0 == 1 && landed(&hits, 0).2 == Kind::Punch);
+}
+
+/// The next of a fixed pseudo-random sequence, below 2³¹.
+#[partial]
+fn next(seed: i64) -> i64 {
+    assert!(0 <= seed && seed < 2147483648);
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+/// Entity `id`'s attack on `tick`, the same whatever order the riders are given in.
+#[partial]
+fn attack_of(id: u32, tick: u64, seed: i64) -> Attack {
+    assert!(0 <= seed && seed < 2147483648 && id < 1000);
+    let mut x = next((seed + id as i64 * 7919 + (tick % 100000) as i64 * 104729) % 2147483648);
+    x = next(x);
+    let kinds = [Attack::None, Attack::None, Attack::Auto, Attack::Left, Attack::Right];
+    let k = x % 5;
+    assert!(0 <= k && k < 5);
+    kinds[k as usize]
+}
+
+#[test]
+#[partial]
+fn the_result_does_not_depend_on_the_order_riders_are_given_in_and_a_strike_lands_at_most_once() {
+    let t = straight();
+    let mut total = 0;
+    for game in 0..20 {
+        let seed = (game * 1000003 + 17) % 2147483648;
+        // Eight riders packed within 3 m along and 3.6 m across.
+        let mut ahead = [0i64; MAX_RIDERS];
+        let mut across = [0i64; MAX_RIDERS];
+        let mut x = seed;
+        for k in 0..MAX_RIDERS {
+            x = next(x);
+            ahead[k] = x % (3 * M);
+            x = next(x);
+            across[k] = -(18 * M / 10) + (k as i64) * 29491 + x % 20000;
+        }
+        let base = race(&ahead, &across);
+        // Given in order, and rotated by three.
+        let mut a = Race { bikes: base.bikes, riders: base.riders, n: MAX_RIDERS };
+        let mut b = Race { bikes: base.bikes, riders: base.riders, n: MAX_RIDERS };
+        let mut ids_b = IDS;
+        for k in 0..MAX_RIDERS {
+            b.bikes[k] = base.bikes[(k + 3) % MAX_RIDERS];
+            ids_b[k] = IDS[(k + 3) % MAX_RIDERS];
+        }
+        let mut lands = [0u32; MAX_RIDERS];
+        for tick in 1..121 {
+            let mut att_a = NONE;
+            let mut att_b = NONE;
+            for k in 0..MAX_RIDERS {
+                att_a[k] = attack_of(IDS[k], tick, seed);
+                att_b[k] = attack_of(ids_b[k], tick, seed);
+            }
+            let ha = melee(&t, &mut a.bikes, &mut a.riders, &att_a, &IDS, MAX_RIDERS, tick);
+            melee(&t, &mut b.bikes, &mut b.riders, &att_b, &ids_b, MAX_RIDERS, tick);
+            for k in 0..MAX_RIDERS {
+                // A strike's hits: at most one between its start and its end.
+                if a.riders[k].strike_t == 1 {
+                    lands[k] = 0;
+                }
+                if ha[k].is_some() && total < 100000 && lands[k] < 1000 {
+                    lands[k] += 1;
+                    total += 1;
+                }
+                assert!(lands[k] <= 1);
+            }
+        }
+        for k in 0..MAX_RIDERS {
+            let (p, q) = (a.riders[(k + 3) % MAX_RIDERS], b.riders[k]);
+            let (u, v) = (a.bikes[(k + 3) % MAX_RIDERS], b.bikes[k]);
+            assert!(p.balance == q.balance && p.strike_t == q.strike_t && p.cooldown == q.cooldown);
+            assert!(p.strike_side == q.strike_side && p.strike_kind == q.strike_kind);
+            assert!(u.v_lat.raw == v.v_lat.raw && u.mode == v.mode && u.timer == v.timer);
+        }
+    }
+    assert!(total > 50);
+}
