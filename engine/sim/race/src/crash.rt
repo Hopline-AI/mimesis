@@ -1,0 +1,257 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Crashes and respawns (0006). A crashing bike slows at 12 m/s² and slides along the road with its `v_lat`, held
+//! by the rails, for 90 ticks; render draws its tumble from `timer` and a seed drawn from the race `Rng` as the crash
+//! begins. Then it respawns where it is along the track, standing, on the centreline or the lane centre nearest it
+//! with nobody within 6 m, and rides on for 60 ticks as `Respawning`: invulnerable and ignoring contact.
+
+use crate::contact::clamp;
+use crate::order::{MAX_BODIES, MAX_RIDERS, Place, sort};
+use components::{Bike, BikeMode, Car, Rider};
+use fixed::{Angle, Fx, Rng};
+use sim_bike::{kinematics, rails};
+use track::Track;
+
+ghost { from Rattle.sim_bike.specs.Bike use BikeInRange };
+
+const M: i64 = 65536;
+/// The traffic pool (0013).
+pub const TRAFFIC_CAP: usize = 48;
+const CRASH_TICKS: u16 = 90;
+const RESPAWN_TICKS: u16 = 60;
+/// 12 m/s² for a tick: 0.2 m/s.
+const DECAY: i64 = 13107;
+/// A respawn wants nobody within 6 m.
+const ROOM: i64 = 393216;
+/// Lanes looked at each way.
+const MAX_LANES: usize = 8;
+/// Too close: a rider within 0.45 m across and 2.0 m along, or a car within 1.175 m and 3.2 m (half the sum of a
+/// capsule's and a 1.9 × 4.4 m car's widths and lengths).
+const RIDER_ACROSS: i64 = 29491;
+const RIDER_ALONG: i64 = 131072;
+const CAR_ACROSS: i64 = 77005;
+const CAR_ALONG: i64 = 209715;
+
+/// One tick of a crash: 0.2 m/s off the speed, sliding along the road with `v_lat`, held by the rails.
+#[total]
+pub fn crash_tick(b: Bike, track: &Track) -> Bike
+    requires { BikeInRange b }
+    ensures { BikeInRange result }
+{
+    let speed = clamp(clamp(b.speed.raw as i64, 0, 80 * M) - DECAY, 0, 80 * M);
+    let road = track.sample_at(b.s);
+    let b = kinematics(Bike { speed: Fx { raw: speed as i32 }, course: Angle { bam: 0 }, ..b }, road.curvature, track);
+    let b = rails(b, &track.sample_at(b.s));
+    Bike { timer: if b.timer < CRASH_TICKS { b.timer + 1 } else { CRASH_TICKS }, ..b }
+}
+
+/// The squared distance, raw, from `(s, d)` to `(s2, d2)`, at most 6 m squared.
+#[total]
+fn apart(track: &Track, s: Fx, d: i64, s2: Fx, d2: Fx) -> i64 {
+    let along = clamp(track.wrap_delta(s, s2).raw as i64, -ROOM, ROOM);
+    let across = clamp(clamp(d2.raw as i64, -12 * M, 12 * M) - clamp(d, -12 * M, 12 * M), -ROOM, ROOM);
+    let far = along * along + across * across;
+    if far < ROOM * ROOM { far } else { ROOM * ROOM }
+}
+
+/// The room at `(s, d)`: the squared distance to the nearest rider but `me`, or car, at most 6 m squared.
+#[total]
+fn room(
+    track: &Track,
+    s: Fx,
+    d: i64,
+    bikes: &[Bike; MAX_RIDERS],
+    n: usize,
+    me: usize,
+    cars: &[Car; TRAFFIC_CAP],
+    cars_n: usize,
+) -> i64 {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    let cars_n = if cars_n < TRAFFIC_CAP { cars_n } else { TRAFFIC_CAP };
+    let mut least = ROOM * ROOM;
+    for k in 0..n {
+        let far = apart(track, s, d, bikes[k].s, bikes[k].d);
+        if k != me && far < least {
+            least = far;
+        }
+    }
+    for k in 0..cars_n {
+        let far = apart(track, s, d, cars[k].s, cars[k].d);
+        if far < least {
+            least = far;
+        }
+    }
+    least
+}
+
+/// Whether a body at `(s2, d2)` is within `across` and `along` of `(s, d)`.
+#[total]
+fn near(track: &Track, s: Fx, d: i64, s2: Fx, d2: Fx, across: i64, along: i64) -> bool {
+    let ds = clamp(track.wrap_delta(s, s2).raw as i64, -ROOM, ROOM);
+    let dd = clamp(d2.raw as i64, -12 * M, 12 * M) - clamp(d, -12 * M, 12 * M);
+    let (ds, dd) = (if ds < 0 { -ds } else { ds }, if dd < 0 { -dd } else { dd });
+    dd < across && ds < along
+}
+
+/// Whether a bike at `(s, d)` would overlap a rider but `me`, or a car.
+#[total]
+fn clashes(
+    track: &Track,
+    s: Fx,
+    d: i64,
+    bikes: &[Bike; MAX_RIDERS],
+    n: usize,
+    me: usize,
+    cars: &[Car; TRAFFIC_CAP],
+    cars_n: usize,
+) -> bool {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    let cars_n = if cars_n < TRAFFIC_CAP { cars_n } else { TRAFFIC_CAP };
+    for k in 0..n {
+        if k != me && near(track, s, d, bikes[k].s, bikes[k].d, RIDER_ACROSS, RIDER_ALONG) {
+            return true;
+        }
+    }
+    for k in 0..cars_n {
+        if near(track, s, d, cars[k].s, cars[k].d, CAR_ACROSS, CAR_ALONG) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where across the road rider `me`, crashed at `b`, respawns: the first of the centreline and the lane centres,
+/// nearest `b.d` first and right first on a tie, with nobody within 6 m; if none has, the first with the most room
+/// that overlaps nobody; if every one would overlap someone, nowhere yet.
+#[total]
+fn spot(
+    track: &Track,
+    b: &Bike,
+    bikes: &[Bike; MAX_RIDERS],
+    n: usize,
+    me: usize,
+    cars: &[Car; TRAFFIC_CAP],
+    cars_n: usize,
+) -> Option<i64> {
+    let fwd = if (track.lanes_fwd as usize) < MAX_LANES { track.lanes_fwd as usize } else { MAX_LANES };
+    let onc = if (track.lanes_onc as usize) < MAX_LANES { track.lanes_onc as usize } else { MAX_LANES };
+    let mut at = [0i64; 2 * MAX_LANES + 1];
+    let mut count: usize = 1;
+    for lane in 0..fwd {
+        if count <= 2 * MAX_LANES {
+            at[count] = clamp(track.lane_center(lane as i8).raw as i64, -12 * M, 12 * M);
+            count += 1;
+        }
+    }
+    for lane in 1..(onc + 1) {
+        if count <= 2 * MAX_LANES {
+            at[count] = clamp(track.lane_center(-(lane as i8)).raw as i64, -12 * M, 12 * M);
+            count += 1;
+        }
+    }
+    // The lanes, nearest `b.d` first, right first on a tie.
+    let was = clamp(b.d.raw as i64, -12 * M, 12 * M);
+    for i in 2..count {
+        for step in 0..(i - 1) {
+            let j = i - step;
+            if j < 2 || j > 2 * MAX_LANES {
+                break;
+            }
+            let (here, back) = (clamp(at[j], -12 * M, 12 * M), clamp(at[j - 1], -12 * M, 12 * M));
+            let (near, near_back) = (here - was, back - was);
+            let near = if near < 0 { -near } else { near };
+            let near_back = if near_back < 0 { -near_back } else { near_back };
+            if near > near_back || (near == near_back && here <= back) {
+                break;
+            }
+            at[j] = back;
+            at[j - 1] = here;
+        }
+    }
+    let mut best: i64 = 0;
+    let mut most: i64 = -1;
+    for c in 0..count {
+        if c <= 2 * MAX_LANES {
+            let space = room(track, b.s, at[c], bikes, n, me, cars, cars_n);
+            let here = clamp(at[c], -12 * M, 12 * M);
+            if space >= ROOM * ROOM {
+                return Some(here);
+            }
+            if space > most && !clashes(track, b.s, here, bikes, n, me, cars, cars_n) {
+                most = space;
+                best = here;
+            }
+        }
+    }
+    if most >= 0 { Some(best) } else { None }
+}
+
+/// Crashes and respawns for the first `n` riders, in entity-index order, among `cars_n` cars:
+/// - a crash beginning, a crashing bike with timer 0, draws its tumble seed from `rng`;
+/// - a crashing bike slides a tick, and after 90 ticks respawns with 60 ticks of invulnerability and full balance,
+///   or, if every spot would overlap someone, tries again the next tick;
+/// - a respawning bike counts its invulnerability down, and rides on when it runs out.
+///
+/// Returns the tumble seeds drawn, by rider. A bike out of range, which `bike_step` never leaves, is left alone.
+#[total]
+pub fn crashes(
+    track: &Track,
+    bikes: &mut [Bike; MAX_RIDERS],
+    riders: &mut [Rider; MAX_RIDERS],
+    ids: &[u32; MAX_RIDERS],
+    n: usize,
+    cars: &[Car; TRAFFIC_CAP],
+    cars_n: usize,
+    rng: &mut Rng,
+) -> [Option<u32>; MAX_RIDERS] {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    // Entity-index order, so the seeds and respawn spots don't depend on the order riders are given in.
+    let mut places = [Place { s: Fx { raw: 0 }, index: 0 }; MAX_BODIES];
+    for k in 0..n {
+        places[k] = Place { s: Fx { raw: 0 }, index: ids[k] };
+    }
+    let order = sort(&places, n);
+    let mut seeds: [Option<u32>; MAX_RIDERS] = [None; MAX_RIDERS];
+    for i in 0..n {
+        let k = order[i] as usize;
+        if k < MAX_RIDERS && bikes[k].in_range() {
+            let b = bikes[k];
+            match b.mode {
+                BikeMode::Crashing => {
+                    if b.timer == 0 {
+                        seeds[k] = Some(rng.next_u32());
+                    }
+                    let b = crash_tick(b, track);
+                    let at = if b.timer >= CRASH_TICKS { spot(track, &b, bikes, n, k, cars, cars_n) } else { None };
+                    if let Some(d) = at {
+                        bikes[k] = Bike {
+                            d: Fx { raw: clamp(d, -12 * M, 12 * M) as i32 },
+                            heading: Angle { bam: 0 },
+                            course: Angle { bam: 0 },
+                            speed: Fx { raw: 0 },
+                            lean: Fx { raw: 0 },
+                            v_lat: Fx { raw: 0 },
+                            mode: BikeMode::Respawning,
+                            timer: 0,
+                            ..b
+                        };
+                        let r = riders[k];
+                        riders[k] = Rider { balance: 100, strike_t: 0, cooldown: 0, invuln: RESPAWN_TICKS, ..r };
+                    } else {
+                        bikes[k] = b;
+                    }
+                }
+                BikeMode::Respawning => {
+                    let left = if riders[k].invuln > 0 { riders[k].invuln - 1 } else { 0 };
+                    riders[k] = Rider { invuln: left, ..riders[k] };
+                    if left == 0 {
+                        bikes[k] = Bike { mode: BikeMode::Riding, timer: 0, ..b };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    seeds
+}

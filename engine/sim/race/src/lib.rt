@@ -2,16 +2,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The race (specs/0006-sim-physics.md, "Contacts, combat, crashes (sim_race)"). So far the order riders and cars are
-//! walked in, rider-vs-rider contact and melee.
+//! walked in, rider-vs-rider contact, melee, and crashes and respawns.
 
 mod contact;
+mod crash;
 mod melee;
 mod order;
 
 pub use contact::{Push, apply, contacts};
+pub use crash::{TRAFFIC_CAP, crash_tick, crashes};
 pub use melee::{Hit, melee, struck};
 pub use order::{MAX_BODIES, MAX_RIDERS, Place, sort};
 
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod melee_tests;
 #[cfg(test)]
