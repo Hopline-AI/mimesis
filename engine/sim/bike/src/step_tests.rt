@@ -1,0 +1,274 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The step against 0006's formulas in closed form. `dt` is 1/60 s, so the closed forms are met to within the
+//! error of one Euler step per tick.
+
+use crate::*;
+use components::{Attack, Bike, BikeMode, BikeTuning, Controls};
+use fixed::{Angle, Fx};
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+
+#[partial]
+fn track_of(text: &str) -> Track {
+    match parse(text.as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// A 5 km straight, open at both ends (a straight segment is at most 2 km).
+#[partial]
+fn straight() -> Track {
+    track_of(
+        "mimesis-track 1
+track \"Straight\"
+start 0 0 0 heading 0
+segment straight 2000
+segment straight 2000
+segment straight 1000
+",
+    )
+}
+
+/// The defaults with no drag, so the closed forms hold exactly.
+fn no_drag() -> BikeTuning {
+    BikeTuning { drag: Fx { raw: 0 }, ..BikeTuning::default() }
+}
+
+fn riding(s: i64, d: i64, speed: i64) -> Bike {
+    assert!(0 <= s && s <= 6000 * M && -12 * M <= d && d <= 12 * M && 0 <= speed && speed <= 80 * M);
+    Bike {
+        s: Fx { raw: s as i32 },
+        d: Fx { raw: d as i32 },
+        speed: Fx { raw: speed as i32 },
+        mode: BikeMode::Riding,
+        ..Bike::default()
+    }
+}
+
+fn controls(throttle: i64, brake: i64, steer: i64) -> Controls {
+    assert!(0 <= throttle && throttle <= M && 0 <= brake && brake <= M && -M <= steer && steer <= M);
+    Controls {
+        throttle: Fx { raw: throttle as i32 },
+        brake: Fx { raw: brake as i32 },
+        steer: Fx { raw: steer as i32 },
+        attack: Attack::None,
+    }
+}
+
+/// One tick, checking the ranges `bike_step` requires and ensures.
+#[partial]
+fn step(b: Bike, c: &Controls, t: &BikeTuning, track: &Track) -> Bike {
+    assert!(b.in_range() && t.in_range());
+    let next = bike_step(b, *c, t, track);
+    assert!(next.in_range());
+    next
+}
+
+/// The closed-form speed after `ticks` from rest at throttle `throttle` with no drag: `dv/dt = a (1 − v/V)²` with
+/// `a = throttle · A_MAX` gives `v = V · a·t / (V + a·t)`.
+#[partial]
+fn closed_form(t: &BikeTuning, throttle: i64, ticks: i64) -> i64 {
+    // The test's own arithmetic, far from saturating: a_max ≤ 2^21, throttle ≤ 2^16, ticks ≤ 2^13.
+    let at = (t.a_max.raw as i64).saturating_mul(throttle).saturating_mul(ticks) / M / 60;
+    let v = t.v_max.raw as i64;
+    assert!(0 < v && 0 <= at);
+    v.saturating_mul(at) / v.saturating_add(at)
+}
+
+#[test]
+#[partial]
+fn full_throttle_reaches_90_percent_of_v_max_when_the_closed_form_does() {
+    let track = straight();
+    let t = no_drag();
+    let c = controls(M, 0, 0);
+    // 1/(1 − 0.9) = 1 + A·t/V, so t = 9·V/A = 9 · 62 / 9 = 62 s: 3,720 ticks.
+    let mut b = riding(0, 0, 0);
+    let mut reached = 0;
+    for tick in 1..5000 {
+        b = step(b, &c, &t, &track);
+        if reached == 0 && b.speed.raw as i64 * 10 >= t.v_max.raw as i64 * 9 {
+            reached = tick;
+        }
+    }
+    assert!(3534 <= reached && reached <= 3906);
+    assert!(b.speed.raw <= t.v_max.raw);
+}
+
+#[test]
+#[partial]
+fn half_throttle_follows_the_closed_form_speed_curve() {
+    let track = straight();
+    let t = no_drag();
+    let c = controls(M / 2, 0, 0);
+    let mut b = riding(0, 0, 0);
+    for tick in 1..7201 {
+        b = step(b, &c, &t, &track);
+        if tick % 600 == 0 {
+            let want = closed_form(&t, M / 2, tick);
+            let got = b.speed.raw as i64;
+            // Within 2 %: 49/50 to 51/50 of the closed form.
+            let (lo, hi) = (want.saturating_mul(49), want.saturating_mul(51));
+            let got = got.saturating_mul(50);
+            assert!(lo <= got && got <= hi);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn drag_and_the_brake_slow_the_bike() {
+    let track = straight();
+    let t = BikeTuning::default();
+    // At full throttle with drag the speed settles where thrust meets drag, below V_MAX: about 43.9 m/s.
+    let mut b = riding(0, 0, 0);
+    let c = controls(M, 0, 0);
+    for _ in 0..6000 {
+        b = step(b, &c, &t, &track);
+    }
+    assert!(43 * M < b.speed.raw as i64 && (b.speed.raw as i64) < 45 * M);
+    // Full brake from there stops in about 43.9 / (14 + drag) s, under 3.2 s.
+    let brake = controls(0, M, 0);
+    for _ in 0..190 {
+        b = step(b, &brake, &t, &track);
+    }
+    assert!(b.speed.raw == 0);
+}
+
+#[test]
+#[partial]
+fn off_the_road_the_speed_falls_at_half_brake_to_the_off_road_cap() {
+    let track = straight();
+    let t = no_drag();
+    // 6 m right of the centreline is past the 4.5 m half width: v_cap = 62 · 0.55 = 34.1 m/s.
+    let mut b = riding(0, 6 * M, 62 * M);
+    let c = controls(M, 0, 0);
+    b = step(b, &c, &t, &track);
+    // BRAKE/2 = 7 m/s², 7/60 per tick.
+    assert!(b.speed.raw as i64 == 62 * M - 14 * M / 2 / 60);
+    for _ in 0..600 {
+        b = step(b, &c, &t, &track);
+    }
+    let cap = t.v_max.raw as i64 * t.offroad_vmax.raw as i64 / M;
+    assert!(b.d.raw as i64 == 6 * M && cap - M / 100 <= b.speed.raw as i64 && b.speed.raw as i64 <= cap);
+}
+
+#[test]
+#[partial]
+fn constant_steer_at_20_m_s_turns_at_the_formulas_yaw_rate() {
+    let track = straight();
+    let t = no_drag();
+    for side in 0..2 {
+        let steer = if side == 0 { M } else { -M };
+        let c = controls(0, 0, steer);
+        let mut b = riding(0, 0, 20 * M);
+        // The lean moves LEAN_RATE / 60 = 4/60 a tick, so it reaches the steer in 15 ticks.
+        b = step(b, &c, &t, &track);
+        assert!(b.lean.raw as i64 == steer * 4 / 60);
+        for _ in 1..30 {
+            b = step(b, &c, &t, &track);
+        }
+        assert!(b.lean.raw as i64 == steer && b.speed.raw as i64 == 20 * M);
+        let before = b.heading.bam as i64;
+        for _ in 0..60 {
+            b = step(b, &c, &t, &track);
+        }
+        // TURN_K · lean / (1 + 20/20) = 0.7 rad/s, + to the right: 0.7 rad in 60 ticks is 7,301.4 BAM. Each tick's
+        // 121.7 BAM rounds to 122, so the step turns 7,320: within 0.5 %, inside the 2 % the issue allows.
+        let turned = (b.heading.bam as i64 - before).rem_euclid(65536);
+        let turned = if side == 0 { turned } else { 65536 - turned };
+        assert!(7265 <= turned && turned <= 7338);
+    }
+}
+
+#[test]
+#[partial]
+fn on_a_curve_with_no_steer_the_heading_drifts_outwards_at_kappa_ds_per_tick() {
+    let track = track_of(
+        "mimesis-track 1
+track \"Circle\"
+start 0 0 0 heading 0
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+close auto
+",
+    );
+    let t = no_drag();
+    let c = controls(0, 0, 0);
+    let mut b = riding(100 * M, 0, 40 * M);
+    let start = b.heading.bam as i64;
+    for _ in 0..60 {
+        let kappa = track.sample_at(b.s).curvature.raw as i64;
+        let next = step(b, &c, &t, &track);
+        let ds = next.s.raw as i64 - b.s.raw as i64;
+        // κ·ds radians, in thousandths of a BAM: 65536 / 2π = 10430.378 BAM per radian.
+        let exact = kappa.saturating_mul(ds).saturating_mul(10430378) / M / M;
+        let turned = (next.heading.bam as i64 - b.heading.bam as i64 + 32768).rem_euclid(65536) - 32768;
+        // Outwards, so left in a right turn, by κ·ds rounded to the nearest BAM.
+        assert!(turned < 0 && (turned * 1000 + exact).abs() <= 500);
+        assert!(next.d.raw == 0 && next.dist.raw > b.dist.raw);
+        b = next;
+    }
+    // 60 ticks at 40 m/s is 40 m: 40/300 rad, 1,390.7 BAM, to within 2 %.
+    let total = (start - b.heading.bam as i64).rem_euclid(65536);
+    assert!(1362 <= total && total <= 1419);
+    // 3 m inside the turn the bike covers more of the centreline: ds = v·dt / (1 − κ·d) = (40/60) / (1 − 3/300).
+    let inside = step(riding(100 * M, 3 * M, 40 * M), &c, &t, &track);
+    let ds = inside.s.raw as i64 - 100 * M;
+    assert!(44130 <= ds && ds <= 44174);
+}
+
+#[test]
+#[partial]
+fn knockback_moves_the_bike_sideways_and_decays_by_a_tenth_a_tick() {
+    let track = straight();
+    let t = no_drag();
+    let c = controls(0, 0, 0);
+    let b = Bike { v_lat: Fx { raw: (6 * M) as i32 }, ..riding(0, 0, 20 * M) };
+    let b = step(b, &c, &t, &track);
+    assert!(b.d.raw as i64 == 6 * M / 60 && b.v_lat.raw as i64 == 6 * M * 9 / 10);
+    let b = step(b, &c, &t, &track);
+    assert!(b.d.raw as i64 == 6 * M / 60 + 6 * M * 9 / 10 / 60 && b.v_lat.raw as i64 == 6 * M * 9 / 10 * 9 / 10);
+}
+
+#[test]
+#[partial]
+fn s_wraps_round_a_loop_and_stops_at_the_ends_of_an_open_track() {
+    let t = no_drag();
+    let c = controls(0, 0, 0);
+    let open = straight();
+    let mut b = riding(4999 * M, 0, 60 * M);
+    for _ in 0..10 {
+        b = step(b, &c, &t, &open);
+    }
+    assert!(b.s.raw as i64 == 5000 * M && b.prev_s.raw as i64 == 5000 * M);
+    let mut back = Bike { heading: Angle { bam: 32768 }, course: Angle { bam: 32768 }, ..riding(M / 2, 0, 60 * M) };
+    for _ in 0..10 {
+        back = step(back, &c, &t, &open);
+    }
+    assert!(back.s.raw == 0);
+    let looped = track_of(
+        "mimesis-track 1
+track \"Circle\"
+start 0 0 0 heading 0
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+close auto
+",
+    );
+    let length = looped.length.raw as i64;
+    let mut b = riding(length - M / 2, 0, 60 * M);
+    b = step(b, &c, &t, &looped);
+    // One tick at 60 m/s is 1 m: half a metre to the line, half a metre past it.
+    assert!(b.s.raw as i64 >= 0 && (b.s.raw as i64) < M && b.dist.raw == M * M);
+}

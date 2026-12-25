@@ -1,0 +1,16 @@
+-- Copyright 2026 Hopline Private Limited
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+
+-- The motorcycle's range invariant (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"). engine/sim/components.txt
+-- gives `Bike` and `BikeTuning` their ranges, so these are the generated predicates the `World` invariant carries:
+-- `bike_step` requires and ensures them with no translation.
+
+from Rattle.components.specs.Gen use Bike-InRange, BikeTuning-InRange
+from Rattle.components.types use generated-types-Bike, generated-types-BikeTuning
+
+-- 0 ≤ s ≤ 6000, |d| ≤ 12, 0 ≤ speed ≤ 80, |lean| ≤ 1, |v_lat| ≤ 16, timer ≤ 600, 0 ≤ dist ≤ 60000.
+abbrev pub BikeInRange : generated-types-Bike → Type 0
+BikeInRange b = Bike-InRange b
+
+abbrev pub TuningInRange : generated-types-BikeTuning → Type 0
+TuningInRange t = BikeTuning-InRange t

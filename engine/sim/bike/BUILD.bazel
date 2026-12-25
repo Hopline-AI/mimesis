@@ -1,7 +1,7 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# sim_bike: the motorcycle (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"). So far its tuning file.
+# sim_bike: the motorcycle (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"): its step and its tuning file.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -14,6 +14,7 @@ rattle_library(
         "//engine/diag",
         "//engine/fixed",
         "//engine/textio",
+        "//engine/track",
         "@rattle//library/std",
     ],
 )

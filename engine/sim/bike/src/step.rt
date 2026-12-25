@@ -1,0 +1,160 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The motorcycle's step (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"): `bike_step` calls one function per
+//! phase, and each ends in a clamp of what it changes to `Bike`'s ranges. Every product is of two raw `Fx` values,
+//! so it fits an `i64`, and every clamp is to a bound the inputs already imply. `dt` is 1/60 s: a rate per second
+//! becomes a change per tick by dividing by 60.
+
+use components::{Bike, BikeTuning, Controls};
+use fixed::{Angle, Fx, Fxw};
+use track::Track;
+
+ghost { from Rattle.sim_bike.specs.Bike use BikeInRange, TuningInRange };
+
+/// One metre, one second or 1/m, raw.
+const M: i64 = 65536;
+/// The sharpest curvature a track has: 1/25 m, raw (0009's TRK011).
+const MAX_CURVATURE: i64 = 2622;
+/// The widest a track's road and shoulder reach from the centreline: 11 m, raw (0009's grammar).
+const MAX_HALF_WIDTH: i64 = 720896;
+/// Ticks per second.
+const HZ: i64 = 60;
+/// BAM per radian, times 1,000: 65536 / 2π = 10430.378.
+const BAM_PER_RAD_X1000: i64 = 10430378;
+
+#[total]
+fn clamp(v: i64, lo: i64, hi: i64) -> i64
+    requires { lo ≤ℤ hi }
+    ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// `num / den` rounded to the nearest, halves away from zero.
+#[total]
+fn div_round(num: i64, den: i64) -> i64
+    requires { pos 0 <ℤ den }
+{
+    // sat: every caller's |num| is below 2^59 and den / 2 below 2^42, so neither saturates.
+    if num < 0 {
+        -((den / 2).saturating_sub(num) / den)
+    } else {
+        num.saturating_add(den / 2) / den
+    }
+}
+
+/// An angle `bam` steps from zero, either way, wrapped into one turn.
+#[total]
+fn turn(bam: i64) -> Angle {
+    Angle { bam: bam.rem_euclid(65536) as u16 }
+}
+
+/// Phase 1, longitudinal: 0006's `a = throttle · A_MAX · (1 − speed/v_cap)² − brake · BRAKE − DRAG · speed²`, where
+/// `v_cap` is `V_MAX`, or `V_MAX · OFFROAD_VMAX` off the road. Above `v_cap` the bike slows towards it at `BRAKE/2`,
+/// and the rider's brake adds to that. The speed stays in `0..=V_MAX`.
+#[total]
+pub fn longitudinal(speed: Fx, off_road: bool, c: &Controls, t: &BikeTuning) -> Fx
+    ensures { (pos 0 ≤ℤ result.raw) × (result.raw ≤ℤ pos 5242880) }
+{
+    let v_max = clamp(t.v_max.raw as i64, 20 * M, 80 * M);
+    let v_cap = if off_road {
+        clamp(v_max * clamp(t.offroad_vmax.raw as i64, 6554, M) / M, 2 * M, v_max)
+    } else {
+        v_max
+    };
+    let v = clamp(speed.raw as i64, 0, 80 * M);
+    let brake = clamp(c.brake.raw as i64, 0, M) * clamp(t.brake.raw as i64, M, 40 * M) / M;
+    let next = if v > v_cap {
+        let towards = v - clamp(t.brake.raw as i64, M, 40 * M) / 2 / HZ;
+        (if towards < v_cap { v_cap } else { towards }) - brake / HZ
+    } else {
+        let gap = M - clamp(v * M / v_cap, 0, M);
+        let push = clamp(clamp(c.throttle.raw as i64, 0, M) * clamp(t.a_max.raw as i64, M, 30 * M) / M, 0, 30 * M);
+        let thrust = clamp(push * clamp(gap * gap / M, 0, M) / M, 0, 30 * M);
+        let drag = clamp(clamp(t.drag.raw as i64, 0, 655) * clamp(v * v / M, 0, 6400 * M) / M, 0, 64 * M);
+        v + (thrust - clamp(brake, 0, 40 * M) - drag) / HZ
+    };
+    Fx { raw: clamp(next, 0, v_max) as i32 }
+}
+
+/// Phase 2, lean and yaw: `lean` moves towards `steer` by at most `LEAN_RATE · dt`, and the heading turns at
+/// `TURN_K · lean / (1 + speed/20)` rad/s, + to the right, rounded to the nearest BAM each tick.
+#[total]
+pub fn lean_yaw(lean: Fx, heading: Angle, steer: Fx, speed: Fx, t: &BikeTuning) -> (Fx, Angle)
+    ensures { ((pos 0 -ℤ pos 65536) ≤ℤ result.0.raw) × (result.0.raw ≤ℤ pos 65536) }
+{
+    let rate = clamp(t.lean_rate.raw as i64, M / 2, 20 * M) / HZ;
+    let was = clamp(lean.raw as i64, -M, M);
+    let lean = clamp(clamp(clamp(steer.raw as i64, -M, M), was - rate, was + rate), -M, M);
+    let pull = clamp(clamp(t.turn_k.raw as i64, 6554, 4 * M) * lean / M, -4 * M, 4 * M);
+    let yaw = clamp(pull * M / (M + clamp(speed.raw as i64, 0, 80 * M) / 20), -4 * M, 4 * M);
+    let bam = div_round(yaw * BAM_PER_RAD_X1000, 1000 * HZ * M);
+    (Fx { raw: lean as i32 }, heading.add(turn(bam)))
+}
+
+/// Phase 5, track-space kinematics, on a road of curvature `kappa` at `s`: `ds = speed · cos(course) · dt / (1 −
+/// κ·d)` along the track, the heading turned back by `κ · ds` as the road turns under the bike, `d` moved by
+/// `(speed · sin(course) + v_lat) · dt`, then `v_lat` decayed ×0.9. `s` wraps round a loop and stops at the ends of
+/// an open track; `dist` counts `ds`.
+#[total]
+pub fn kinematics(b: Bike, kappa: Fx, track: &Track) -> Bike
+    requires { BikeInRange b }
+    ensures { BikeInRange result }
+{
+    let k = clamp(kappa.raw as i64, -MAX_CURVATURE, MAX_CURVATURE);
+    let (sin, cos) = b.course.sin_cos();
+    let v = clamp(b.speed.raw as i64, 0, 80 * M);
+    let d = clamp(b.d.raw as i64, -12 * M, 12 * M);
+    // |κ·d| ≤ 12/25 < 0.5, so the divisor is in [0.52, 1.48] and |ds| ≤ 80/60/0.52 < 3 m.
+    let ahead = clamp(v * clamp(cos.raw as i64, -M, M) / M / HZ, -2 * M, 2 * M);
+    let ds = clamp(ahead * M / (M - clamp(k * d / M, -M / 2, M / 2)), -3 * M, 3 * M);
+    let bend = clamp(k * ds, -8 * M * M, 8 * M * M);
+    let heading = b.heading.sub(turn(div_round(bend * BAM_PER_RAD_X1000, 1000 * M * M)));
+    let v_lat = clamp(b.v_lat.raw as i64, -16 * M, 16 * M);
+    let across = clamp(v * clamp(sin.raw as i64, -M, M) / M, -80 * M, 80 * M);
+    let d = clamp(d + (across + v_lat) / HZ, -12 * M, 12 * M);
+    let length = clamp(track.length.raw as i64, M, 6000 * M);
+    let s = clamp(b.s.raw as i64, 0, length) + ds;
+    let s = if !track.looped {
+        clamp(s, 0, length)
+    } else if s < 0 {
+        clamp(s + length, 0, length)
+    } else if s >= length {
+        clamp(s - length, 0, length)
+    } else {
+        s
+    };
+    let dist = clamp(b.dist.raw.saturating_add(ds * M), 0, 60000 * M * M); // sat: dist ≤ 2^48 and |ds · M| ≤ 2^34
+    Bike {
+        s: Fx { raw: s as i32 },
+        d: Fx { raw: d as i32 },
+        prev_s: Fx { raw: clamp(b.s.raw as i64, 0, 6000 * M) as i32 },
+        heading,
+        speed: Fx { raw: v as i32 },
+        v_lat: Fx { raw: clamp(v_lat * 9 / 10, -16 * M, 16 * M) as i32 },
+        dist: Fxw { raw: dist },
+        ..b
+    }
+}
+
+/// One tick of the motorcycle on `track`: 0006's phases in order. Grip and drift (#105), the wheelie (#106), and
+/// the off-road and rail constraints (#104) slot in between them; until then the course is left as it is.
+#[total]
+pub fn bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike
+    requires { BikeInRange b × TuningInRange t.now }
+    ensures { BikeInRange result }
+{
+    let road = track.sample_at(b.s);
+    let half_width = clamp(road.half_width.raw as i64, 0, MAX_HALF_WIDTH);
+    let off_road = b.d.raw as i64 > half_width || (b.d.raw as i64) < -half_width;
+    let speed = longitudinal(b.speed, off_road, &c, t);
+    let (lean, heading) = lean_yaw(b.lean, b.heading, c.steer, speed, t);
+    kinematics(Bike { speed, lean, heading, ..b }, road.curvature, track)
+}
