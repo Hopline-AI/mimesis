@@ -210,7 +210,8 @@ fn per_type(out: &mut String, schema: &Schema, def: &Def, used: &mut Vec<&'stati
             out.push_str(&format!("#[total]\nfn new_{m}(c: &Capacities) -> Result<SparseSet<{t}>, EcsError>\n"));
             out.push_str(&format!("    ensures {{ (s : _) → result ≡ Ok s → All {t}_InRange s.dense }}\n{{\n"));
             out.push_str(&format!("    SparseSet::with_capacity(c.entities, c.{m})\n}}\n\n"));
-            out.push_str(&format!("#[total]\nfn despawn_{m}(w: &mut World, e: Entity) {{\n    w.{m}.remove(e);\n}}\n"));
+            out.push_str(&format!("#[total]\nfn despawn_{m}(w: &mut World, e: Entity) {{\n"));
+            out.push_str(&format!("    crate::stored::remove(&mut w.{m}, e);\n}}\n"));
             if !def.derived {
                 out.push_str(&format!("\n#[total]\nfn hash_{m}(w: &World, h: &mut WordHasher) {{\n"));
                 out.push_str(&format!("    crate::stored::hash_set(&w.{m}, h);\n}}\n\n"));

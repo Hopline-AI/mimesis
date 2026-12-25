@@ -40,6 +40,7 @@ sh_test(
         "//engine/components:generated",
         "//engine/schema",
         "//engine/schema:generated",
+        "//engine/sim:schema",
         "//engine/world:generated",
     ],
 )
@@ -54,6 +55,7 @@ sh_test(
         ":schemagen",
         "//engine/schema",
         "//engine/schema:generated",
+        "//engine/sim:schema",
     ],
 )
 

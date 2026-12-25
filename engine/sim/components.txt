@@ -1,0 +1,107 @@
+mimesis-schema 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The racer's components, resources and events (specs/0006-sim-physics.md). The ranges are 0006's range invariants
+# (BikeInRange and the car and rider ranges), so the generated World keeps them. Ids 20 to 39 belong to this file.
+
+enum BikeMode u8
+  Grid       0
+  Riding     1
+  Drifting   2
+  Wheelie    3
+  Wobble     4
+  Crashing   5
+  Respawning 6
+  Finished   7
+enum Attack u8
+  None  0
+  Auto  1
+  Left  2
+  Right 3
+enum Side u8
+  Left  0
+  Right 1
+enum Kind u8
+  Punch 0
+  Kick  1
+enum Trigger u8
+  Boost 0
+  Slick 1
+enum RacePhase u8
+  Grid      0
+  Countdown 1
+  Racing    2
+  Finished  3
+
+# s along the centreline and d across it (+ right), in metres; speed in m/s, at most BikeTuning's largest v_max.
+component Bike 20 cap=8
+  s       fx    range=0..6000
+  d       fx    range=-12..12
+  prev_s  fx    range=0..6000
+  heading angle
+  course  angle
+  speed   fx    range=0..80
+  lean    fx    range=-1..1
+  v_lat   fx    range=-16..16
+  mode    enum:BikeMode
+  timer   u16   range=0..600
+  dist    fxw   range=0..60000
+component Controls 21 cap=8
+  throttle fx range=0..1
+  brake    fx range=0..1
+  steer    fx range=-1..1
+  attack   enum:Attack
+component Rider 22 cap=8
+  balance     u8  range=0..100 default=100
+  strike_t    u8  range=0..12
+  strike_side enum:Side
+  strike_kind enum:Kind
+  cooldown    u8  range=0..30
+  invuln      u16 range=0..60
+# dir is +1 with the race and -1 oncoming; kind is 0 sedan, 1 van, 2 truck.
+component Car 23 cap=48
+  s           fx range=0..6000
+  d           fx range=-12..12
+  speed       fx range=0..30
+  lane        i8
+  dir         i8 range=-1..1 default=1
+  kind        u8 range=0..2
+  brake_timer u8 range=0..60
+component AiDriver 24 cap=8
+  skill      fx range=0.85..1 default=1
+  aggression fx range=0..1
+  line_bias  fx range=-12..12
+  rng        rng
+# Times are in ticks.
+component RaceProgress 25 cap=8
+  lap         u8
+  next_cp     u16
+  lap_start   u32
+  best_lap    u32
+  last_lap    u32
+  finish_tick u32
+  wrong_way   u16 range=0..120
+
+resource RaceClock 20
+  phase enum:RacePhase
+  ticks u32
+# Read from games/gilt_coast/tuning/bike.tuning by engine/sim/bike's read_tuning. Defaults are 0013's.
+resource BikeTuning 21
+  v_max        fx range=20..80     default=62
+  a_max        fx range=1..30      default=9
+  brake        fx range=1..40      default=14
+  drag         fx range=0..0.01    default=0.0004
+  turn_k       fx range=0.1..4     default=1.4
+  lean_rate    fx range=0.5..20    default=4
+  offroad_vmax fx range=0.1..1     default=0.55
+  grip_rate    fx range=0.01..1    default=0.25
+  drift_rate   fx range=0.01..1    default=0.06
+
+event Hit 20 cap=8
+  attacker entity
+  target   entity
+  kind     enum:Kind
+event TriggerEnter 21 cap=8
+  rider   entity
+  trigger enum:Trigger

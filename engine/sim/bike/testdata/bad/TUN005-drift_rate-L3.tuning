@@ -1,0 +1,3 @@
+mimesis-tuning 1
+# per tick
+drift_rate = 2

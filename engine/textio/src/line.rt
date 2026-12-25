@@ -176,6 +176,12 @@ impl<'a> Line<'a> {
         self.number
     }
 
+    /// The 1-based column of the next byte to read: after `key_value`, the value's.
+    #[total]
+    pub fn col(&self) -> u32 {
+        if self.at < 4294967295 { (self.at + 1) as u32 } else { 4294967295 }
+    }
+
     #[total]
     fn error(&self, at: usize, err: TextErr) -> TextError {
         let col = if at < 4294967295 { (at + 1) as u32 } else { 4294967295 };

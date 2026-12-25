@@ -1,0 +1,17 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# tuningcheck reads a tuning file on stdin and prints its canonical text or its diagnostics as JSON lines.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "tuningcheck",
+    visibility = ["//engine/sim/bike:__pkg__"],
+    deps = [
+        "//engine/components",
+        "//engine/diag",
+        "//engine/sim/bike:sim_bike",
+        "@rattle//library/std",
+    ],
+)

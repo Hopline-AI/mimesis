@@ -143,3 +143,8 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="trk021"></a>TRK021 | error | checkpoints not increasing, or fewer than 2 on a loop |
 | <a id="trk022"></a>TRK022 | error | laps given without close |
 | <a id="trk030"></a>TRK030 | warning | generator could not meet the whole request |
+| <a id="tun001"></a>TUN001 | error | a tuning file doesn't start with the line mimesis-tuning 1 |
+| <a id="tun002"></a>TUN002 | error | tuning syntax error |
+| <a id="tun003"></a>TUN003 | error | unknown tuning key |
+| <a id="tun004"></a>TUN004 | error | tuning key set twice |
+| <a id="tun005"></a>TUN005 | error | tuning value out of range |

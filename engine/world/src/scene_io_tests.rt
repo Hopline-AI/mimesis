@@ -41,7 +41,7 @@ fn refusal(text: &[u8]) -> ([u8; 6], u32) {
 #[test]
 fn apply_comp_refuses_each_problem_with_its_code_at_its_column() {
     // Columns count from the line's first byte; component lines are indented by two spaces.
-    assert!(refusal(b"  Bike speed=1") == (*b"SCN009", 3));
+    assert!(refusal(b"  Hovercraft speed=1") == (*b"SCN009", 3));
     assert!(refusal(b"  Transform tilt=1") == (*b"SCN010", 13));
     assert!(refusal(b"  Transform pos=true") == (*b"SCN011", 13));
     assert!(refusal(b"  Transform scale=(1,2,3)") == (*b"SCN011", 13));

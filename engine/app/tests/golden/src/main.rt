@@ -161,7 +161,7 @@ fn move_one(w: &mut World, i: usize) {
     };
     let t = *t;
     let pos = Vec3 { x: by(t.pos.x, v.linear.x), y: by(t.pos.y, v.linear.y), z: by(t.pos.z, v.linear.z) };
-    let _ = w.transform.remove(e);
+    world::stored::remove(&mut w.transform, e);
     put(&mut w.transform, e, Transform { pos, rot: t.rot, scale: t.scale });
 }
 
