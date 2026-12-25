@@ -7,7 +7,7 @@
 mod step;
 mod tuning;
 
-pub use step::{bike_step, kinematics, lean_yaw, longitudinal};
+pub use step::{bike_step, grip_drift, kinematics, lean_yaw, longitudinal};
 pub use tuning::{read_tuning, write_tuning, HEADER, KEYS};
 
 #[cfg(test)]
