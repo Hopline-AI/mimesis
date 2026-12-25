@@ -168,23 +168,24 @@ fn constant_steer_at_20_m_s_turns_at_the_formulas_yaw_rate() {
     for side in 0..2 {
         let steer = if side == 0 { M } else { -M };
         let c = controls(0, 0, steer);
-        let mut b = riding(0, 0, 20 * M);
-        // The lean moves LEAN_RATE / 60 = 4/60 a tick, so it reaches the steer in 15 ticks.
+        // Starting 3 m to the other side keeps the turning bike on the road.
+        let mut b = riding(0, -3 * steer, 20 * M);
+        // The lean moves LEAN_RATE / 60 = 4/60 a tick (4,369 raw), so it reaches the steer on the 16th.
         b = step(b, &c, &t, &track);
         assert!(b.lean.raw as i64 == steer * 4 / 60);
-        for _ in 1..30 {
+        for _ in 1..16 {
             b = step(b, &c, &t, &track);
         }
         assert!(b.lean.raw as i64 == steer && b.speed.raw as i64 == 20 * M);
         let before = b.heading.bam as i64;
-        for _ in 0..60 {
+        for _ in 0..30 {
             b = step(b, &c, &t, &track);
         }
-        // TURN_K · lean / (1 + 20/20) = 0.7 rad/s, + to the right: 0.7 rad in 60 ticks is 7,301.4 BAM. Each tick's
-        // 121.7 BAM rounds to 122, so the step turns 7,320: within 0.5 %, inside the 2 % the issue allows.
+        // TURN_K · lean / (1 + 20/20) = 0.7 rad/s, + to the right: 0.35 rad in 30 ticks is 3,650.6 BAM. Each tick's
+        // 121.7 BAM rounds to 122, so the step turns 3,660: within 0.5 %, inside the 2 % the issue allows.
         let turned = (b.heading.bam as i64 - before).rem_euclid(65536);
         let turned = if side == 0 { turned } else { 65536 - turned };
-        assert!(7265 <= turned && turned <= 7338);
+        assert!(3632 <= turned && turned <= 3669 && b.mode == BikeMode::Riding);
     }
 }
 
@@ -294,7 +295,7 @@ fn braking_and_steering_hard_above_20_m_s_starts_a_drift() {
     let track = straight();
     let t = no_drag();
     let at = |speed: i64, brake: i64, steer: i64, mode: BikeMode| {
-        step(Bike { mode, ..riding(0, 0, speed) }, &controls(0, brake, steer), &t, &track).mode
+        step(Bike { mode, timer: 20, ..riding(0, 0, speed) }, &controls(0, brake, steer), &t, &track).mode
     };
     assert!(at(30 * M, 39322, M, BikeMode::Riding) == BikeMode::Drifting);
     assert!(at(30 * M, 39322, -39322, BikeMode::Riding) == BikeMode::Drifting);
@@ -302,7 +303,7 @@ fn braking_and_steering_hard_above_20_m_s_starts_a_drift() {
     assert!(at(30 * M, M / 2, M, BikeMode::Riding) == BikeMode::Riding);
     assert!(at(30 * M, M, M / 2, BikeMode::Riding) == BikeMode::Riding);
     assert!(at(20 * M, M, M, BikeMode::Riding) == BikeMode::Riding);
-    // Only a riding bike starts one.
+    // Only a riding bike starts one: not one wobbling after a glance.
     assert!(at(30 * M, M, M, BikeMode::Wobble) == BikeMode::Wobble);
 }
 
@@ -322,15 +323,15 @@ fn a_drift_follows_at_drift_rate_and_loses_half_its_slip_in_speed() {
     assert!(riding.bam == 122 && drifting.bam == 158);
 }
 
-/// 40 ticks of `brake` with full right steer from 30 m/s, then half throttle and no steer for 80: the bike's state
-/// after each tick.
+/// 40 ticks of `brake` with full right steer from 30 m/s, 4.4 m left of the centreline so the turn stays on the
+/// road, then half throttle and no steer for 40: the bike's state after each tick.
 #[partial]
 fn hairpin(brake: i64) -> Vec<Bike> {
     let track = straight();
     let t = BikeTuning::default();
-    let mut b = riding(0, 0, 30 * M);
+    let mut b = riding(0, -288358, 30 * M);
     let mut out = Vec::new();
-    for tick in 0..120 {
+    for tick in 0..80 {
         let c = if tick < 40 { controls(0, brake, M) } else { controls(M / 2, 0, 0) };
         b = step(b, &c, &t, &track);
         out.push(b);
@@ -357,11 +358,11 @@ fn a_scripted_hairpin_drifts_until_ten_ticks_after_its_slip_settles_and_turns_ti
             ended = tick;
         }
     }
-    assert!(60 < ended && ended < 90);
+    assert!(60 < ended && ended < 80);
     // Braking at 0.5 does not drift. The drift turns the bike further in less road.
     let grip = hairpin(M / 2);
     assert!(grip.iter().all(|b| b.mode == BikeMode::Riding));
-    assert!(drift.len() == 120 && grip.len() == 120);
-    let (d, g) = (drift[119], grip[119]);
+    assert!(drift.len() == 80 && grip.len() == 80);
+    let (d, g) = (drift[79], grip[79]);
     assert!(d.course.bam as i64 * 10 > g.course.bam as i64 * 12 && d.s.raw < g.s.raw);
 }

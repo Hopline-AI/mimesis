@@ -4,12 +4,16 @@
 //! The motorcycle (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"): `bike_step` advances a bike one tick, and
 //! `read_tuning` reads games/gilt_coast/tuning/bike.tuning into the `BikeTuning` resource it uses.
 
+mod constrain;
 mod step;
 mod tuning;
 
+pub use constrain::{offroad, rails};
 pub use step::{bike_step, grip_drift, kinematics, lean_yaw, longitudinal};
 pub use tuning::{read_tuning, write_tuning, HEADER, KEYS};
 
+#[cfg(test)]
+mod constrain_tests;
 #[cfg(test)]
 mod step_tests;
 #[cfg(test)]
