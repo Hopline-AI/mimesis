@@ -12,6 +12,7 @@ rattle_library(
     deps = [
         "//engine/components",
         "//engine/fixed",
+        "//engine/sim/ai:sim_ai",
         "//engine/sim/bike:sim_bike",
         "//engine/track",
         "@rattle//library/std",
@@ -26,5 +27,11 @@ rattle_test(
 
 test_suite(
     name = "tests",
+    tests = [":unit"],
+)
+
+# Rivals racing three laps of coast_loop.track (ai_tests.rt), part of the unit tests.
+test_suite(
+    name = "ai_tests",
     tests = [":unit"],
 )

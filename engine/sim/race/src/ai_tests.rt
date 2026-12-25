@@ -1,0 +1,296 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Rivals racing: seven rivals and a player through 0006's systems, in its order, on coast_loop.track.
+
+use crate::*;
+use components::{
+    AiDriver, Attack, Bike, BikeMode, BikeTuning, Car, Controls, RaceClock, RacePhase, RaceProgress, Rider,
+};
+use fixed::{Fx, Fxw, Rng};
+use sim_ai::{Plan, drive, plan, rubber};
+use sim_bike::bike_step;
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+
+/// engine/track/testdata/coast_loop.track, 1,760 m round with two checkpoints and a 32 m hairpin.
+const COAST: &str = "mimesis-track 1
+track \"Harbour Loop\"
+seed 7
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 300
+segment curve right radius 90 angle 60 bank 4
+segment hill rise 8 length 120
+segment curve left radius 60 angle 40
+segment curve right radius 32 angle 160          # lighthouse hairpin
+segment straight 620                             # harbour straight
+segment curve right radius 70 angle 100 bank 5
+segment straight 116
+segment curve right radius 50 angle 80
+segment hill rise -8 length 161
+close auto
+feature cliffs side left from 0 to 550
+feature lighthouse at 600 side left
+feature sea side right from 646 to 1265
+feature lamps every 40 side right
+feature tunnel from 1390 to 1500
+traffic density 0.6
+checkpoint at 600
+checkpoint at 1200
+";
+
+#[partial]
+fn track(text: &str) -> Track {
+    match parse(String::from(text).as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// Seven rivals' skill, aggression and line offset, raw, as 0013's riders.txt would give them.
+const SKILL: [i32; 7] = [65536, 63570, 62259, 60948, 59638, 58327, 56361];
+const AGGRESSION: [i32; 7] = [13107, 52429, 26214, 45875, 6554, 39322, 19661];
+const BIAS: [i32; 7] = [0, 39322, -39322, 19661, -19661, 52429, -52429];
+
+/// A race: the player at 0, at the back of the grid, and seven rivals ahead of it in pairs; and what happened.
+#[derive(Clone, Copy)]
+struct Race {
+    clock: RaceClock,
+    bikes: [Bike; MAX_RIDERS],
+    riders: [Rider; MAX_RIDERS],
+    race: [RaceProgress; MAX_RIDERS],
+    ai: [AiDriver; MAX_RIDERS],
+    ids: [u32; MAX_RIDERS],
+    cars: [Car; TRAFFIC_CAP],
+    cars_n: usize,
+    rng: Rng,
+    traffic: Rng,
+    /// Crashes into a rail, from `bike_step`, and into a car, from `car_contacts`.
+    rail: [u32; MAX_RIDERS],
+    car: [u32; MAX_RIDERS],
+    /// The rubber band's lowest and highest, raw.
+    band_lo: i32,
+    band_hi: i32,
+}
+
+#[partial]
+fn start(seed: u64) -> Race {
+    let rng = Rng::from_seed(seed);
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    let mut ai = [AiDriver::default(); MAX_RIDERS];
+    let mut ids = [0u32; MAX_RIDERS];
+    for k in 0..MAX_RIDERS {
+        // Rows 4 m apart from 30 m past the line, 1.5 m either side of the centre.
+        let row = (MAX_RIDERS - 1 - k) / 2;
+        let s = (30 - 4 * row as i64) * M;
+        let d = if k % 2 == 0 { 3 * M / 2 } else { -3 * M / 2 };
+        bikes[k] = Bike { s: Fx { raw: s as i32 }, prev_s: Fx { raw: s as i32 }, d: Fx { raw: d as i32 }, ..bikes[k] };
+        ids[k] = k as u32;
+        if k > 0 {
+            ai[k] = AiDriver {
+                skill: Fx { raw: SKILL[k - 1] },
+                aggression: Fx { raw: AGGRESSION[k - 1] },
+                line_bias: Fx { raw: BIAS[k - 1] },
+                rng: rng.fork(k as u64),
+            };
+        }
+    }
+    // A player on autopilot rides like a middling rival that never strikes.
+    ai[0] = AiDriver { skill: Fx { raw: 62259 }, rng: rng.fork(0), ..ai[0] };
+    Race {
+        clock: RaceClock::default(),
+        bikes,
+        riders: [Rider::default(); MAX_RIDERS],
+        race: [RaceProgress::default(); MAX_RIDERS],
+        ai,
+        ids,
+        cars: [Car::default(); TRAFFIC_CAP],
+        cars_n: 0,
+        rng: rng.fork(100),
+        traffic: rng.fork(101),
+        rail: [0; MAX_RIDERS],
+        car: [0; MAX_RIDERS],
+        band_lo: 65536,
+        band_hi: 65536,
+    }
+}
+
+/// Whether `bike_step` moves a bike in `mode`: everything but the grid and a crash.
+#[partial]
+fn moving(mode: BikeMode) -> bool {
+    match mode {
+        BikeMode::Grid | BikeMode::Crashing => false,
+        _ => true,
+    }
+}
+
+/// Whether a bike went from not crashing to crashing.
+#[partial]
+fn crashed(before: &Bike, after: &Bike) -> bool {
+    !(before.mode == BikeMode::Crashing) && after.mode == BikeMode::Crashing
+}
+
+/// One tick of the race in 0006's order. With `autopilot` the player rides as a rival does; else it gives no input.
+#[partial]
+fn tick(t: &Track, p: &Plan, tuning: &BikeTuning, r: &mut Race, autopilot: bool) {
+    let n = MAX_RIDERS;
+    r.clock = race_clock(r.clock, &mut r.bikes, n);
+    let mut controls = [Controls::default(); MAX_RIDERS];
+    for k in 0..n {
+        if moving(r.bikes[k].mode) && (k > 0 || autopilot) {
+            controls[k] = drive(p, t, k, 0, &r.bikes, &r.riders, n, &r.cars, r.cars_n, tuning, &mut r.ai[k]);
+            if k == 0 {
+                controls[0] = Controls { attack: Attack::None, ..controls[0] };
+            } else {
+                let band = rubber(&r.bikes[k], &r.bikes[0]).raw;
+                r.band_lo = if band < r.band_lo { band } else { r.band_lo };
+                r.band_hi = if band > r.band_hi { band } else { r.band_hi };
+            }
+        }
+    }
+    for k in 0..n {
+        let b = r.bikes[k];
+        if moving(b.mode) {
+            assert!(b.in_range() && tuning.in_range());
+            let after = bike_step(b, controls[k], tuning, t);
+            if crashed(&b, &after) && r.rail[k] < 1000 {
+                r.rail[k] += 1;
+            }
+            r.bikes[k] = after;
+        }
+    }
+    r.cars_n = traffic(t, &mut r.cars, r.cars_n, &r.bikes[0], &r.bikes, n, &mut r.traffic);
+    let mut invuln = [0u16; MAX_RIDERS];
+    for k in 0..n {
+        invuln[k] = r.riders[k].invuln;
+    }
+    let pushes = contacts(t, &r.bikes, &r.ids, &invuln, n);
+    for k in 0..n {
+        let b = r.bikes[k];
+        if b.in_range() {
+            r.bikes[k] = apply(b, pushes[k]);
+        }
+    }
+    let before = r.bikes;
+    car_contacts(t, &mut r.bikes, n, &mut r.cars, r.cars_n);
+    for k in 0..n {
+        if crashed(&before[k], &r.bikes[k]) && r.car[k] < 1000 {
+            r.car[k] += 1;
+        }
+    }
+    let mut attacks = [Attack::None; MAX_RIDERS];
+    for k in 0..n {
+        attacks[k] = controls[k].attack;
+    }
+    melee(t, &mut r.bikes, &mut r.riders, &attacks, &r.ids, n, r.clock.ticks as u64);
+    crashes(t, &mut r.bikes, &mut r.riders, &r.ids, n, &r.cars, r.cars_n, &mut r.rng);
+    if r.clock.phase == RacePhase::Racing {
+        progress(t, &mut r.bikes, &mut r.riders, &mut r.race, n, r.clock.ticks);
+    }
+    triggers(t, &mut r.bikes, &mut r.riders, n, tuning);
+}
+
+/// A race on `seed` until every rival, and with `autopilot` the player, finishes, or 30,000 ticks pass; with the
+/// player's distance set to `player_dist`, raw, which sets the rubber band.
+#[partial]
+fn run(seed: u64, player_dist: i64, autopilot: bool) -> Race {
+    let t = track(COAST);
+    let tuning = BikeTuning::default();
+    assert!(65536 <= tuning.v_max.raw && tuning.v_max.raw <= 5242880);
+    let p = plan(&t, tuning.v_max);
+    let mut r = start(seed);
+    r.bikes[0] = Bike { dist: Fxw { raw: player_dist }, ..r.bikes[0] };
+    let mut done = false;
+    for _ in 0..30000 {
+        if !done {
+            tick(&t, &p, &tuning, &mut r, autopilot);
+            done = true;
+            for k in (if autopilot { 0 } else { 1 })..MAX_RIDERS {
+                if !(r.bikes[k].mode == BikeMode::Finished) {
+                    done = false;
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Whether riders `from` on all finished 3 laps with at most one rail crash each.
+#[partial]
+fn finished(r: &Race, from: usize) -> bool {
+    let mut ok = true;
+    for k in from..MAX_RIDERS {
+        if !(r.bikes[k].mode == BikeMode::Finished && r.race[k].lap == 3 && r.rail[k] <= 1) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+#[test]
+#[partial]
+fn seven_rivals_finish_3_laps_with_at_most_one_rail_crash_each() {
+    for seed in 1..4 {
+        let r = run(seed, 0, false);
+        assert!(finished(&r, 1));
+        // With the player still on the grid, every rival is well past it: the band sits at its floor.
+        assert!(r.band_lo == 61604 && r.band_hi <= 65536);
+        // Each lap of 1,760 m takes them a minute or less.
+        for k in 1..MAX_RIDERS {
+            assert!(r.race[k].best_lap < 3600 && r.race[k].finish_tick < 11500);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn rivals_at_the_top_of_the_band_still_finish_cleanly() {
+    // The player far ahead puts every rival at 1.06.
+    let r = run(1, 60000 * M * M, false);
+    assert!(finished(&r, 1) && r.band_lo >= 65536 && r.band_hi == 69468);
+}
+
+#[test]
+#[partial]
+fn the_same_seed_gives_the_same_finishing_order() {
+    let (a, b) = (run(5, 0, false), run(5, 0, false));
+    let (first, second) = (ranking(&a.race, &a.bikes, &a.ids, 8), ranking(&b.race, &b.bikes, &b.ids, 8));
+    for i in 0..8 {
+        assert!(first[i] == second[i] && a.race[i].finish_tick == b.race[i].finish_tick);
+        assert!(a.bikes[i].s.raw == b.bikes[i].s.raw && a.bikes[i].d.raw == b.bikes[i].d.raw);
+    }
+    // The player, still on the grid, is last; another seed races differently.
+    assert!(first[7] == 0);
+    let c = run(6, 0, false);
+    let mut same = true;
+    for i in 1..8 {
+        if c.race[i].finish_tick != a.race[i].finish_tick {
+            same = false;
+        }
+    }
+    assert!(!same);
+}
+
+#[test]
+#[partial]
+fn riders_in_traffic_avoid_most_cars() {
+    // With the player riding, traffic comes and goes around it.
+    let mut cars = 0;
+    for seed in 1..3 {
+        let r = run(seed, 0, true);
+        assert!(finished(&r, 0));
+        for k in 0..MAX_RIDERS {
+            assert!(r.car[k] <= 2 && cars < 100);
+            cars += r.car[k];
+        }
+    }
+    assert!(cars <= 6);
+}

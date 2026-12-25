@@ -1,0 +1,334 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The rival controller (0006 "Rivals"): a rival's `Controls` each tick, from its plan, the riders and cars around
+//! it, and its `AiDriver`.
+
+use crate::{MARGIN, Plan, clamp};
+use components::{AiDriver, Attack, Bike, BikeMode, BikeTuning, Car, Controls, Rider};
+use fixed::{Angle, Fx};
+use std::vec::Vec;
+use track::Track;
+
+/// The race's riders and its traffic pool: sim_race's `MAX_RIDERS` and `TRAFFIC_CAP`.
+pub const RIDERS: usize = 8;
+pub const CARS: usize = 48;
+/// `steer = (desired course − course) · K_STEER`, the angle in radians: full lock at 0.2 rad off.
+pub const K_STEER: i64 = 5;
+
+const M: i64 = 65536;
+/// The lookahead: 8 m plus 0.6 s at the rival's speed.
+const LOOK: i64 = 8 * M;
+const LOOK_PER_SPEED: i64 = 39322;
+/// The target speed is the plan's here or 40 m ahead, whichever is lower.
+const SPEED_AHEAD: i64 = 40 * M;
+/// Throttle under the target speed less 0.5 m/s, brake over it plus 2.
+const THROTTLE_UNDER: i64 = M / 2;
+const BRAKE_OVER: i64 = 2 * M;
+/// sim_bike's wheelie counts from below 12 m/s and its drift starts above 20, each with its pedal past half.
+const WHEELIE_UNDER: i64 = 12 * M;
+const DRIFT_OVER: i64 = 20 * M;
+/// Something within 1.6 m across of a rival's path is in its way from 30 m ahead, or 1.5 s at the speed they close
+/// at, up to 80 m.
+const AVOID_AHEAD: i64 = 30 * M;
+const AVOID_SECONDS_X10: i64 = 15;
+const AVOID_MOST: i64 = 80 * M;
+const OCCUPIED: i64 = 104858;
+/// The rubber band: `1 − gap / 500 m`, within 0.94 and 1.06.
+const BAND_M: i64 = 500;
+pub const RUBBER_LO: i32 = 61604;
+pub const RUBBER_HI: i32 = 69468;
+/// Melee's reach (sim_race's melee.rt): 0.4 to 1.7 m across, either side, and at most 1.2 m along.
+const NEAR: i64 = 26214;
+const FAR: i64 = 111411;
+const ALONG: i64 = 78643;
+/// Rivals strike only above 30 balance, with odds of `aggression / 40` a tick.
+const STRIKE_BALANCE: u8 = 30;
+const ODDS: i64 = 40;
+/// 2π, raw.
+const TAU: i64 = 411775;
+/// The most lanes a side looked at.
+const MAX_LANES: u8 = 4;
+
+/// `to − from` along the track, the short way round on a loop, raw.
+#[total]
+fn along(track: &Track, from: Fx, to: Fx) -> i64
+    ensures { (pos 0 -ℤ pos 393216000 ≤ℤ result) × (result ≤ℤ pos 393216000) }
+{
+    clamp(track.wrap_delta(from, to).raw as i64, -6000 * M, 6000 * M)
+}
+
+/// `s`, raw, wrapped onto a loop or held to an open track's ends.
+#[total]
+fn on_track(track: &Track, s: i64) -> Fx
+    ensures { (pos 0 ≤ℤ result.raw) × (result.raw ≤ℤ pos 393216000) }
+{
+    let length = clamp(track.length.raw as i64, M, 6000 * M);
+    let s = clamp(s, -6000 * M, 12000 * M);
+    Fx { raw: (if track.looped { s.rem_euclid(length) } else { clamp(s, 0, length) }) as i32 }
+}
+
+/// A plan's value at `s`, raw: the metre `s` is in, wrapped on a loop and held at the ends otherwise.
+#[total]
+fn at(v: &Vec<Fx>, track: &Track, s: i64) -> i64
+    ensures { (pos 0 -ℤ pos 2147483648 ≤ℤ result) × (result ≤ℤ pos 2147483647) }
+{
+    let i = (on_track(track, s).raw as i64 / M) as usize;
+    let i = if i < v.len() { i } else { v.len().saturating_sub(1) };
+    match v.get(i) {
+        Some(x) => x.raw as i64,
+        None => 0,
+    }
+}
+
+/// The rubber band for a rival at `me` with the player at `player`: `clamp(1 − gap / 500 m, 0.94, 1.06)`, where the
+/// gap is how far the rival has come past the player.
+#[total]
+pub fn rubber(me: &Bike, player: &Bike) -> Fx
+    ensures { (pos 61604 ≤ℤ result.raw) × (result.raw ≤ℤ pos 69468) }
+{
+    let lead = clamp(me.dist.raw, 0, 60000 * M * M) / M - clamp(player.dist.raw, 0, 60000 * M * M) / M;
+    Fx { raw: clamp(M - lead / BAND_M, RUBBER_LO as i64, RUBBER_HI as i64) as i32 }
+}
+
+/// The road ahead of a rival: where it is, how fast it goes and how far it looks.
+#[derive(Clone, Copy)]
+struct View {
+    s: Fx,
+    d: i64,
+    speed: i64,
+    look: i64,
+}
+
+/// Whether an obstacle `ahead` along and at `at` across, coming towards the rider at `closing`, is in the way of a
+/// path from the rider to `to`: within 30 m, or 1.5 s at that closing speed, ahead, and within 1.6 m of where the
+/// path is at that distance (straight to `to` over the lookahead, then along it).
+#[total]
+fn in_way(v: View, ahead: i64, closing: i64, at: i64, to: i64) -> bool {
+    let reach = clamp(clamp(closing, 0, 120 * M) * AVOID_SECONDS_X10 / 10, AVOID_AHEAD, AVOID_MOST);
+    let look = clamp(v.look, M, 60 * M);
+    let (d, to) = (clamp(v.d, -12 * M, 12 * M), clamp(to, -12 * M, 12 * M));
+    let part = clamp(clamp(ahead, 0, 60 * M) * M / look, 0, M);
+    let swing = clamp(to - d, -24 * M, 24 * M);
+    let path = if ahead >= look { to } else { d + swing * part / M };
+    let across = clamp(at, -12 * M, 12 * M) - path;
+    0 < ahead && ahead <= reach && -OCCUPIED < across && across < OCCUPIED
+}
+
+/// The slowest along-track speed, raw, of what is in the way of a path to `to`: a car, or another rider going
+/// slower; none if nothing is.
+#[total]
+fn blocker(
+    track: &Track,
+    v: View,
+    bikes: &[Bike; RIDERS],
+    n: usize,
+    cars: &[Car; CARS],
+    cars_n: usize,
+    to: i64,
+) -> Option<i64> {
+    let (n, cars_n) = (if n < RIDERS { n } else { RIDERS }, if cars_n < CARS { cars_n } else { CARS });
+    let speed = clamp(v.speed, 0, 80 * M);
+    let mut slowest: Option<i64> = None;
+    for j in 0..n {
+        let b = bikes[j];
+        let theirs = clamp(b.speed.raw as i64, 0, 80 * M);
+        if theirs < speed && in_way(v, along(track, v.s, b.s), speed - theirs, b.d.raw as i64, to) {
+            slowest = Some(match slowest {
+                Some(x) if x < theirs => x,
+                _ => theirs,
+            });
+        }
+    }
+    for j in 0..cars_n {
+        let c = cars[j];
+        let theirs = clamp(c.speed.raw as i64, 0, 30 * M) * (if c.dir < 0 { -1 } else { 1 });
+        if in_way(v, along(track, v.s, c.s), speed - theirs, c.d.raw as i64, to) {
+            slowest = Some(match slowest {
+                Some(x) if x < theirs => x,
+                _ => theirs,
+            });
+        }
+    }
+    slowest
+}
+
+/// Where to steer instead of `target`, and a speed to hold: `target` itself if nothing is in the way; else the
+/// nearest lane centre, or midpoint between two lanes, with nothing in the way, the right one on a tie; else
+/// whichever of `target` and those has the fastest thing in its way, holding that thing's speed: following a slower
+/// rider beats meeting an oncoming car, and between a car and an oncoming one there is room for a bike.
+#[total]
+fn avoid(
+    track: &Track,
+    v: View,
+    bikes: &[Bike; RIDERS],
+    n: usize,
+    cars: &[Car; CARS],
+    cars_n: usize,
+    target: i64,
+) -> (i64, Option<i64>) {
+    let target = clamp(target, -12 * M, 12 * M);
+    let Some(slowest) = blocker(track, v, bikes, n, cars, cars_n, target) else {
+        return (target, None);
+    };
+    let fwd = if track.lanes_fwd < MAX_LANES { track.lanes_fwd } else { MAX_LANES };
+    let onc = if track.lanes_onc < MAX_LANES { track.lanes_onc } else { MAX_LANES };
+    // The best so far: where, how far from `target`, and the speed of what is in its way, if anything.
+    let (mut best, mut gap, mut held) = (target, 0, Some(clamp(slowest, -30 * M, 80 * M)));
+    // Lane centres from the left, oncoming lanes first, with the midpoints between them.
+    let lanes = fwd + onc;
+    for i in 0..(if lanes > 0 { 2 * lanes - 1 } else { 0 }) {
+        let lane = (i / 2) as i8 - onc as i8;
+        let here = clamp(track.lane_center(lane).raw as i64, -12 * M, 12 * M);
+        let next = clamp(track.lane_center(lane + 1).raw as i64, -12 * M, 12 * M);
+        let centre = if i % 2 == 0 { here } else { (here + next) / 2 };
+        let off = centre - target;
+        let far = if off < 0 { -off } else { off };
+        let ahead = match blocker(track, v, bikes, n, cars, cars_n, centre) {
+            Some(x) => Some(clamp(x, -30 * M, 80 * M)),
+            None => None,
+        };
+        let better = match (ahead, held) {
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (Some(a), Some(h)) => a > h,
+            (None, None) => far < gap || (far == gap && off > 0),
+        };
+        if better {
+            best = centre;
+            gap = far;
+            held = ahead;
+        }
+    }
+    match held {
+        Some(h) => (best, Some(clamp(h, 0, 80 * M))),
+        None => (best, None),
+    }
+}
+
+/// The lean, raw, that holds a bike's heading along a road bending at `bend` (1/m, + right) at `speed`: sim_bike's
+/// yaw rate `TURN_K · lean / (1 + speed / 20)` set to `bend · speed`, within full lean.
+#[total]
+fn lean_for(bend: i64, speed: i64, turn_k: i64) -> i64
+    ensures { (pos 0 -ℤ pos 65536 ≤ℤ result) × (result ≤ℤ pos 65536) }
+{
+    let (bend, speed) = (clamp(bend, -M / 8, M / 8), clamp(speed, 0, 80 * M));
+    let yaw = clamp(bend * speed / M, -10 * M, 10 * M);
+    let slow = clamp(M + speed / 20, M, 5 * M);
+    let need = clamp(yaw * slow / M, -50 * M, 50 * M);
+    clamp(need * M / clamp(turn_k, M / 10, 4 * M), -M, M)
+}
+
+/// `v · skill · band`, raw, within 0 and 80 m/s.
+#[total]
+fn scaled(v: i64, skill: i64, band: i64) -> i64
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 5242880) }
+{
+    let (v, skill, band) = (clamp(v, 0, 80 * M), clamp(skill, 0, M), clamp(band, 0, 2 * M));
+    clamp(clamp(v * skill / M, 0, 80 * M) * band / M, 0, 80 * M)
+}
+
+/// Whether a bike in `mode` can strike, as melee's rule: riding, drifting or wobbling.
+#[total]
+fn can_strike(mode: BikeMode) -> bool {
+    match mode {
+        BikeMode::Riding | BikeMode::Drifting | BikeMode::Wobble => true,
+        _ => false,
+    }
+}
+
+/// Whether rider `k` may strike this tick: able to, above 30 balance, with another rider in reach.
+#[total]
+fn eligible(track: &Track, k: usize, bikes: &[Bike; RIDERS], riders: &[Rider; RIDERS], n: usize) -> bool {
+    if k >= RIDERS {
+        return false;
+    }
+    let (me, r) = (bikes[k], riders[k]);
+    if !can_strike(me.mode) || r.balance <= STRIKE_BALANCE || r.cooldown > 0 || r.strike_t > 0 {
+        return false;
+    }
+    let n = if n < RIDERS { n } else { RIDERS };
+    let mut out = false;
+    for j in 0..n {
+        let b = bikes[j];
+        let ahead = along(track, me.s, b.s);
+        let across = clamp(b.d.raw as i64, -12 * M, 12 * M) - clamp(me.d.raw as i64, -12 * M, 12 * M);
+        let across = if across < 0 { -across } else { across };
+        if j != k && -ALONG <= ahead && ahead <= ALONG && NEAR <= across && across <= FAR {
+            out = true;
+        }
+    }
+    out
+}
+
+/// Rival `k`'s controls for this tick, among the first `n` riders, with the player at `player`.
+///
+/// It steers for its line `L = 8 + 0.6 · speed` m ahead, plus its `line_bias`, moved aside when a car or a slower
+/// rider is in the way (`avoid`): `steer = clamp(lean + (atan2(d_t − d, L) − course) · K_STEER, −1, 1)`, where
+/// `lean` is what the road's curve asks for. It throttles under its target speed, the lower of the plan's here and
+/// 40 m ahead, times its skill and the rubber band, and held to whatever it can't get past, less 0.5 m/s; and
+/// brakes over it plus 2. With another rider in reach and over 30 balance it strikes at odds of `aggression / 40`.
+#[total]
+pub fn drive(
+    plan: &Plan,
+    track: &Track,
+    k: usize,
+    player: usize,
+    bikes: &[Bike; RIDERS],
+    riders: &[Rider; RIDERS],
+    n: usize,
+    cars: &[Car; CARS],
+    cars_n: usize,
+    tuning: &BikeTuning,
+    ai: &mut AiDriver,
+) -> Controls {
+    let n = if n < RIDERS { n } else { RIDERS };
+    let cars_n = if cars_n < CARS { cars_n } else { CARS };
+    if k >= n || player >= RIDERS {
+        return Controls::default();
+    }
+    let me = bikes[k];
+    let speed = clamp(me.speed.raw as i64, 0, 80 * M);
+    let s = clamp(me.s.raw as i64, 0, 6000 * M);
+    let d = clamp(me.d.raw as i64, -12 * M, 12 * M);
+    // Steering.
+    let look = LOOK + speed * LOOK_PER_SPEED / M;
+    let room = clamp(track.sample_at(on_track(track, s + look)).half_width.raw as i64 - MARGIN, 0, 12 * M);
+    let line = clamp(at(&plan.line, track, s + look), -12 * M, 12 * M);
+    let target = clamp(line + clamp(ai.line_bias.raw as i64, -12 * M, 12 * M), -room, room);
+    let view = View { s: me.s, d, speed, look };
+    let (target, hold) = avoid(track, view, bikes, n, cars, cars_n, target);
+    let target = clamp(target, -room, room);
+    let desired = Angle::atan2(Fx { raw: (target - d) as i32 }, Fx { raw: look as i32 });
+    let off = desired.sub(me.course).bam as i64;
+    let off = if off >= 32768 { off - 65536 } else { off };
+    // The lean the road's curve asks for a quarter of a second on, where the lean will have got to: the yaw rate
+    // κ · v of a bike holding its heading along the road, as sim_bike's TURN_K · lean / (1 + v/20) gives it.
+    let soon = on_track(track, s + speed / 4);
+    let lean = lean_for(track.sample_at(soon).curvature.raw as i64, speed, tuning.turn_k.raw as i64);
+    let steer = clamp(lean + off * K_STEER * TAU / M, -M, M);
+    // Speed.
+    let skill = clamp(ai.skill.raw as i64, 0, M);
+    let (here, ahead) = (at(&plan.speed, track, s), at(&plan.speed, track, s + SPEED_AHEAD));
+    let v = clamp(if here < ahead { here } else { ahead }, 0, 80 * M);
+    let band = rubber(&me, &bikes[player]).raw as i64;
+    let v_t = scaled(v, skill, band);
+    let v_t = match hold {
+        Some(h) if h < v_t => clamp(h, 0, 80 * M),
+        _ => v_t,
+    };
+    // Rivals leave the player's tricks alone: half throttle below 12 m/s never lifts a wheelie, and half brake
+    // steering past half lock above 20 m/s never starts a drift.
+    let throttle = if speed >= v_t - THROTTLE_UNDER { 0 } else if speed < WHEELIE_UNDER { M / 2 } else { M };
+    let hard = steer > M / 2 || steer < -M / 2;
+    let brake = if speed <= v_t + BRAKE_OVER { 0 } else if hard && speed > DRIFT_OVER { M / 2 } else { M };
+    // Strikes.
+    let odds = Fx { raw: (clamp(ai.aggression.raw as i64, 0, M) / ODDS) as i32 };
+    let attack = if eligible(track, k, bikes, riders, n) && ai.rng.chance(odds) { Attack::Auto } else { Attack::None };
+    Controls {
+        throttle: Fx { raw: throttle as i32 },
+        brake: Fx { raw: brake as i32 },
+        steer: Fx { raw: steer as i32 },
+        attack,
+    }
+}
