@@ -46,6 +46,24 @@ pub fn crash_tick(b: Bike, track: &Track) -> Bike
     Bike { timer: if b.timer < CRASH_TICKS { b.timer + 1 } else { CRASH_TICKS }, ..b }
 }
 
+/// `b` and `r` respawned at `d` across the road: standing, facing along the track and `Respawning` for 60 ticks,
+/// with full balance and no strike, cooldown or slick.
+#[total]
+pub(crate) fn respawned(b: Bike, r: Rider, d: i64) -> (Bike, Rider) {
+    let b = Bike {
+        d: Fx { raw: clamp(d, -12 * M, 12 * M) as i32 },
+        heading: Angle { bam: 0 },
+        course: Angle { bam: 0 },
+        speed: Fx { raw: 0 },
+        lean: Fx { raw: 0 },
+        v_lat: Fx { raw: 0 },
+        mode: BikeMode::Respawning,
+        timer: 0,
+        ..b
+    };
+    (b, Rider { balance: 100, strike_t: 0, cooldown: 0, invuln: RESPAWN_TICKS, slick: 0, ..r })
+}
+
 /// The squared distance, raw, from `(s, d)` to `(s2, d2)`, at most 6 m squared.
 #[total]
 fn apart(track: &Track, s: Fx, d: i64, s2: Fx, d2: Fx) -> i64 {
@@ -225,19 +243,9 @@ pub fn crashes(
                     let b = crash_tick(b, track);
                     let at = if b.timer >= CRASH_TICKS { spot(track, &b, bikes, n, k, cars, cars_n) } else { None };
                     if let Some(d) = at {
-                        bikes[k] = Bike {
-                            d: Fx { raw: clamp(d, -12 * M, 12 * M) as i32 },
-                            heading: Angle { bam: 0 },
-                            course: Angle { bam: 0 },
-                            speed: Fx { raw: 0 },
-                            lean: Fx { raw: 0 },
-                            v_lat: Fx { raw: 0 },
-                            mode: BikeMode::Respawning,
-                            timer: 0,
-                            ..b
-                        };
-                        let r = riders[k];
-                        riders[k] = Rider { balance: 100, strike_t: 0, cooldown: 0, invuln: RESPAWN_TICKS, ..r };
+                        let (b, r) = respawned(b, riders[k], d);
+                        bikes[k] = b;
+                        riders[k] = r;
                     } else {
                         bikes[k] = b;
                     }

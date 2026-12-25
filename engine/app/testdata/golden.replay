@@ -1,6 +1,6 @@
 mimesis-replay 1
 engine 0000000000000000000000000000000000000000 0x0000000000000000
-schema 0x03b676be9d464e53
+schema 0x650a79877e9ff69b
 scene "engine/app/testdata/golden.scene" 0xf9a7183dabe295c7
 seed 89
 ticks 1200
