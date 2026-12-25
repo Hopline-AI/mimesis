@@ -1,0 +1,25 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The golden replay's game and tool (specs/0005-ecs-scene.md, "Golden replay"): it records golden.replay, verifies
+# it, and runs 1,000 ticks under a counting allocator. A program, since the compiler ignores `#[global_allocator]` in
+# a crate built for `rattle_test`.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "golden",
+    const_eval = True,
+    visibility = ["//engine/app:__pkg__"],
+    deps = [
+        "//engine/app",
+        "//engine/app/alloc_count",
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "//engine/scene",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)

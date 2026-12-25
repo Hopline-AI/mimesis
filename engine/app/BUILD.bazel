@@ -5,6 +5,7 @@
 # (specs/0005-ecs-scene.md, "engine/app").
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 rattle_library(
@@ -52,6 +53,55 @@ sh_test(
     data = ["//engine/app/tests/check:inputcheck"] + glob(["testdata/**"]),
 )
 
+# The golden replay (specs/0005-ecs-scene.md, "Golden replay"): every `h` line of testdata/golden.replay matches,
+# and recording it again gives the same bytes.
+sh_test(
+    name = "golden_replay",
+    size = "small",
+    srcs = ["tests/golden.sh"],
+    args = [
+        "$(rootpath //engine/app/tests/golden)",
+        "verify",
+        "$(rootpath testdata/golden.scene)",
+        "$(rootpath testdata/golden.replay)",
+    ],
+    data = [
+        "testdata/golden.replay",
+        "testdata/golden.scene",
+        "//engine/app/tests/golden",
+    ],
+)
+
+# 1,000 ticks of the golden game, spawning and despawning, make no call to the allocator.
+sh_test(
+    name = "no_alloc_step",
+    size = "small",
+    srcs = ["tests/golden.sh"],
+    args = [
+        "$(rootpath //engine/app/tests/golden)",
+        "noalloc",
+        "$(rootpath testdata/golden.scene)",
+    ],
+    data = [
+        "testdata/golden.scene",
+        "//engine/app/tests/golden",
+    ],
+)
+
+# `bazel run //engine/app:golden_record -- engine/app/testdata/golden.replay` records the golden replay again.
+sh_binary(
+    name = "golden_record",
+    srcs = ["tests/golden_record.sh"],
+    args = [
+        "$(rootpath //engine/app/tests/golden)",
+        "$(rootpath testdata/golden.scene)",
+    ],
+    data = [
+        "testdata/golden.scene",
+        "//engine/app/tests/golden",
+    ],
+)
+
 test_suite(
     name = "replay_tests",
     tests = [
@@ -71,7 +121,9 @@ test_suite(
 test_suite(
     name = "tests",
     tests = [
+        ":golden_replay",
         ":input_fixtures",
+        ":no_alloc_step",
         ":replay_fixtures",
         ":unit",
     ],

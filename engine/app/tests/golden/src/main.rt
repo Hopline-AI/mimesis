@@ -1,0 +1,378 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The golden replay (specs/0005-ecs-scene.md, "Golden replay"): a game that spawns, moves and despawns entities in
+//! a hierarchy, played from engine/app/testdata/golden.scene for 1,200 ticks of scripted input.
+//!
+//! - `golden record SCENE` prints the replay.
+//! - `golden verify SCENE REPLAY` plays the replay, checks every `h` line, then checks that recording again gives
+//!   the same bytes. It prints the first tick whose hash differs.
+//! - `golden noalloc SCENE` runs 1,000 ticks under a counting allocator, and exits 0 only if they made no call to it.
+
+#![targets("x86_64-linux")]
+
+use alloc_count::Counting;
+use app::{
+    check_file, check_schema, file_hash, read_replay, tick, verify, Actions, Game, InputFrame, InputMapper, Meta, Pin,
+    Recorder,
+};
+use components::{Transform, Velocity, SCHEMA_HASH};
+use ecs::{Entity, Frame, SparseSet, DT};
+use fixed::{Fx, Rng, Vec3};
+use fixed_geom::Quat;
+use scene::{despawn_recursive, propagate, set_parent, FileMap, Hierarchy};
+use std::alloc::Heap;
+use std::io::{self, Write};
+use std::string::String;
+use std::sync::atomic::AtomicU64;
+use std::vec::Vec;
+use world::{Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+#[global_allocator]
+static HEAP: Counting = Counting(Heap, AtomicU64::new(0));
+
+/// The most entities the game keeps alive.
+const LIVE: u32 = 220;
+
+/// How far an entity may go from the middle, in each axis, before it is despawned with its subtree: 24 units.
+const ARENA: i32 = 1572864;
+
+/// The replay's length, and the seed of its world's RNG and of its input.
+const TICKS: u64 = 1200;
+const SEED: u64 = 89;
+
+/// The scene, as the replay names it.
+const SCENE: &[u8] = b"engine/app/testdata/golden.scene";
+
+/// Inserts `v` if it is in range and fits, as `load` does.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+/// The golden game. Each tick it spawns, moves, propagates and culls, in that order; swapping any two of those
+/// changes the hashes.
+#[derive(Drop)]
+pub struct Golden {
+    h: Hierarchy,
+    /// The entities to despawn this tick, with room for every entity.
+    doomed: Vec<Entity>,
+    /// Entities spawned and despawned so far.
+    pub spawned: u32,
+    pub despawned: u32,
+}
+
+impl Golden {
+    /// A game for worlds of `entity_cap` entities, with all the memory that its ticks need.
+    fn new(entity_cap: u32) -> Option<Golden> {
+        let Ok(h) = Hierarchy::with_capacity(entity_cap) else {
+            return None;
+        };
+        let mut doomed: Vec<Entity> = Vec::new();
+        if doomed.try_reserve_exact(entity_cap as usize).is_err() {
+            return None;
+        }
+        Some(Golden { h, doomed, spawned: 0, despawned: 0 })
+    }
+}
+
+impl Game for Golden {
+    fn step(&mut self, w: &mut World, input: &Actions, _f: &Frame) {
+        // Two spawns a tick at half throttle or more, else one.
+        if spawn(w, &mut self.h, input) {
+            self.spawned = self.spawned.saturating_add(1);
+        }
+        if input.throttle.raw >= 32768 && spawn(w, &mut self.h, input) {
+            self.spawned = self.spawned.saturating_add(1);
+        }
+        integrate(w);
+        propagate(&mut self.h, &w.transform, &w.parent, &mut w.global_transform);
+        let gone = cull(w, &mut self.h, &mut self.doomed);
+        self.despawned = self.despawned.saturating_add(gone);
+    }
+}
+
+/// Spawns an entity, if fewer than `LIVE` are alive: within 4 units of the middle, moving at up to 8 units a second
+/// in each axis and tilted by the stick, and under a random entity half the time. Whether it spawned one.
+fn spawn(w: &mut World, h: &mut Hierarchy, input: &Actions) -> bool {
+    if w.entities.alive_count() >= LIVE {
+        return false;
+    }
+    let Ok(e) = w.entities.spawn() else {
+        return false;
+    };
+    let r = w.rng.next_u64();
+    let s = w.rng.next_u64();
+    let pos = Vec3 { x: near(r), y: near(r >> 21), z: near(r >> 42) };
+    let tilt = input.steer.mul_sat(Fx { raw: 262144 });
+    let linear = Vec3 { x: fast(s).add_sat(tilt), y: fast(s >> 21), z: fast(s >> 42) };
+    put(&mut w.transform, e, Transform { pos, rot: Quat::IDENTITY, scale: Fx::ONE });
+    put(&mut w.velocity, e, Velocity { linear });
+    let n = w.transform.len();
+    if s >> 63 == 0 && n > 0 && n < 65536 {
+        let p = w.transform.owner_at(w.rng.below(n as u32) as usize);
+        let _ = set_parent(h, &mut w.parent, e, Some(p));
+    }
+    true
+}
+
+/// Up to 4 units either way, from the low bits of `x`.
+fn near(x: u64) -> Fx {
+    Fx { raw: (x % 524288) as i32 - 262144 }
+}
+
+/// Up to 8 units either way, from the low bits of `x`.
+fn fast(x: u64) -> Fx {
+    Fx { raw: (x % 1048576) as i32 - 524288 }
+}
+
+/// `p` moved by a tick at `l` a second.
+fn by(p: Fx, l: Fx) -> Fx {
+    p.add_sat(l.mul_sat(DT))
+}
+
+/// Moves each entity with a `Velocity` and a `Transform` by a tick of its velocity.
+fn integrate(w: &mut World) {
+    let mut i: usize = 0;
+    while i < w.velocity.len() {
+        move_one(w, i);
+        i += 1;
+    }
+}
+
+/// Moves the entity of the `i`th `Velocity`, if it has a `Transform`.
+fn move_one(w: &mut World, i: usize) {
+    if i >= w.velocity.len() {
+        return;
+    }
+    let e = w.velocity.owner_at(i);
+    let v = *w.velocity.value_at(i);
+    let Some(t) = w.transform.get(e) else {
+        return;
+    };
+    let t = *t;
+    let pos = Vec3 { x: by(t.pos.x, v.linear.x), y: by(t.pos.y, v.linear.y), z: by(t.pos.z, v.linear.z) };
+    let _ = w.transform.remove(e);
+    put(&mut w.transform, e, Transform { pos, rot: t.rot, scale: t.scale });
+}
+
+/// Whether `x` is outside the arena.
+fn out(x: Fx) -> bool {
+    x.raw > ARENA || x.raw < -ARENA
+}
+
+/// Despawns each entity whose `GlobalTransform` is outside the arena, with its subtree. How many entities went.
+fn cull(w: &mut World, h: &mut Hierarchy, doomed: &mut Vec<Entity>) -> u32 {
+    doomed.clear();
+    let mut i: usize = 0;
+    while i < w.global_transform.len() {
+        let g = *w.global_transform.value_at(i);
+        if out(g.pos.x) || out(g.pos.y) || out(g.pos.z) {
+            doomed.push(w.global_transform.owner_at(i));
+        }
+        i += 1;
+    }
+    let mut gone: u32 = 0;
+    for e in doomed.iter() {
+        gone = gone.saturating_add(despawn_recursive(h, w, *e));
+    }
+    gone
+}
+
+/// The golden replay's input: runs of 1 to 60 ticks, each with random arrow keys and Space and, every other run, the
+/// stick and the triggers.
+fn script() -> Vec<InputFrame> {
+    let mut rng = Rng::from_seed(SEED);
+    let mut frames = Vec::new();
+    let mut f = InputFrame::NONE;
+    let mut left: u64 = 0;
+    for _ in 0..TICKS {
+        if left == 0 {
+            let r = rng.next_u64();
+            left = r % 60 + 1;
+            let keys = ((r >> 8) % 32) as u16;
+            f = InputFrame { keys, steer: 0, throttle: 0, brake: 0 };
+            if (r >> 16) % 2 == 0 {
+                let steer = ((r >> 24) % 255) as i32 - 127;
+                let (throttle, brake) = (((r >> 32) % 256) as u8, ((r >> 40) % 256) as u8);
+                f = InputFrame { keys, steer: steer as i8, throttle, brake };
+            }
+        }
+        frames.push(f);
+        left -= 1;
+    }
+    frames
+}
+
+/// The replay's header: no build stamps it, so its `engine` line is all zeros.
+fn meta(scene: &[u8]) -> Meta {
+    let mut commit = Vec::new();
+    for _ in 0..40u32 {
+        commit.push(b'0');
+    }
+    let mut path = Vec::new();
+    path.extend_from_slice(SCENE);
+    let scene = Pin { path, hash: file_hash(scene) };
+    Meta { commit, image: 0, schema: SCHEMA_HASH, scene, data: Vec::new(), seed: SEED, ticks: 0 }
+}
+
+/// The world that `scene` loads, with the replay's seed, and a game for it.
+fn start(scene: &[u8]) -> Option<(World, Golden)> {
+    let Ok(mut w) = scene::load(SCENE, scene, &FileMap::new()) else {
+        return None;
+    };
+    w.rng = Rng::from_seed(SEED);
+    let game = Golden::new(w.entities.capacity())?;
+    Some((w, game))
+}
+
+/// The replay of the script, played from `scene`.
+fn record(scene: &[u8]) -> Option<Vec<u8>> {
+    let (mut w, mut game) = start(scene)?;
+    let mut mapper = InputMapper::new();
+    let mut rec = Recorder::new(meta(scene));
+    for f in script().iter() {
+        tick(&mut game, &mut w, &mut mapper, *f);
+        rec.push(*f, &w);
+    }
+    Some(rec.finish(&w))
+}
+
+/// Why the golden replay fails.
+enum Failure {
+    /// The replay, its header or the scene is wrong.
+    Bad(String),
+    /// The state hash after a tick differs: the tick, the replay's hash and the world's.
+    Hash(u64, u64, u64),
+    /// Recording again gives other bytes.
+    Bytes,
+}
+
+/// Plays the replay and checks every `h` line, then checks that recording it again gives the same bytes. Its ticks,
+/// its `h` lines, and the entities spawned and despawned.
+fn check(scene: &[u8], text: &[u8]) -> Result<(u64, usize, u32, u32), Failure> {
+    let replay = match read_replay(text) {
+        Ok(r) => r,
+        Err(d) => return Err(Failure::Bad(d.message)),
+    };
+    if let Some(d) = check_schema(&replay.meta) {
+        return Err(Failure::Bad(d.message));
+    }
+    if let Some(d) = check_file(&replay.meta.scene, scene) {
+        return Err(Failure::Bad(d.message));
+    }
+    let Some((mut w, mut game)) = start(scene) else {
+        return Err(Failure::Bad(String::from("golden.scene doesn't load")));
+    };
+    let report = verify(&replay, &mut game, &mut w, &mut InputMapper::new());
+    if let Some((t, want, got)) = report.first_mismatch {
+        return Err(Failure::Hash(t, want, got));
+    }
+    let Some(again) = record(scene) else {
+        return Err(Failure::Bytes);
+    };
+    if again.as_slice() != text {
+        return Err(Failure::Bytes);
+    }
+    Ok((replay.meta.ticks, replay.hashes().len(), game.spawned, game.despawned))
+}
+
+/// 1,000 ticks from `scene`: how many calls they made to the allocator, the game after, and how many are alive.
+fn count(scene: &[u8]) -> Option<(u64, Golden, u32)> {
+    let (mut w, mut game) = start(scene)?;
+    let frames = script();
+    let mut mapper = InputMapper::new();
+    let before = HEAP.calls();
+    let mut i: usize = 0;
+    while i < 1000 && i < frames.len() {
+        tick(&mut game, &mut w, &mut mapper, frames[i]);
+        i += 1;
+    }
+    let calls = HEAP.calls().wrapping_sub(before);
+    let alive = w.entities.alive_count();
+    Some((calls, game, alive))
+}
+
+const USAGE: &str = "usage: golden record|noalloc SCENE, or golden verify SCENE REPLAY";
+
+// Reading files and writing stdout may do any IO, so `main` has to be unconfined. The game it runs is proved.
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    let mut args: Vec<String> = Vec::new();
+    let mut all = std::env::args().skip(1);
+    while let Some(a) = all.next() {
+        args.push(a);
+    }
+    let (Some(mode), Some(path)) = (args.get(0), args.get(1)) else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let Ok(scene) = std::fs::read(path) else {
+        eprintln!("golden: can't read {path}");
+        return 2;
+    };
+    if mode == "record" {
+        let Some(text) = record(&scene) else {
+            eprintln!("golden: {path} doesn't load");
+            return 1;
+        };
+        if io::stdout().write_all(text.as_slice()).is_err() {
+            return 3;
+        }
+        return 0;
+    }
+    if mode == "verify" {
+        let Some(Ok(text)) = args.get(2).map(|p| std::fs::read(p)) else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        let why = match check(&scene, &text) {
+            Ok((ticks, hashes, spawned, despawned)) => {
+                println!("golden replay: {ticks} ticks, {hashes} h lines match; {spawned} spawned, {despawned} \
+                          despawned");
+                return 0;
+            }
+            Err(Failure::Bad(message)) => message,
+            Err(Failure::Hash(t, want, got)) => {
+                format!("after tick {t} the replay's hash is {want:#018x} and the world's is {got:#018x}")
+            }
+            Err(Failure::Bytes) => String::from("recording it again gives other bytes"),
+        };
+        println!("golden replay: {why}.");
+        println!("If the change is meant, regenerate it with");
+        println!("  bazel run //engine/app:golden_record -- engine/app/testdata/golden.replay");
+        println!("and say in the PR why the hashes moved.");
+        return 1;
+    }
+    if mode == "noalloc" {
+        // The allocator in use is this one: a box is one call.
+        let first = HEAP.calls();
+        let boxed = Box::new(1u32);
+        let counting = HEAP.calls() != first && *boxed == 1;
+        drop(boxed);
+        let Some((calls, game, alive)) = count(&scene) else {
+            eprintln!("golden: {path} doesn't load");
+            return 1;
+        };
+        println!("1,000 ticks: {calls} allocator calls; {} spawned, {} despawned, {alive} alive", game.spawned,
+            game.despawned);
+        if !counting {
+            println!("the counting allocator saw no call: it is not the program's");
+            return 1;
+        }
+        // It did the work it is meant to: entities came and went.
+        if calls != 0 || game.spawned < 100 || game.despawned < 100 {
+            return 1;
+        }
+        return 0;
+    }
+    eprintln!("{USAGE}");
+    2
+}
