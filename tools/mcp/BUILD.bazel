@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # The MCP server (specs/0010-agent-interface.md, "MCP server"): JSON-RPC framing, the lifecycle, the tool registry
-# and the scene and entity tools, served on stdio by `<game> mcp`.
+# and the scene, entity, simulation and replay tools, served on stdio by `<game> mcp`.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -17,6 +17,7 @@ rattle_library(
         "//engine/components",
         "//engine/diag",
         "//engine/ecs",
+        "//engine/fixed",
         "//engine/scene",
         "//engine/scene/doc:scene_doc",
         "//engine/textio",

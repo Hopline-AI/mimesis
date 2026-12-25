@@ -7,6 +7,8 @@
 use crate::rpc::{self, Fault, Message, INVALID_PARAMS, METHOD_NOT_FOUND};
 use crate::tools_meta;
 use crate::tools_scene::{self, unusable, Outcome, Project};
+use crate::tools_sim::{self, Idle, InputSource};
+use app::Game;
 use agent_diag::{Entry, Ring};
 use diag::{Diagnostic, Severity};
 use json::{get_object, get_str, present, Json, ObjectBuilder};
@@ -29,7 +31,7 @@ pub struct Tool {
 }
 
 /// Every tool, in the order `tools/list` gives them: 0010's.
-pub const TOOLS: [Tool; 8] = [
+pub const TOOLS: [Tool; 13] = [
     tools_scene::SCENE_CREATE,
     tools_scene::SCENE_LOAD,
     tools_scene::SCENE_SAVE,
@@ -37,8 +39,17 @@ pub const TOOLS: [Tool; 8] = [
     tools_scene::ENTITY_QUERY,
     tools_scene::ENTITY_SET,
     tools_scene::ENTITY_REMOVE,
+    tools_sim::SIM_STEP,
+    tools_sim::SIM_RUN_UNTIL,
+    tools_sim::REPLAY_RECORD,
+    tools_sim::REPLAY_PLAY,
+    tools_sim::REPLAY_HASH,
     tools_meta::DIAGNOSTICS_LIST,
 ];
+
+/// The tools that change the world other than by ticks, or replace it, which a recording replay can't hold.
+const NOT_WHILE_RECORDING: [&str; 6] =
+    ["scene_create", "scene_load", "entity_spawn", "entity_set", "entity_remove", "replay_play"];
 
 /// One loaded project, and the diagnostics reported to its client.
 #[derive(Drop)]
@@ -51,6 +62,8 @@ pub struct Server {
     pub ring: Ring,
     /// The scene, from `scene_create` or `scene_load`.
     pub project: Option<Project>,
+    /// The game's input map, which names the actions of `sim_step`.
+    pub input: InputSource,
 }
 
 /// The answer to one line, and the file a tool has the caller write before sending it: a path inside the game
@@ -138,7 +151,8 @@ pub fn only(args: &Json, names: &[&str]) -> Result<(), Diagnostic> {
 
 impl Server {
     pub fn new(version: &'static str) -> Server {
-        Server { version, protocol: 0, ring: Ring::new(), project: None }
+        let input = InputSource { path: Vec::new(), text: None };
+        Server { version, protocol: 0, ring: Ring::new(), project: None, input }
     }
 
     /// The version agreed on, or the newest before `initialize`.
@@ -155,13 +169,14 @@ impl Server {
     }
 
     /// The answer to one line from the client, as one line, or nothing for a notification, a response or a blank line,
-    /// with no files read and none written.
+    /// with no files read and none written, and a game that does nothing.
     pub fn handle(&mut self, line: &[u8]) -> Option<Vec<u8>> {
-        self.answer(line, &FileMap::new()).line
+        self.answer(line, &FileMap::new(), &mut Idle {}).line
     }
 
-    /// The answer to one line from the client, with `files` holding what the line's tool reads (`lib::preload`).
-    pub fn answer<F: Files>(&mut self, line: &[u8], files: &F) -> Answer {
+    /// The answer to one line from the client, with `files` holding what the line's tool reads (`lib::preload`) and
+    /// `game` stepping the world.
+    pub fn answer<F: Files, G: Game>(&mut self, line: &[u8], files: &F, game: &mut G) -> Answer {
         let mut write = None;
         if blank(line) {
             return Answer { line: None, write };
@@ -169,7 +184,7 @@ impl Server {
         let line = match rpc::parse(line) {
             Err(f) => Some(rpc::error_line(f)),
             Ok(Message::Request { id, method, params }) => {
-                Some(match self.request(method.as_str(), &params, files, &mut write) {
+                Some(match self.request(method.as_str(), &params, files, game, &mut write) {
                     Ok(result) => rpc::result_line(id, result),
                     Err((code, message)) => rpc::error_line(Fault { id, code, message }),
                 })
@@ -189,11 +204,12 @@ impl Server {
         Some(rpc::result_line(id, self.failure(ds)))
     }
 
-    fn request<F: Files>(
+    fn request<F: Files, G: Game>(
         &mut self,
         method: &str,
         params: &Json,
         files: &F,
+        game: &mut G,
         write: &mut Option<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Json, (i64, String)> {
         if method == "initialize" {
@@ -203,7 +219,7 @@ impl Server {
         } else if method == "tools/list" {
             Ok(self.list())
         } else if method == "tools/call" {
-            self.call(params, files, write)
+            self.call(params, files, game, write)
         } else {
             Err((METHOD_NOT_FOUND, format!("unknown method `{method}`")))
         }
@@ -249,10 +265,11 @@ impl Server {
         o.finish()
     }
 
-    fn call<F: Files>(
+    fn call<F: Files, G: Game>(
         &mut self,
         params: &Json,
         files: &F,
+        game: &mut G,
         write: &mut Option<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Json, (i64, String)> {
         let name = match get_str(params, "params", "name") {
@@ -268,7 +285,18 @@ impl Server {
         } else {
             &none
         };
-        let p = &mut self.project;
+        let recording = match &self.project {
+            Some(project) => project.recording.is_some(),
+            None => false,
+        };
+        if recording && NOT_WHILE_RECORDING.contains(&name) {
+            let mut d = bad_arguments(format!("{name} can't run while a replay is recording: it isn't a tick"));
+            d.fix = String::from("stop the recording with replay_record first");
+            let mut ds = Vec::new();
+            ds.push(d);
+            return Ok(self.failure(ds));
+        }
+        let (p, input) = (&mut self.project, &self.input);
         let outcome: Outcome = if name == tools_meta::DIAGNOSTICS_LIST.name {
             match tools_meta::diagnostics_list(&self.ring, args) {
                 Ok(v) => Ok(v),
@@ -298,6 +326,22 @@ impl Server {
             tools_scene::entity_set(p, args)
         } else if name == tools_scene::ENTITY_REMOVE.name {
             tools_scene::entity_remove(p, args)
+        } else if name == tools_sim::SIM_STEP.name {
+            tools_sim::sim_step(p, input, game, args)
+        } else if name == tools_sim::SIM_RUN_UNTIL.name {
+            tools_sim::sim_run_until(p, input, game, args)
+        } else if name == tools_sim::REPLAY_RECORD.name {
+            match tools_sim::replay_record(p, input, files, args) {
+                Ok((v, file)) => {
+                    *write = file;
+                    Ok(v)
+                }
+                Err(ds) => Err(ds),
+            }
+        } else if name == tools_sim::REPLAY_PLAY.name {
+            tools_sim::replay_play(p, input, files, game, args)
+        } else if name == tools_sim::REPLAY_HASH.name {
+            tools_sim::replay_hash(input, files, game, args)
         } else {
             return Err((INVALID_PARAMS, format!("unknown tool `{name}`: tools/list names them")));
         };

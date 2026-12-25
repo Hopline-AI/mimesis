@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::*;
-use components::{AssetRef, GlobalTransform, Name, Parent, Str32, Transform, default_line};
+use components::{
+    AssetRef, GlobalTransform, Hit, Kind, Name, Parent, Str32, Transform, Trigger, TriggerEnter, default_line,
+};
 use diag::Diagnostic;
 use ecs::{Entity, SparseSet};
 use fixed::{Angle, Fx, Vec3};
@@ -253,4 +255,39 @@ fn a_name_keeps_every_byte_it_was_given() {
     want.bytes[3] = b'\\';
     want.bytes[4] = b'c';
     assert!(*w.name.get(e).unwrap() == Name { text: want });
+}
+
+#[test]
+fn write_events_json_gives_the_last_ticks_events_in_schema_order() {
+    let (mut w, a, b) = two();
+    assert!(w.ev_trigger_enter.send(TriggerEnter { rider: b, trigger: Trigger::Slick }).is_ok());
+    assert!(w.ev_hit.send(Hit { attacker: a, target: b, kind: Kind::Kick }).is_ok());
+    // Before the swap the events are this tick's, which no reader sees yet.
+    assert!(sent_event(&w, b"Hit") == Some(false));
+    w.ev_hit.swap();
+    w.ev_trigger_enter.swap();
+    assert!(sent_event(&w, b"Hit") == Some(true));
+    assert!(sent_event(&w, b"TriggerEnter") == Some(true));
+    assert!(sent_event(&w, b"Crash") == None);
+    assert!(EVENT_NAMES.len() == 2 && EVENT_NAMES[0] == "Hit" && EVENT_NAMES[1] == "TriggerEnter");
+    let (mut out, mut first) = (Vec::new(), true);
+    assert!(write_events_json(&w, 7, 100, &mut out, &mut first) == 2);
+    let hit = "{\"tick\":7,\"event\":\"Hit\",\"fields\":{\"attacker\":\"0:0\",\"target\":\"1:0\",\"kind\":\"Kick\"}}";
+    let enter = "{\"tick\":7,\"event\":\"TriggerEnter\",\"fields\":{\"rider\":\"1:0\",\"trigger\":\"Slick\"}}";
+    let mut both = Vec::new();
+    both.extend_from_slice(hit.as_bytes());
+    both.push(b',');
+    both.extend_from_slice(enter.as_bytes());
+    assert!(out == both);
+    // room caps how many are written; first carries on from a list already begun.
+    let mut one = Vec::new();
+    assert!(write_events_json(&w, 7, 1, &mut one, &mut first) == 1);
+    let mut after = Vec::new();
+    after.push(b',');
+    after.extend_from_slice(hit.as_bytes());
+    assert!(one == after);
+    w.ev_hit.swap();
+    w.ev_trigger_enter.swap();
+    assert!(sent_event(&w, b"Hit") == Some(false));
+    assert!(write_events_json(&w, 8, 100, &mut Vec::new(), &mut true) == 0);
 }

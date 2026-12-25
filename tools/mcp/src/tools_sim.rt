@@ -1,0 +1,889 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The simulation and replay tools (specs/0010-agent-interface.md, "MCP server"): `sim_step`, `sim_run_until`,
+//! `replay_record`, `replay_play` and `replay_hash`, over the project a server holds and the game it runs.
+//!
+//! Every tick goes through app's `tick` with an `InputFrame`, as a replay's ticks do, so what `sim_step` scripts is
+//! what `replay_record` records and `replay_play` plays back. An action name becomes the keys of its first chord in
+//! the game's input map, and an analog value the axis a gamepad would give, quantised as 0005 quantises a gamepad's.
+
+use crate::server::Tool;
+use crate::tools_scene::{
+    array, entity_arg, held, hex, inside, known, number, object, one, open, path_arg, refuse, refuse_with, text,
+    unusable, Outcome, Project,
+};
+use app::{
+    check_file, check_schema, file_hash, quantise_stick, quantise_trigger, read_map, read_replay, state_hash, tick,
+    Actions, Game, Gesture, InputFrame, InputMap, InputMapper, Meta, Pin, Recorder, Replay,
+};
+use components::SCHEMA_HASH;
+use diag::Diagnostic;
+use ecs::{Entity, Frame};
+use fixed::Rng;
+use json::{get_array, get_bool, get_object, get_str, get_u64, present, Json, ObjectBuilder};
+use scene::{load, Files};
+use std::string::String;
+use std::vec::Vec;
+use textio::fx_import;
+use world::{has_comp, sent_event, write_entity_json, write_events_json, World, EVENT_NAMES};
+
+/// The most ticks one call runs: ten minutes.
+const MOST_TICKS: u64 = 36000;
+/// The most events `sim_step` gives.
+const MOST_EVENTS: usize = 100;
+/// `replay_hash` gives the state hash after every this many ticks: every tenth `h` line.
+const HASH_STRIDE: u64 = 600;
+
+/// The game's input map, which names the actions `sim_step` takes: its path, empty if the game has none, and its
+/// text, if it could be read.
+#[derive(Drop)]
+pub struct InputSource {
+    pub path: Vec<u8>,
+    pub text: Option<Vec<u8>>,
+}
+
+/// A game whose step does nothing, for a server with no game: its ticks move only the clock.
+#[derive(Drop)]
+pub struct Idle {}
+
+impl Game for Idle {
+    #[total]
+    fn step(&mut self, _w: &mut World, _input: &Actions, _f: &Frame) {}
+}
+
+const HASH_OUT: &str = "{\"type\":\"string\",\"pattern\":\"^0x[0-9a-f]{16}$\"}";
+
+pub const SIM_STEP: Tool = Tool {
+    name: "sim_step",
+    title: "Step the simulation",
+    description: "Runs the game ticks times. Each input holds from its tick, counted from the call's first, until the \
+                  next; before the first, nothing is held. actions are names from the game's input map; analog values \
+                  are quantised as a gamepad's are. Gives the tick, the state hash after the last tick and the first \
+                  100 events, each with the tick after which it was seen.",
+    input: "{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":36000},\
+            \"inputs\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\
+            \"tick\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"ticks after the call's first, each later \
+            than the last\"},\
+            \"actions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\
+            \"analog\":{\"type\":\"object\",\"properties\":{\"steer\":{\"type\":\"number\",\"minimum\":-1,\
+            \"maximum\":1},\"throttle\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"brake\":{\"type\":\
+            \"number\",\"minimum\":0,\"maximum\":1}},\"additionalProperties\":false}},\
+            \"required\":[\"tick\",\"actions\"],\"additionalProperties\":false}}},\
+            \"required\":[\"ticks\"],\"additionalProperties\":false}",
+    output: "{\"type\":\"object\",\"properties\":{\"tick\":{\"type\":\"integer\",\"minimum\":0},\
+             \"state_hash\":{\"type\":\"string\",\"pattern\":\"^0x[0-9a-f]{16}$\"},\
+             \"events\":{\"type\":\"array\",\"maxItems\":100,\"items\":{\"type\":\"object\"}}},\
+             \"required\":[\"tick\",\"state_hash\",\"events\"]}",
+};
+
+pub const SIM_RUN_UNTIL: Tool = Tool {
+    name: "sim_run_until",
+    title: "Run until",
+    description: "Runs the game with no input until the world reaches a tick, a tick sends an event, or a component \
+                  field meets a condition, checked after each tick, or until max_ticks have run. reason says which.",
+    input: "{\"type\":\"object\",\"properties\":{\"until\":{\"type\":\"object\",\"description\":\"one of {tick}, \
+            {event} or {component, entity, field, op, value}\",\"properties\":{\
+            \"tick\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"the world's tick to stop at\"},\
+            \"event\":{\"type\":\"string\"},\"component\":{\"type\":\"string\"},\
+            \"entity\":{\"type\":\"string\",\"pattern\":\"^[0-9]+:[0-9]+$\"},\
+            \"field\":{\"type\":\"string\",\"description\":\"a field, or one element of a vector field: pos.y or \
+            pos.1\"},\
+            \"op\":{\"enum\":[\"==\",\"!=\",\"<\",\"<=\",\">\",\">=\"]},\"value\":{}},\"additionalProperties\":false},\
+            \"max_ticks\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":36000}},\
+            \"required\":[\"until\",\"max_ticks\"],\"additionalProperties\":false}",
+    output: "{\"type\":\"object\",\"properties\":{\"tick\":{\"type\":\"integer\",\"minimum\":0},\
+             \"reason\":{\"enum\":[\"tick\",\"event\",\"component\",\"max_ticks\"]},\
+             \"state_hash\":{\"type\":\"string\",\"pattern\":\"^0x[0-9a-f]{16}$\"}},\
+             \"required\":[\"tick\",\"reason\",\"state_hash\"]}",
+};
+
+pub const REPLAY_RECORD: Tool = Tool {
+    name: "replay_record",
+    title: "Record a replay",
+    description: "start records every tick from now, from the scene file as it is on disk: the world must be what \
+                  loading that file gives. stop ends the recording and writes the replay to path, or drops it if \
+                  path is not given.",
+    input: "{\"type\":\"object\",\"properties\":{\"action\":{\"enum\":[\"start\",\"stop\"]},\
+            \"path\":{\"type\":\"string\",\"description\":\"with stop: where to write the replay, inside the game \
+            directory\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+    output: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\
+             \"ticks\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"ticks\"]}",
+};
+
+pub const REPLAY_PLAY: Tool = Tool {
+    name: "replay_play",
+    title: "Play a replay",
+    description: "Loads the replay's scene in place of the current one and plays the replay, to its end or to tick \
+                  until. With verify, compares the state hash at each of its h lines and gives the first that \
+                  differs.",
+    input: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\
+            \"until\":{\"type\":\"integer\",\"minimum\":0},\"verify\":{\"type\":\"boolean\"}},\
+            \"required\":[\"path\",\"verify\"],\"additionalProperties\":false}",
+    output: "{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\",\"minimum\":0},\
+             \"final_hash\":{\"type\":\"string\",\"pattern\":\"^0x[0-9a-f]{16}$\"},\
+             \"first_divergence\":{\"type\":\"object\",\"properties\":{\"tick\":{\"type\":\"integer\"},\
+             \"expected\":{\"type\":\"string\"},\"actual\":{\"type\":\"string\"}}}},\
+             \"required\":[\"ticks\",\"final_hash\"]}",
+};
+
+pub const REPLAY_HASH: Tool = Tool {
+    name: "replay_hash",
+    title: "Hash a replay",
+    description: "Plays a replay in a world of its own, leaving the current scene alone, and gives the state hash \
+                  after its last tick and after every 600th.",
+    input: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\
+            \"additionalProperties\":false}",
+    output: "{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\",\"minimum\":0},\
+             \"final_hash\":{\"type\":\"string\",\"pattern\":\"^0x[0-9a-f]{16}$\"},\
+             \"hash_every_600\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\
+             \"required\":[\"ticks\",\"final_hash\",\"hash_every_600\"]}",
+};
+
+/// A tick count argument, 1 to `MOST_TICKS`.
+fn ticks_arg(args: &Json, name: &str) -> Result<u64, Vec<Diagnostic>> {
+    match get_u64(args, "arguments", name) {
+        Ok(n) if n >= 1 && n <= MOST_TICKS => Ok(n),
+        Ok(n) => Err(refuse(format!("arguments.{name}: {n} is not 1 to {MOST_TICKS}"))),
+        Err(e) => Err(refuse(e.message())),
+    }
+}
+
+/// The names of `object`'s members are all in `names`; `at` is its path, for the message.
+fn only_at(object: &Json, at: &str, names: &[&str]) -> Result<(), Vec<Diagnostic>> {
+    if let Json::Object(members) = object {
+        for (name, _) in members {
+            if !names.contains(&name.as_str()) {
+                return Err(refuse(format!("{at}.{name}: there is no such member")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The game's input map: MCP001 if it has none, MCP002 if it can't be read, its INP diagnostics if it is wrong.
+fn input_map(input: &InputSource) -> Result<InputMap, Vec<Diagnostic>> {
+    if input.path.is_empty() {
+        return Err(refuse_with("this game has no input map, so no action has a name", "steer, throttle and brake \
+                                with analog"));
+    }
+    let Some(t) = &input.text else {
+        return Err(one(unusable(&input.path, "read")));
+    };
+    match read_map(t) {
+        Ok(map) => Ok(map),
+        Err(ds) => {
+            let mut out = Vec::new();
+            for mut d in ds {
+                if d.file.is_empty() {
+                    d.file = String::from_utf8_lossy(&input.path).into_owned();
+                }
+                out.push(d);
+            }
+            Err(out)
+        }
+    }
+}
+
+/// The keys of the first chord of each action that `names` lists. A double tap can't be held, so it is refused.
+fn keys_of(map: &InputMap, names: &[Json], at: &str) -> Result<u16, Vec<Diagnostic>> {
+    let mut keys: u16 = 0;
+    for v in names {
+        let Json::String(name) = v else {
+            return Err(refuse(format!("{at}.actions: each action is a name, as a string")));
+        };
+        let mut found = false;
+        for b in map.actions.iter() {
+            if b.name.as_slice() == name.as_bytes() {
+                found = true;
+                if let Gesture::DoubleTap(_) = b.gesture {
+                    return Err(refuse_with(&format!("{at}.actions: {name} is a double tap, which holding can't \
+                                                     give"), "name an action that is held or tapped"));
+                }
+                if let Some(chord) = b.chords.first() {
+                    keys |= *chord;
+                }
+            }
+        }
+        if !found {
+            let mut all = String::new();
+            for b in map.actions.iter() {
+                if !all.is_empty() {
+                    all.push_str(", ");
+                }
+                all.push_str(&String::from_utf8_lossy(&b.name));
+            }
+            return Err(refuse_with(&format!("{at}.actions: the input map has no action called {name}"),
+                &format!("its actions are: {all}")));
+        }
+    }
+    Ok(keys)
+}
+
+/// `analog`'s member `name`, 0 if not given, as the axis a gamepad gives: the value × 32,767, rounded toward zero,
+/// after reading it as 16.16 fixed point. The value runs from -1 if `signed`, else 0, to 1.
+fn axis(analog: &Json, at: &str, name: &str, signed: bool) -> Result<i16, Vec<Diagnostic>> {
+    let Some(v) = analog.get(name) else {
+        return Ok(0);
+    };
+    let low: i32 = if signed { -65536 } else { 0 };
+    let raw = match v {
+        Json::Number(n) => match fx_import(n.as_str().as_bytes()) {
+            Ok(x) if x.raw >= low && x.raw <= 65536 => Some(x.raw),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(raw) = raw else {
+        let from = if signed { "-1" } else { "0" };
+        return Err(refuse(format!("{at}.analog.{name}: wanted a number from {from} to 1")));
+    };
+    let a = raw as i64 * 32767 / 65536;
+    let a = if a < -32767 { -32767 } else if a > 32767 { 32767 } else { a };
+    Ok(a as i16)
+}
+
+/// `sim_step`'s inputs as frames: each entry's tick, counted from the call's first, and the frame held from then.
+fn script(args: &Json, input: &InputSource, ticks: u64) -> Result<Vec<(u64, InputFrame)>, Vec<Diagnostic>> {
+    let mut out: Vec<(u64, InputFrame)> = Vec::new();
+    if !present(args, "inputs") {
+        return Ok(out);
+    }
+    let entries = array(args, "inputs")?;
+    let mut map: Option<InputMap> = None;
+    let mut last: Option<u64> = None;
+    for (i, e) in entries.iter().enumerate() {
+        let at = format!("arguments.inputs[{i}]");
+        let Json::Object(_) = e else {
+            return Err(refuse(format!("{at}: each input is an object")));
+        };
+        only_at(e, &at, &["tick", "actions", "analog"])?;
+        let t = match get_u64(e, &at, "tick") {
+            Ok(t) => t,
+            Err(d) => return Err(refuse(d.message())),
+        };
+        if t >= ticks {
+            return Err(refuse(format!("{at}.tick: {t} is not before ticks, {ticks}")));
+        }
+        if let Some(l) = last {
+            if t <= l {
+                return Err(refuse(format!("{at}.tick: {t} is not after the input before it, at {l}")));
+            }
+        }
+        last = Some(t);
+        let names = match get_array(e, &at, "actions") {
+            Ok(a) => a,
+            Err(d) => return Err(refuse(d.message())),
+        };
+        let mut keys: u16 = 0;
+        if !names.is_empty() {
+            if map.is_none() {
+                map = Some(input_map(input)?);
+            }
+            if let Some(m) = &map {
+                keys = keys_of(m, names, &at)?;
+            }
+        }
+        let mut f = InputFrame { keys, steer: 0, throttle: 0, brake: 0 };
+        if present(e, "analog") {
+            let analog = match get_object(e, &at, "analog") {
+                Ok(a) => a,
+                Err(d) => return Err(refuse(d.message())),
+            };
+            only_at(analog, &format!("{at}.analog"), &["steer", "throttle", "brake"])?;
+            f.steer = quantise_stick(axis(analog, &at, "steer", true)?);
+            f.throttle = quantise_trigger(axis(analog, &at, "throttle", false)?);
+            f.brake = quantise_trigger(axis(analog, &at, "brake", false)?);
+        }
+        out.push((t, f));
+    }
+    Ok(out)
+}
+
+/// A new input mapper for the game's input map, or one with no actions if it has none that reads.
+fn fresh(input: &InputSource) -> InputMapper {
+    if let Some(t) = &input.text {
+        if let Ok(map) = read_map(t) {
+            return InputMapper::with_map(map);
+        }
+    }
+    InputMapper::new()
+}
+
+/// The project's input mapper, or a new one if it has none yet.
+fn mapper_of(p: &mut Project, input: &InputSource) -> InputMapper {
+    match p.mapper.take() {
+        Some(m) => m,
+        None => fresh(input),
+    }
+}
+
+/// One tick of `game` with `f`, recorded if a replay is recording.
+fn step<G: Game>(p: &mut Project, game: &mut G, mapper: &mut InputMapper, f: InputFrame) {
+    tick(game, &mut p.world, mapper, f);
+    if let Some((r, n)) = &mut p.recording {
+        r.push(f, &p.world);
+        *n = n.saturating_add(1);
+    }
+}
+
+pub fn sim_step<G: Game>(p: &mut Option<Project>, input: &InputSource, game: &mut G, args: &Json) -> Outcome {
+    known(args, &["ticks", "inputs"])?;
+    let ticks = ticks_arg(args, "ticks")?;
+    let script = script(args, input, ticks)?;
+    let project = held(p)?;
+    let mut mapper = mapper_of(project, input);
+    let (mut events, mut first, mut seen) = (Vec::new(), true, 0usize);
+    events.push(b'[');
+    let (mut frame, mut next) = (InputFrame::NONE, 0usize);
+    let mut t: u64 = 0;
+    while t < ticks {
+        if next < script.len() && script[next].0 == t {
+            frame = script[next].1;
+            next += 1;
+        }
+        step(project, game, &mut mapper, frame);
+        if seen < MOST_EVENTS {
+            let w = &project.world;
+            seen = seen.saturating_add(write_events_json(w, w.tick, MOST_EVENTS - seen, &mut events, &mut first));
+        }
+        t += 1;
+    }
+    project.mapper = Some(mapper);
+    events.push(b']');
+    let mut o = ObjectBuilder::new();
+    o.u64("tick", project.world.tick);
+    o.str("state_hash", hex(state_hash(&project.world)).as_str());
+    o.value("events", json::read(&events).unwrap_or(Json::Array(Vec::new())));
+    Ok(o.finish())
+}
+
+/// How a component field is compared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A component field and the value it is compared with.
+#[derive(Drop)]
+struct Cond {
+    comp: String,
+    entity: Entity,
+    field: String,
+    /// The element of a vector field, if `field` names one.
+    index: Option<usize>,
+    op: Op,
+    value: Json,
+}
+
+/// What `sim_run_until` waits for: a tick of the world, an event, or a condition.
+#[derive(Drop)]
+struct Watch {
+    tick: Option<u64>,
+    event: Vec<u8>,
+    cond: Option<Cond>,
+}
+
+/// The element of `v` that `index` names, or `v`.
+fn element(v: &Json, index: Option<usize>) -> Option<&Json> {
+    match index {
+        None => Some(v),
+        Some(i) => match v {
+            Json::Array(items) => items.get(i),
+            _ => None,
+        },
+    }
+}
+
+/// `c`'s field of its entity now, as JSON, if the entity has its component.
+fn field_now(w: &World, c: &Cond) -> Option<Json> {
+    let only: [&[u8]; 1] = [c.comp.as_bytes()];
+    let mut out = Vec::new();
+    write_entity_json(w, c.entity, &only, &mut out);
+    let doc = json::read(&out)?;
+    let v = doc.get(c.comp.as_str())?.get(c.field.as_str())?;
+    Some(element(v, c.index)?.clone())
+}
+
+/// The digits of a JSON number with no exponent: whether it is negative, and its whole and fractional digits with
+/// no leading or trailing zeros, so that equal numbers have equal parts.
+fn parts(s: &[u8]) -> (bool, Vec<u8>, Vec<u8>) {
+    let neg = !s.is_empty() && s[0] == b'-';
+    let mut i: usize = if neg { 1 } else { 0 };
+    while i < s.len() && s[i] == b'0' {
+        i += 1;
+    }
+    let mut whole = Vec::new();
+    while i < s.len() && s[i] != b'.' {
+        whole.push(s[i]);
+        i += 1;
+    }
+    let mut frac = Vec::new();
+    if i < s.len() {
+        i += 1;
+    }
+    while i < s.len() {
+        frac.push(s[i]);
+        i += 1;
+    }
+    while !frac.is_empty() && frac[frac.len() - 1] == b'0' {
+        frac.pop();
+    }
+    let zero = whole.is_empty() && frac.is_empty();
+    (neg && !zero, whole, frac)
+}
+
+/// -1, 0 or 1 as the bytes of `a` come before, equal or come after `b`'s, a prefix first.
+fn lex(a: &[u8], b: &[u8]) -> i8 {
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+/// -1, 0 or 1 as the JSON number `a` is below, equal to or above `b`, neither with an exponent.
+fn compare(a: &[u8], b: &[u8]) -> i8 {
+    let (na, wa, fa) = parts(a);
+    let (nb, wb, fb) = parts(b);
+    if na != nb {
+        return if na { -1 } else { 1 };
+    }
+    let size = if wa.len() != wb.len() {
+        if wa.len() < wb.len() { -1 } else { 1 }
+    } else {
+        let w = lex(&wa, &wb);
+        if w != 0 { w } else { lex(&fa, &fb) }
+    };
+    if !na {
+        size
+    } else if size < 0 {
+        1
+    } else if size > 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Whether `v` stands in `op` to `want`: numbers by value, anything else equal or not.
+fn meets(v: &Json, op: Op, want: &Json) -> bool {
+    if let (Json::Number(a), Json::Number(b)) = (v, want) {
+        let c = compare(a.as_str().as_bytes(), b.as_str().as_bytes());
+        return match op {
+            Op::Eq => c == 0,
+            Op::Ne => c != 0,
+            Op::Lt => c < 0,
+            Op::Le => c <= 0,
+            Op::Gt => c > 0,
+            Op::Ge => c >= 0,
+        };
+    }
+    match op {
+        Op::Eq => v == want,
+        Op::Ne => v != want,
+        _ => false,
+    }
+}
+
+/// A field name, and the element of a vector it names after a `.`: a digit, or x, y, z or w.
+fn field_parts(s: &str) -> Option<(String, Option<usize>)> {
+    let (mut name, mut tail, mut dot) = (Vec::new(), Vec::new(), false);
+    for c in s.bytes() {
+        if dot {
+            tail.push(c);
+        } else if c == b'.' {
+            dot = true;
+        } else {
+            name.push(c);
+        }
+    }
+    let name = String::from_utf8_lossy(&name).into_owned();
+    if !dot {
+        return Some((name, None));
+    }
+    if tail.len() != 1 {
+        return None;
+    }
+    let i = match tail[0] {
+        b'x' => 0,
+        b'y' => 1,
+        b'z' => 2,
+        b'w' => 3,
+        c if c.is_ascii_digit() => (c - b'0') as usize,
+        _ => return None,
+    };
+    Some((name, Some(i)))
+}
+
+/// `until`'s string member `name`.
+fn member<'a>(until: &'a Json, name: &str) -> Result<&'a str, Vec<Diagnostic>> {
+    match get_str(until, "arguments.until", name) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(refuse(e.message())),
+    }
+}
+
+/// Whether `v` is a JSON number.
+fn is_number(v: &Json) -> bool {
+    match v {
+        Json::Number(_) => true,
+        _ => false,
+    }
+}
+
+/// The condition of `until`, checked against the world as it is now.
+fn cond(w: &World, until: &Json) -> Result<Cond, Vec<Diagnostic>> {
+    let at = "arguments.until";
+    let comp = member(until, "component")?;
+    let who = member(until, "entity")?;
+    let entity = entity_arg(w, who)?;
+    let field = member(until, "field")?;
+    let op = match member(until, "op")? {
+        "==" => Op::Eq,
+        "!=" => Op::Ne,
+        "<" => Op::Lt,
+        "<=" => Op::Le,
+        ">" => Op::Gt,
+        ">=" => Op::Ge,
+        other => return Err(refuse(format!("{at}.op: wanted ==, !=, <, <=, > or >=, found \"{other}\""))),
+    };
+    let Some(value) = until.get("value") else {
+        return Err(refuse(format!("{at}.value: missing")));
+    };
+    match has_comp(w, entity, comp.as_bytes()) {
+        None => return Err(refuse(format!("{at}.component: there is no component called {comp}"))),
+        Some(false) => {
+            return Err(refuse_with(&format!("{at}.component: entity {who} has no {comp}"), "give it the component \
+                                    with entity_set first"))
+        }
+        Some(true) => {}
+    }
+    let Some((name, index)) = field_parts(field) else {
+        return Err(refuse(format!("{at}.field: wanted a field, or a field, a dot and x, y, z, w or a digit")));
+    };
+    let c = Cond { comp: String::from(comp), entity, field: name, index, op, value: value.clone() };
+    let Some(now) = field_now(w, &c) else {
+        return Err(refuse(format!("{at}.field: {comp} has no {field}")));
+    };
+    let numbers = is_number(&now) && number(&c.value).is_some();
+    if op != Op::Eq && op != Op::Ne && !numbers {
+        return Err(refuse(format!("{at}.op: < <= > and >= compare numbers with no exponent, and {field} or value \
+                                   is not one")));
+    }
+    Ok(c)
+}
+
+/// `sim_run_until`'s `until`, checked against the world as it is now.
+fn watch(w: &World, until: &Json) -> Result<Watch, Vec<Diagnostic>> {
+    let at = "arguments.until";
+    let (t, e, c) = (present(until, "tick"), present(until, "event"), present(until, "component"));
+    if (t && (e || c)) || (e && c) || !(t || e || c) {
+        return Err(refuse_with(&format!("{at}: wanted one of tick, event and component"), "give {\"tick\": n}, \
+                                {\"event\": name} or {\"component\", \"entity\", \"field\", \"op\", \"value\"}"));
+    }
+    let mut out = Watch { tick: None, event: Vec::new(), cond: None };
+    if t {
+        only_at(until, at, &["tick"])?;
+        let n = match get_u64(until, at, "tick") {
+            Ok(n) => n,
+            Err(d) => return Err(refuse(d.message())),
+        };
+        if n <= w.tick {
+            return Err(refuse(format!("{at}.tick: the world is at tick {} already", w.tick)));
+        }
+        out.tick = Some(n);
+    } else if e {
+        only_at(until, at, &["event"])?;
+        let name = match get_str(until, at, "event") {
+            Ok(s) => s,
+            Err(d) => return Err(refuse(d.message())),
+        };
+        if sent_event(w, name.as_bytes()).is_none() {
+            let mut all = String::new();
+            for n in EVENT_NAMES.iter() {
+                if !all.is_empty() {
+                    all.push_str(", ");
+                }
+                all.push_str(n);
+            }
+            return Err(refuse_with(&format!("{at}.event: there is no event called {name}"),
+                &format!("the events are: {all}")));
+        }
+        out.event = name.as_bytes().to_vec();
+    } else {
+        only_at(until, at, &["component", "entity", "field", "op", "value"])?;
+        out.cond = Some(cond(w, until)?);
+    }
+    Ok(out)
+}
+
+/// Why `sim_run_until` stops after this tick, if it does.
+fn stops(w: &World, watch: &Watch) -> Option<&'static str> {
+    if let Some(n) = watch.tick {
+        if w.tick >= n {
+            return Some("tick");
+        }
+    }
+    if !watch.event.is_empty() && sent_event(w, &watch.event) == Some(true) {
+        return Some("event");
+    }
+    if let Some(c) = &watch.cond {
+        if let Some(v) = field_now(w, c) {
+            if meets(&v, c.op, &c.value) {
+                return Some("component");
+            }
+        }
+    }
+    None
+}
+
+pub fn sim_run_until<G: Game>(p: &mut Option<Project>, input: &InputSource, game: &mut G, args: &Json) -> Outcome {
+    known(args, &["until", "max_ticks"])?;
+    let most = ticks_arg(args, "max_ticks")?;
+    let until = object(args, "until")?;
+    let project = held(p)?;
+    let watch = watch(&project.world, until)?;
+    let mut mapper = mapper_of(project, input);
+    let mut why: Option<&'static str> = None;
+    let mut t: u64 = 0;
+    while t < most && why.is_none() {
+        step(project, game, &mut mapper, InputFrame::NONE);
+        why = stops(&project.world, &watch);
+        t += 1;
+    }
+    project.mapper = Some(mapper);
+    let mut o = ObjectBuilder::new();
+    o.u64("tick", project.world.tick);
+    o.str("reason", why.unwrap_or("max_ticks"));
+    o.str("state_hash", hex(state_hash(&project.world)).as_str());
+    Ok(o.finish())
+}
+
+/// A replay's header for a recording from `p`'s scene file, which the world must match: MCP002 if the file can't be
+/// read, MCP001 if the world is not what loading it gives.
+fn start_meta<F: Files>(p: &Project, input: &InputSource, files: &F) -> Result<Meta, Vec<Diagnostic>> {
+    let Some(bytes) = files.read(&p.path) else {
+        let mut d = unusable(&p.path, "read");
+        d.fix = String::from("save the scene with scene_save first: a replay starts from its scene file");
+        return Err(one(d));
+    };
+    let path = String::from_utf8_lossy(&p.path).into_owned();
+    let loaded = load(&p.path, &bytes, files)?;
+    if state_hash(&loaded) != state_hash(&p.world) {
+        return Err(refuse_with(&format!("the world is not what loading {path} gives, and a replay starts from \
+                                         that file"), "save the scene with scene_save, or load it again with \
+                                         scene_load, then start"));
+    }
+    let mut commit = Vec::new();
+    for _ in 0..40u32 {
+        commit.push(b'0');
+    }
+    let mut data = Vec::new();
+    if let Some(t) = &input.text {
+        data.push(Pin { path: input.path.clone(), hash: file_hash(t) });
+    }
+    let scene = Pin { path: p.path.clone(), hash: file_hash(&bytes) };
+    Ok(Meta { commit, image: 0, schema: SCHEMA_HASH, scene, data, seed: 0, ticks: 0 })
+}
+
+/// `replay_record`'s answer, and the replay to write if it stops with a path.
+pub fn replay_record<F: Files>(
+    p: &mut Option<Project>,
+    input: &InputSource,
+    files: &F,
+    args: &Json,
+) -> Result<(Json, Option<(Vec<u8>, Vec<u8>)>), Vec<Diagnostic>> {
+    known(args, &["action", "path"])?;
+    let action = text(args, "action")?;
+    let project = held(p)?;
+    let mut o = ObjectBuilder::new();
+    if action == "start" {
+        if present(args, "path") {
+            return Err(refuse_with("arguments.path goes with stop", "give the replay's path when you stop"));
+        }
+        if project.recording.is_some() {
+            return Err(refuse_with("a replay is recording already", "stop it with action stop first"));
+        }
+        let meta = start_meta(project, input, files)?;
+        project.recording = Some((Recorder::new(meta), 0));
+        o.u64("ticks", 0);
+        return Ok((o.finish(), None));
+    }
+    if action != "stop" {
+        return Err(refuse(format!("arguments.action: wanted start or stop, found \"{action}\"")));
+    }
+    let to = if present(args, "path") { Some(path_arg(args, "path")?) } else { None };
+    let Some((r, n)) = project.recording.take() else {
+        return Err(refuse_with("no replay is recording", "start one with action start"));
+    };
+    let mut write = None;
+    if let Some(path) = to {
+        o.str("path", path);
+        write = Some((path.as_bytes().to_vec(), r.finish(&project.world)));
+    }
+    o.u64("ticks", n);
+    Ok((o.finish(), write))
+}
+
+/// `d`, about the replay at `path` if it names no file.
+fn located(mut d: Diagnostic, path: &str) -> Vec<Diagnostic> {
+    if d.file.is_empty() {
+        d.file = String::from(path);
+    }
+    one(d)
+}
+
+/// The replay at `path`, checked against the files it pins, and the project its scene gives at its first tick.
+fn prepare<F: Files>(files: &F, path: &str) -> Result<(Replay, Project), Vec<Diagnostic>> {
+    let Some(source) = files.read(path.as_bytes()) else {
+        return Err(one(unusable(path.as_bytes(), "read")));
+    };
+    let r = match read_replay(&source) {
+        Ok(r) => r,
+        Err(d) => return Err(located(d, path)),
+    };
+    if let Some(d) = check_schema(&r.meta) {
+        return Err(located(d, path));
+    }
+    let scene = String::from_utf8_lossy(&r.meta.scene.path).into_owned();
+    if !inside(&scene) {
+        return Err(refuse(format!("{path} plays the scene {scene}, which is not a relative path inside the game \
+                                   directory")));
+    }
+    let Some(text) = files.read(scene.as_bytes()) else {
+        return Err(one(unusable(scene.as_bytes(), "read")));
+    };
+    if let Some(d) = check_file(&r.meta.scene, &text) {
+        return Err(located(d, path));
+    }
+    for pin in r.meta.data.iter() {
+        let Some(bytes) = files.read(&pin.path) else {
+            return Err(one(unusable(&pin.path, "read")));
+        };
+        if let Some(d) = check_file(pin, &bytes) {
+            return Err(located(d, path));
+        }
+    }
+    let mut project = open(&scene, &text, files)?;
+    project.world.rng = Rng::from_seed(r.meta.seed);
+    Ok((r, project))
+}
+
+/// What playing a replay gave.
+#[derive(Drop)]
+struct Played {
+    ticks: u64,
+    final_hash: u64,
+    /// The state hash after every `HASH_STRIDE`th tick.
+    every: Vec<u64>,
+    /// The first `h` line whose hash differs: its tick, its hash and the world's.
+    first_divergence: Option<(u64, u64, u64)>,
+}
+
+/// Plays `r` through `game` on `w` for at most `until` ticks, checking its `h` lines if `verify`.
+fn play<G: Game>(
+    r: &mut Replay,
+    game: &mut G,
+    w: &mut World,
+    mapper: &mut InputMapper,
+    until: u64,
+    verify: bool,
+) -> Played {
+    let lines = r.hashes();
+    let mut next: usize = 0;
+    let mut out = Played { ticks: 0, final_hash: 0, every: Vec::new(), first_divergence: None };
+    let mut more = true;
+    while out.ticks < until && more {
+        match r.player.next() {
+            None => more = false,
+            Some(f) => {
+                tick(game, w, mapper, f);
+                out.ticks += 1;
+                if out.ticks % HASH_STRIDE == 0 {
+                    out.every.push(state_hash(w));
+                }
+                if verify && next < lines.len() && lines[next].0 == out.ticks {
+                    let (t, want) = lines[next];
+                    let got = state_hash(w);
+                    if out.first_divergence.is_none() && got != want {
+                        out.first_divergence = Some((t, want, got));
+                    }
+                    next += 1;
+                }
+            }
+        }
+    }
+    out.final_hash = state_hash(w);
+    out
+}
+
+pub fn replay_play<F: Files, G: Game>(
+    p: &mut Option<Project>,
+    input: &InputSource,
+    files: &F,
+    game: &mut G,
+    args: &Json,
+) -> Outcome {
+    known(args, &["path", "until", "verify"])?;
+    let path = path_arg(args, "path")?;
+    let verify = match get_bool(args, "arguments", "verify") {
+        Ok(v) => v,
+        Err(e) => return Err(refuse(e.message())),
+    };
+    let until = if present(args, "until") {
+        match get_u64(args, "arguments", "until") {
+            Ok(n) => n,
+            Err(e) => return Err(refuse(e.message())),
+        }
+    } else {
+        u64::MAX
+    };
+    let (mut r, mut project) = prepare(files, path)?;
+    let mut mapper = fresh(input);
+    let played = play(&mut r, game, &mut project.world, &mut mapper, until, verify);
+    project.mapper = Some(mapper);
+    *p = Some(project);
+    let mut o = ObjectBuilder::new();
+    o.u64("ticks", played.ticks);
+    o.str("final_hash", hex(played.final_hash).as_str());
+    if let Some((t, want, got)) = played.first_divergence {
+        let mut d = ObjectBuilder::new();
+        d.u64("tick", t);
+        d.str("expected", hex(want).as_str());
+        d.str("actual", hex(got).as_str());
+        o.value("first_divergence", d.finish());
+    }
+    Ok(o.finish())
+}
+
+pub fn replay_hash<F: Files, G: Game>(input: &InputSource, files: &F, game: &mut G, args: &Json) -> Outcome {
+    known(args, &["path"])?;
+    let path = path_arg(args, "path")?;
+    let (mut r, mut project) = prepare(files, path)?;
+    let mut mapper = fresh(input);
+    let played = play(&mut r, game, &mut project.world, &mut mapper, u64::MAX, false);
+    let mut every = Vec::new();
+    for h in played.every.iter() {
+        every.push(Json::String(hex(*h)));
+    }
+    let mut o = ObjectBuilder::new();
+    o.u64("ticks", played.ticks);
+    o.str("final_hash", hex(played.final_hash).as_str());
+    o.value("hash_every_600", Json::Array(every));
+    Ok(o.finish())
+}

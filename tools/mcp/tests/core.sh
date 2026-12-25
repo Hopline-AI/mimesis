@@ -4,7 +4,7 @@
 #
 # An MCP session through a game binary's `mcp` command, over real pipes (specs/0010-agent-interface.md, "MCP server"):
 # initialize, then tools/list, which returns the registry; framing errors that leave the server running; a clean
-# exit when the input ends; and the scene tools' file reads and writes in a game directory. Under
+# exit when the input ends; and the scene and replay tools' file reads and writes in a game directory. Under
 # `bazel test //tools/mcp:core` it runs test_game, a game binary with an empty game; by hand, pass a game binary's
 # path as $1.
 set -uo pipefail
@@ -76,6 +76,7 @@ printf 'mimesis-scene 1\nentity rider\n  Name text="rider"\nentity seat parent r
 printf 'mimesis-scene 1\ncapacity entities 8\nentity a from "prefabs/rider.scene"\n  Transform pos=(4,0,0)\n' \
   > "$game/prefab_scene.scene"
 touch "$game/blocked"
+printf 'mimesis-input 1\naction throttle hold Up\n' > "$game/input.actions"
 cat > "$scratch/in2.jsonl" <<'EOF'
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"scene_create","arguments":{"name":"pipe"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"entity_spawn","arguments":{"components":{"Transform":{"pos":[1,2,3]}}}}}
@@ -111,6 +112,37 @@ assert out[7]["diagnostics"][0]["code"] == "MCP002", out[7]
 print(f"{len(got)} calls in a game directory, all as expected")
 PY
 [[ ! -s $scratch/err2 ]] || { echo "FAIL: wrote to stderr:"; cat "$scratch/err2"; fail=1; }
+
+# A replay recorded through the binary with an action from the game's input map, written to disk, then read back by
+# replay_hash and replay_play, whose files (the replay, its scene and the input map it pins) the server reads before
+# each call.
+cat > "$scratch/in3.jsonl" <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"scene_load","arguments":{"path":"scenes/pipe.scene"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"replay_record","arguments":{"action":"start"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sim_step","arguments":{"ticks":90,"inputs":[{"tick":0,"actions":["throttle"],"analog":{"steer":0.5}}]}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"replay_record","arguments":{"action":"stop","path":"replays/pipe.replay"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"replay_hash","arguments":{"path":"replays/pipe.replay"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"replay_play","arguments":{"path":"replays/pipe.replay","verify":true}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sim_run_until","arguments":{"until":{"tick":100},"max_ticks":50}}}
+EOF
+(cd "$game" && "$bin_abs" mcp < "$scratch/in3.jsonl" > "$scratch/out3.jsonl" 2> "$scratch/err3")
+python3 - "$scratch/out3.jsonl" "$game" <<'PY' || fail=1
+import json, os, sys
+got = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8").read().split("\n")[:-1]]
+assert [a["id"] for a in got] == list(range(1, 8)), got
+out = [a["result"]["structuredContent"] for a in got]
+assert not any(a["result"]["isError"] for a in got), out
+assert out[2]["tick"] == 90 and out[3] == {"path": "replays/pipe.replay", "ticks": 90}, out
+replay = open(os.path.join(sys.argv[2], "replays/pipe.replay"), encoding="utf-8").read()
+# An h line every 60 ticks ends a run, so the 90 ticks of Up and steer 42 are two runs.
+assert replay.startswith("mimesis-replay 1\n") and "\nticks 90\nk 60 U a42,0,0\nh 60 " in replay, replay
+assert "\nk 30 U a42,0,0\nh 90 " in replay and '\ndata "input.actions" 0x' in replay, replay
+assert out[4]["ticks"] == 90 and out[4]["final_hash"] == out[2]["state_hash"], out[4]
+assert out[5] == {"ticks": 90, "final_hash": out[2]["state_hash"]}, out[5]
+assert out[6]["tick"] == 100 and out[6]["reason"] == "tick", out[6]
+print(f"{len(got)} sim and replay calls, all as expected")
+PY
+[[ ! -s $scratch/err3 ]] || { echo "FAIL: wrote to stderr:"; cat "$scratch/err3"; fail=1; }
 
 [[ $fail == 0 ]] && echo "ok"
 exit $fail

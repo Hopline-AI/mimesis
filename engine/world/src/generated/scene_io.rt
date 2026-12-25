@@ -5,7 +5,8 @@
 
 //! Scene text for a `World`: `apply_comp` sets the component that a line names, and `write_entity` writes an
 //! entity's component lines, each through engine/components' `read_T` and `write_T`. For every component, `has_comp`
-//! and `write_entity_json` give the agent interface an entity's components by name.
+//! and `write_entity_json` give the agent interface an entity's components by name, and for every event,
+//! `sent_event` and `write_events_json` the events of the last tick.
 
 use crate::generated::world::{Capacities, World};
 use crate::stored::capacity_line;
@@ -15,7 +16,7 @@ use components::{
     read_velocity, write_camera, write_car, write_controls, write_mesh_renderer, write_name, write_race_progress,
     write_rider, write_transform, write_velocity,
 };
-use components::{Attack, BikeMode, Kind, Side};
+use components::{Attack, BikeMode, Kind, Side, Trigger};
 use crate::json::*;
 use diag::Diagnostic;
 use ecs::Entity;
@@ -526,4 +527,56 @@ pub fn write_entity_json(w: &World, e: Entity, only: &[&[u8]], out: &mut Vec<u8>
         }
     }
     out.push(b'}');
+}
+
+/// The events, in schema order.
+pub const EVENT_NAMES: [&str; 2] = ["Hit", "TriggerEnter"];
+
+/// Whether the last tick sent an event called `name`, or `None` if no event is called that.
+pub fn sent_event(w: &World, name: &[u8]) -> Option<bool> {
+    if name == b"Hit" {
+        return Some(!w.ev_hit.iter_prev().is_empty());
+    }
+    if name == b"TriggerEnter" {
+        return Some(!w.ev_trigger_enter.iter_prev().is_empty());
+    }
+    None
+}
+
+/// The events that the last tick sent, each type's `prev` buffer in schema order, as JSON objects
+/// `{"tick":t,"event":"Hit","fields":{...}}` after the last in `out`, at most `room` of them. How
+/// many it wrote.
+pub fn write_events_json(
+    w: &World,
+    tick: u64,
+    room: usize,
+    out: &mut Vec<u8>,
+    first: &mut bool,
+) -> usize {
+    let mut n: usize = 0;
+    for x in w.ev_hit.iter_prev() {
+        if n < room {
+            json_event(out, first, tick, b"Hit");
+            out.extend_from_slice(b"\"attacker\":");
+            json_entity(out, x.attacker);
+            out.extend_from_slice(b",\"target\":");
+            json_entity(out, x.target);
+            out.extend_from_slice(b",\"kind\":");
+            match x.kind { Kind::Punch => json_enum(out, b"Punch"), Kind::Kick => json_enum(out, b"Kick") }
+            out.extend_from_slice(b"}}");
+            n += 1;
+        }
+    }
+    for x in w.ev_trigger_enter.iter_prev() {
+        if n < room {
+            json_event(out, first, tick, b"TriggerEnter");
+            out.extend_from_slice(b"\"rider\":");
+            json_entity(out, x.rider);
+            out.extend_from_slice(b",\"trigger\":");
+            match x.trigger { Trigger::Boost => json_enum(out, b"Boost"), Trigger::Slick => json_enum(out, b"Slick") }
+            out.extend_from_slice(b"}}");
+            n += 1;
+        }
+    }
+    n
 }

@@ -20,7 +20,7 @@ fn main() -> u8 {
     for a in &owned {
         argv.push(a.as_bytes());
     }
-    let info = GameInfo { name: "test_game", input_map: "", presets: &[] };
+    let info = GameInfo { name: "test_game", input_map: "input.actions", presets: &[] };
     let status = run_cli(&mut NoGame {}, &info, &argv);
     if (0..=255).contains(&status) { status as u8 } else { 3 }
 }

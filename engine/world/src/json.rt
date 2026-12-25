@@ -28,6 +28,19 @@ pub fn json_key(out: &mut Vec<u8>, first: &mut bool, name: &[u8]) {
     out.extend_from_slice(b"\":");
 }
 
+/// After `out`'s last object, an event's opening: `{"tick":t,"event":"name","fields":{`.
+pub fn json_event(out: &mut Vec<u8>, first: &mut bool, tick: u64, name: &[u8]) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    out.extend_from_slice(b"{\"tick\":");
+    json_u64(out, tick);
+    out.extend_from_slice(b",\"event\":\"");
+    out.extend_from_slice(name);
+    out.extend_from_slice(b"\",\"fields\":{");
+}
+
 pub fn json_fx(out: &mut Vec<u8>, x: Fx) {
     write_fx(out, x);
 }
