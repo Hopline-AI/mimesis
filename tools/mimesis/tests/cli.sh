@@ -73,5 +73,79 @@ assert d["severity"] == "error" and d["code"].startswith("CLI") and d["docs"].st
     <<< "$err" || fail "mimesis $args: stderr is not one JSON diagnostic"
 done
 
+# `replay play` and `replay hash` need a game: the golden game's binary (engine/app/tests/golden) and its checked-in
+# replay. The replay pins its scene by its path in the workspace, so this runs from the workspace (bazel: its runfiles).
+game=${2:-bazel-bin/engine/app/tests/golden/golden}
+replay=${3:-engine/app/testdata/golden.replay}
+golden() { local bin=$game; expect "$@"; }
+h() { awk -v t="$1" '$1 == "h" && $2 == t { print $3 }' "$replay"; }
+fnv() { python3 -c 'import sys
+h = 0xcbf29ce484222325
+for b in open(sys.argv[1], "rb").read():
+    h = ((h ^ b) * 0x100000001b3) % 2**64
+print("0x%016x" % h)' "$1"; }
+if [[ ! -x $game || ! -f $replay ]]; then
+  fail "no golden binary or replay: build //engine/app/tests/golden, or pass both paths"
+else
+  ticks=$(awk '$1 == "ticks" { print $2 }' "$replay")
+  golden 0 - replay hash "$replay"
+  want="ticks $ticks"$'\n'"hash 600 $(h 600)"$'\n'"hash 1200 $(h 1200)"$'\n'"final_hash $(h "$ticks")"
+  [[ $out == "$want" ]] || fail "replay hash: not the replay's own h lines"
+  golden 0 - replay play "$replay" --verify
+  grep -qx "verified $(grep -c '^h ' "$replay")" <<< "$out" || fail "replay play --verify: not every h line checked"
+  golden 0 - --json replay play "$replay" --verify --until 600
+  python3 -c 'import json, sys
+d = json.loads(sys.stdin.read())
+assert d == {"ticks": 600, "final_hash": sys.argv[1], "verified": 10}, d' "$(h 600)" <<< "$out" \
+    || fail "replay play --json --until 600: wrong result"
+
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  # A tampered h line: play --verify names its tick, the tampered hash and the world's.
+  sed 's/^h 120 .*/h 120 0x0000000000000001/' "$replay" > "$tmp/h.replay"
+  golden 1 RPL007 replay play "$tmp/h.replay" --verify
+  grep -qx "first_divergence 120 0x0000000000000001 $(h 120)" <<< "$out" || fail "tampered h line: wrong divergence"
+  grep -q "h.replay: error RPL007: after tick 120 the state hash is $(h 120)" <<< "$err" || fail "RPL007: no message"
+  # Tampered input: Up taken off the first run that holds it, so it spawns half as much. The first h line after
+  # the run's first tick differs.
+  awk -v out="$tmp/k.replay" '
+    $1 == "k" && !done && $3 ~ /U/ { sub(/U/, "", $3); if ($3 == "") $3 = "-"; from = t + 1; done = 1 }
+    $1 == "k" { t += $2 }
+    $1 == "h" && done && !first && $2 >= from { first = $2 }
+    { print > out }
+    END { print first }' "$replay" > "$tmp/first"
+  golden 1 RPL007 replay play "$tmp/k.replay" --verify
+  grep -q "^first_divergence $(cat "$tmp/first") $(h "$(cat "$tmp/first")") " <<< "$out" \
+    || fail "tampered input: divergence not at tick $(cat "$tmp/first")"
+
+  # The paths the replay pins are inside --root.
+  mkdir -p "$tmp/root/engine/app/testdata"
+  { cat engine/app/testdata/golden.scene; echo "entity extra"; } > "$tmp/root/engine/app/testdata/golden.scene"
+  golden 1 RPL004 --root "$tmp/root" replay hash "$replay"
+  golden 1 CLI004 --root "$tmp/none" replay hash "$replay"
+  pinned="can't read \`engine/app/testdata/golden.scene\`, which the replay pins"
+  grep -q "$pinned" <<< "$err" || fail "CLI004: no message"
+  golden 1 CLI004 replay hash "$tmp/none.replay"
+  golden 1 CLI003 replay record games/demo --out "$tmp/r.replay"
+  golden 2 CLI001 replay hash
+  golden 2 CLI001 replay hash "$replay" --verify
+  golden 2 CLI001 replay play "$replay" --until soon
+
+  # A scene's prefabs are read too, relative to it.
+  mkdir -p "$tmp/p/scenes" "$tmp/p/prefabs"
+  printf 'mimesis-scene 1\ncapacity entities 8\nentity a from "../prefabs/p.scene"\n' > "$tmp/p/scenes/s.scene"
+  printf 'mimesis-scene 1\nentity p\n  Transform pos=(1,0,0)\nentity q parent p from "q.scene"\n' \
+    > "$tmp/p/prefabs/p.scene"
+  printf 'mimesis-scene 1\nentity q\n  Transform pos=(0,1,0)\n' > "$tmp/p/prefabs/q.scene"
+  { echo "mimesis-replay 1"; echo "engine $(printf '0%.0s' {1..40}) 0x0000000000000000"
+    grep '^schema ' "$replay"; echo "scene \"scenes/s.scene\" $(fnv "$tmp/p/scenes/s.scene")"; echo "seed 1"
+    echo "ticks 0"; } > "$tmp/p.replay"
+  golden 0 - --root "$tmp/p" replay hash "$tmp/p.replay"
+  grep -qx "ticks 0" <<< "$out" || fail "prefab scene: no result"
+  rm "$tmp/p/prefabs/q.scene"
+  golden 1 SCN --root "$tmp/p" replay hash "$tmp/p.replay"
+  grep -q 'no prefab file at "prefabs/q.scene"' <<< "$err" || fail "missing prefab: not named"
+fi
+
 echo "$ran runs, $failed failures"
 [[ $failed == 0 ]]

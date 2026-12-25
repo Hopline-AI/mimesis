@@ -9,6 +9,7 @@ BUD003 info within budget
 CLI001 error usage error
 CLI002 error unknown flag
 CLI003 error command not implemented yet
+CLI004 error a file the command needs can't be read
 CLI900 error internal fault
 ECS001 error component set full
 ECS002 error entity beyond the world's capacity
@@ -61,6 +62,7 @@ RPL003 error replay runs or hash lines don't fit its ticks
 RPL004 error a file the replay pins has changed since it was recorded
 RPL005 error replay from another schema
 RPL006 warning replay recorded by another engine build
+RPL007 error state hash differs from the replay's h line
 SCH001 error a schema file doesn't start with the line mimesis-schema 1
 SCH002 error schema syntax error
 SCH003 error a schema name defined twice, or one the generated code uses

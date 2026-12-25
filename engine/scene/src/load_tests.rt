@@ -141,6 +141,17 @@ fn prefab_paths_are_relative_to_their_file_and_stay_inside_the_game() {
 }
 
 #[test]
+fn prefabs_lists_the_files_load_reads_from_a_file() {
+    let scene = b"mimesis-scene 1\nentity a from \"../prefabs/bike.scene\"\nentity b\nentity c from \"/etc/x.scene\"\n";
+    let named = crate::prefabs(b"scenes/test.scene", scene);
+    assert!(named.len() == 1 && named[0].as_slice() == b"prefabs/bike.scene");
+    let inner = crate::prefabs(b"prefabs/bike.scene", BIKE);
+    assert!(inner.len() == 1 && inner[0].as_slice() == b"prefabs/wheel.scene");
+    assert!(crate::prefabs(b"prefabs/wheel.scene", WHEEL).is_empty());
+    assert!(crate::prefabs(b"x.scene", b"not a scene").is_empty());
+}
+
+#[test]
 fn capacities_come_from_the_scene_or_its_entity_count() {
     let w = loaded(b"mimesis-scene 1\nentity a\nentity b\n").unwrap();
     assert!(w.entities.capacity() == 2 && w.camera.capacity() == 2);

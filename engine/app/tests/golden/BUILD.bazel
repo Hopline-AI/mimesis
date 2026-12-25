@@ -10,7 +10,10 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "golden",
     const_eval = True,
-    visibility = ["//engine/app:__pkg__"],
+    visibility = [
+        "//engine/app:__pkg__",
+        "//tools/mimesis:__pkg__",
+    ],
     deps = [
         "//engine/app",
         "//engine/app/alloc_count",
@@ -20,6 +23,7 @@ rattle_binary(
         "//engine/fixed/geom:fixed_geom",
         "//engine/scene",
         "//engine/world",
+        "//tools/mimesis:mimesis_cli",
         "@rattle//library/std",
     ],
 )

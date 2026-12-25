@@ -1,0 +1,235 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use app::{file_hash, state_hash, tick, Actions, InputFrame, InputMapper, Meta, Pin, Recorder};
+use components::SCHEMA_HASH;
+use ecs::Frame;
+use fixed::Rng;
+use std::string::String;
+use std::vec::Vec;
+use world::World;
+
+/// A game whose state depends on its input: a draw from the world's `Rng` each tick at half throttle or more.
+#[derive(Drop)]
+struct Draw {}
+
+impl Game for Draw {
+    fn step(&mut self, w: &mut World, input: &Actions, _f: &Frame) {
+        if input.throttle.raw >= 32768 {
+            let _ = w.rng.next_u64();
+        }
+    }
+}
+
+const SCENE: &[u8] = b"mimesis-scene 1\nentity a from \"../prefabs/p.scene\"\n";
+const PREFAB: &[u8] = b"mimesis-scene 1\nentity p\n  Transform pos=(1,0,0)\n";
+const TICKS: u64 = 1250;
+
+/// A replay of 1,250 ticks of `Draw` from `SCENE`, and the state hash after ticks 120, 600 and 1,200 and the last.
+#[derive(Drop)]
+struct Recorded {
+    bytes: Vec<u8>,
+    at120: u64,
+    at600: u64,
+    at1200: u64,
+    last: u64,
+}
+
+fn files() -> FileMap {
+    let mut f = FileMap::new();
+    f.insert(b"scenes/s.scene", SCENE);
+    f.insert(b"prefabs/p.scene", PREFAB);
+    f
+}
+
+/// The world `SCENE` loads, with seed 7.
+fn start() -> World {
+    let mut w = match scene::load(b"scenes/s.scene", SCENE, &files()) {
+        Ok(w) => w,
+        Err(_) => panic!("the scene should load"),
+    };
+    w.rng = Rng::from_seed(7);
+    w
+}
+
+fn recorded() -> Recorded {
+    let mut path = Vec::new();
+    path.extend_from_slice(b"scenes/s.scene");
+    let mut commit = Vec::new();
+    commit.extend_from_slice(&[b'0'; 40]);
+    let scene = Pin { path, hash: file_hash(SCENE) };
+    let meta = Meta { commit, image: 0, schema: SCHEMA_HASH, scene, data: Vec::new(), seed: 7, ticks: 0 };
+    let mut w = start();
+    let mut game = Draw {};
+    let mut mapper = InputMapper::new();
+    let mut rec = Recorder::new(meta);
+    let mut out = Recorded { bytes: Vec::new(), at120: 0, at600: 0, at1200: 0, last: 0 };
+    for t in 1..(TICKS + 1) {
+        let throttle = if t % 7 < 3 { 255 } else { 0 };
+        let f = InputFrame { keys: 0, steer: 0, throttle, brake: 0 };
+        tick(&mut game, &mut w, &mut mapper, f);
+        rec.push(f, &w);
+        if t == 120 {
+            out.at120 = state_hash(&w);
+        } else if t == 600 {
+            out.at600 = state_hash(&w);
+        } else if t == 1200 {
+            out.at1200 = state_hash(&w);
+        }
+    }
+    out.last = state_hash(&w);
+    out.bytes = rec.finish(&w);
+    out
+}
+
+fn line(words: &[&'static str]) -> Vec<&'static [u8]> {
+    let mut v: Vec<&'static [u8]> = Vec::new();
+    for w in words {
+        v.push(w.as_bytes());
+    }
+    v
+}
+
+const INFO: GameInfo = GameInfo { name: "draw", input_map: "", presets: &[] };
+
+fn replay(words: &[&'static str], files: &FileMap) -> Outcome {
+    run(&mut Draw {}, &INFO, &line(words), files)
+}
+
+fn has(bytes: &[u8], text: &str) -> bool {
+    let t = text.as_bytes();
+    bytes.windows(t.len()).any(|w| w == t)
+}
+
+/// `bytes` with the first `from` replaced by `to`.
+fn swapped(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let f = from.as_bytes();
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    let mut done = false;
+    while i < bytes.len() {
+        if !done && bytes[i..].starts_with(f) {
+            out.extend_from_slice(to.as_bytes());
+            i += f.len();
+            done = true;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    assert!(done);
+    out
+}
+
+fn hex(h: u64) -> String {
+    format!("{h:#018x}")
+}
+
+#[test]
+fn replay_hash_gives_the_hash_every_600_ticks_and_at_the_end() {
+    let r = recorded();
+    let mut f = files();
+    f.insert(b"r.replay", &r.bytes);
+    let o = replay(&["replay", "hash", "r.replay"], &f);
+    let want = format!(
+        "ticks 1250\nhash 600 {}\nhash 1200 {}\nfinal_hash {}\n",
+        hex(r.at600),
+        hex(r.at1200),
+        hex(r.last)
+    );
+    assert!(o.status == OK && o.err.is_empty() && o.out.as_slice() == want.as_bytes());
+    let o = replay(&["--json", "replay", "hash", "r.replay"], &f);
+    let json = format!(
+        "{{\"ticks\":1250,\"final_hash\":\"{}\",\"hash_every_600\":[\"{}\",\"{}\"]}}\n",
+        hex(r.last),
+        hex(r.at600),
+        hex(r.at1200)
+    );
+    assert!(o.status == OK && o.out.as_slice() == json.as_bytes());
+    // --quiet prints only errors.
+    let o = replay(&["--quiet", "replay", "hash", "r.replay"], &f);
+    assert!(o.status == OK && o.out.is_empty());
+}
+
+#[test]
+fn replay_play_verify_checks_every_h_line_and_names_the_first_that_differs() {
+    let r = recorded();
+    let mut f = files();
+    f.insert(b"r.replay", &r.bytes);
+    let o = replay(&["replay", "play", "r.replay", "--verify"], &f);
+    let want = format!("ticks 1250\nfinal_hash {}\nverified 21\n", hex(r.last));
+    assert!(o.status == OK && o.err.is_empty() && o.out.as_slice() == want.as_bytes());
+    // --until stops early, and checks only the h lines up to it.
+    let o = replay(&["replay", "play", "r.replay", "--verify", "--until", "600"], &f);
+    let want = format!("ticks 600\nfinal_hash {}\nverified 10\n", hex(r.at600));
+    assert!(o.status == OK && o.out.as_slice() == want.as_bytes());
+    let o = replay(&["replay", "play", "r.replay", "--until", "0"], &f);
+    assert!(o.status == OK && has(&o.out, "ticks 0\n"));
+    // An h line changed: its tick, the replay's hash and the world's.
+    let h120 = format!("h 120 {}", hex(r.at120));
+    f.insert(b"bad.replay", &swapped(&r.bytes, &h120, "h 120 0x0000000000000001"));
+    let o = replay(&["replay", "play", "bad.replay", "--verify"], &f);
+    let first = format!("first_divergence 120 0x0000000000000001 {}\n", hex(r.at120));
+    assert!(o.status == ERROR && has(&o.out, &first) && has(&o.out, "verified 21\n"));
+    assert!(has(&o.err, "bad.replay: error RPL007: after tick 120 the state hash is"));
+    let o = replay(&["--json", "replay", "play", "bad.replay", "--verify"], &f);
+    let first = format!(
+        "\"first_divergence\":{{\"tick\":120,\"expected\":\"0x0000000000000001\",\"actual\":\"{}\"}}",
+        hex(r.at120)
+    );
+    assert!(o.status == ERROR && has(&o.out, &first) && has(&o.err, "\"code\":\"RPL007\""));
+    // Without --verify, play only plays.
+    let o = replay(&["replay", "play", "bad.replay"], &f);
+    assert!(o.status == OK && !has(&o.out, "verified"));
+}
+
+#[test]
+fn replay_reports_each_problem_with_its_code() {
+    let r = recorded();
+    let mut f = files();
+    f.insert(b"r.replay", &r.bytes);
+    let o = replay(&["replay"], &f);
+    assert!(o.status == USAGE && has(&o.err, "CLI001: `replay` needs a subcommand"));
+    let o = replay(&["replay", "frob", "r.replay"], &f);
+    assert!(o.status == USAGE && has(&o.err, "`frob` is not a replay subcommand"));
+    let o = replay(&["replay", "hash"], &f);
+    assert!(o.status == USAGE && has(&o.err, "`draw replay hash` needs a replay file"));
+    let o = replay(&["replay", "hash", "r.replay", "r.replay"], &f);
+    assert!(o.status == USAGE && has(&o.err, "takes one replay file"));
+    let o = replay(&["replay", "hash", "r.replay", "--verify"], &f);
+    assert!(o.status == USAGE && has(&o.err, "`draw replay hash` takes no `--verify`"));
+    let o = replay(&["replay", "play", "r.replay", "--out", "x"], &f);
+    assert!(o.status == USAGE && has(&o.err, "`draw replay play` takes no `--out`"));
+    let o = replay(&["replay", "play", "r.replay", "--until", "-1"], &f);
+    assert!(o.status == USAGE && has(&o.err, "`--until` takes a tick"));
+    let o = replay(&["replay", "play", "r.replay", "--until", "18446744073709551616"], &f);
+    assert!(o.status == USAGE);
+    let o = replay(&["replay", "record", "games/x", "--out", "x.replay"], &f);
+    assert!(o.status == ERROR && has(&o.err, "CLI003") && has(&o.err, "platform layer"));
+    let o = replay(&["replay", "verify", "--race", "x.replay"], &f);
+    assert!(o.status == ERROR && has(&o.err, "CLI003") && has(&o.err, "specs/0013"));
+    let o = replay(&["replay", "hash", "none.replay"], &f);
+    assert!(o.status == ERROR && has(&o.err, "CLI004: can't read the replay `none.replay`"));
+    // The replay's own problems name it.
+    f.insert(b"text.replay", b"not a replay\n");
+    let o = replay(&["replay", "hash", "text.replay"], &f);
+    assert!(o.status == ERROR && has(&o.err, "text.replay:1: error RPL001"));
+    // The files it pins: missing, changed, and the prefab its scene names.
+    let mut g = FileMap::new();
+    g.insert(b"r.replay", &r.bytes);
+    let o = replay(&["replay", "hash", "r.replay"], &g);
+    assert!(o.status == ERROR && has(&o.err, "CLI004: can't read `scenes/s.scene`, which the replay pins"));
+    g.insert(b"scenes/s.scene", b"mimesis-scene 1\nentity b\n");
+    let o = replay(&["replay", "hash", "r.replay"], &g);
+    assert!(o.status == ERROR && has(&o.err, "RPL004"));
+    g.insert(b"scenes/s.scene", SCENE);
+    let o = replay(&["replay", "hash", "r.replay"], &g);
+    assert!(o.status == ERROR && has(&o.err, "no prefab file at"));
+    let mut schema = Vec::new();
+    schema.extend_from_slice(format!("schema {SCHEMA_HASH:#018x}").as_bytes());
+    let other = swapped(&r.bytes, core::str::from_utf8(&schema).unwrap(), "schema 0x0000000000000001");
+    f.insert(b"old.replay", &other);
+    let o = replay(&["replay", "hash", "old.replay"], &f);
+    assert!(o.status == ERROR && has(&o.err, "old.replay: error RPL005"));
+}

@@ -8,6 +8,8 @@
 //! - `golden verify SCENE REPLAY` plays the replay, checks every `h` line, then checks that recording again gives
 //!   the same bytes. It prints the first tick whose hash differs.
 //! - `golden noalloc SCENE` runs 1,000 ticks under a counting allocator, and exits 0 only if they made no call to it.
+//! - Any other command line is the mimesis CLI's (tools/mimesis), with this game: it is the one game binary with a
+//!   game that does something, so tools/mimesis/tests/cli.sh runs `golden replay hash` and `golden replay play`.
 
 #![targets("x86_64-linux")]
 
@@ -20,6 +22,7 @@ use components::{Transform, Velocity, SCHEMA_HASH};
 use ecs::{Entity, Frame, SparseSet, DT};
 use fixed::{Fx, Rng, Vec3};
 use fixed_geom::Quat;
+use mimesis_cli::{run_cli, GameInfo};
 use scene::{despawn_recursive, propagate, set_parent, FileMap, Hierarchy};
 use std::alloc::Heap;
 use std::io::{self, Write};
@@ -301,6 +304,9 @@ fn count(scene: &[u8]) -> Option<(u64, Golden, u32)> {
 
 const USAGE: &str = "usage: golden record|noalloc SCENE, or golden verify SCENE REPLAY";
 
+/// The entities the game makes room for when the CLI runs it: golden.scene's `capacity entities`.
+const CAP: u32 = 256;
+
 // Reading files and writing stdout may do any IO, so `main` has to be unconfined. The game it runs is proved.
 #[unconfined]
 #[partial]
@@ -309,6 +315,23 @@ fn main() -> u8 {
     let mut all = std::env::args().skip(1);
     while let Some(a) = all.next() {
         args.push(a);
+    }
+    let own = match args.first() {
+        Some(m) => m == "record" || m == "verify" || m == "noalloc",
+        None => false,
+    };
+    if !own {
+        let mut argv: Vec<&[u8]> = Vec::new();
+        for a in &args {
+            argv.push(a.as_bytes());
+        }
+        let Some(mut game) = Golden::new(CAP) else {
+            eprintln!("golden: no memory for the game");
+            return 3;
+        };
+        let info = GameInfo { name: "golden", input_map: "", presets: &[] };
+        let status = run_cli(&mut game, &info, &argv);
+        return if (0..=255).contains(&status) { status as u8 } else { 3 };
     }
     let (Some(mode), Some(path)) = (args.get(0), args.get(1)) else {
         eprintln!("{USAGE}");

@@ -1,0 +1,432 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `replay play` and `replay hash` (specs/0010-agent-interface.md, "CLI"), over the text replays of
+//! specs/0005-ecs-scene.md. Each plays a replay through the game from the scene and seed it pins: `play --verify`
+//! checks its `h` lines, `play --until` stops early, and `hash` gives the state hash every 600 ticks and at the end.
+//! `run_cli` reads the files they need first (`preload`), so the rest runs confined.
+//!
+//! The replay's path is relative to the current directory. The paths it pins, and the prefabs its scene names, are
+//! inside the game directory: `--root`, or `.`.
+
+use crate::args::{find, is_flag, parse, Command, Parsed};
+use crate::{emit, report, Code, Outcome, ERROR, USAGE};
+use app::{check_file, check_schema, read_replay, state_hash, tick, Game, InputMapper, Replay};
+use diag::{Diagnostic, Severity};
+use fixed::Rng;
+use scene::{load, prefabs, FileMap, Files};
+use std::string::String;
+use std::vec::Vec;
+use world::World;
+
+/// `replay hash` gives the state hash every this many ticks (0010's `hash_every_600`).
+pub const HASH_STRIDE: u64 = 600;
+
+/// The most files `preload` reads for one replay: its scene, the prefabs, and the data it pins.
+const FILES_MAX: usize = 64;
+
+/// A `replay` command line: its operands, and its flags with their values, each by its index in `argv`.
+#[derive(Drop)]
+struct Line {
+    ops: Vec<usize>,
+    flags: Vec<(usize, Option<usize>)>,
+}
+
+impl Line {
+    /// The flag `name` if given, with the index of its value if it takes one.
+    fn flag(&self, argv: &[&[u8]], name: &str) -> Option<Option<usize>> {
+        for (f, v) in self.flags.iter() {
+            if argv.get(*f).copied() == Some(name.as_bytes()) {
+                return Some(*v);
+            }
+        }
+        None
+    }
+
+    /// The `k`th operand: 0 is the subcommand, 1 its file.
+    fn op<'a>(&self, argv: &[&'a [u8]], k: usize) -> Option<&'a [u8]> {
+        match self.ops.get(k) {
+            Some(i) => argv.get(*i).copied(),
+            None => None,
+        }
+    }
+}
+
+/// `p`'s arguments split into operands and flags. `parse` has put each flag's value right after it.
+fn line(argv: &[&[u8]], p: &Parsed) -> Line {
+    let mut l = Line { ops: Vec::new(), flags: Vec::new() };
+    let mut j: usize = 0;
+    while j < p.args.len() {
+        let a = p.args[j];
+        let flag = match argv.get(a) {
+            Some(arg) if is_flag(arg) => find(Command::Replay.flags(), arg),
+            _ => None,
+        };
+        match flag {
+            Some(f) if f.value => {
+                l.flags.push((a, p.args.get(j + 1).copied()));
+                j += 2;
+            }
+            Some(_) => {
+                l.flags.push((a, None));
+                j += 1;
+            }
+            None => {
+                l.ops.push(a);
+                j += 1;
+            }
+        }
+    }
+    l
+}
+
+/// `b` as a whole number, or `None` if it isn't one or doesn't fit.
+#[total]
+fn number(b: &[u8]) -> Option<u64> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for c in b.iter() {
+        if *c < b'0' || *c > b'9' {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((*c - b'0') as u64)?;
+    }
+    Some(n)
+}
+
+/// Bytes as text for a message.
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// A state hash as JSON and text show it: `0x` and 16 hex digits.
+fn hex(h: u64) -> String {
+    format!("{h:#018x}")
+}
+
+/// The usage of the `replay` subcommands, for a fix.
+fn forms(binary: &str) -> String {
+    format!("`{binary} replay play <file> [--verify] [--until <tick>]` or `{binary} replay hash <file>`")
+}
+
+/// What playing a replay gave.
+#[derive(Drop)]
+struct Played {
+    ticks: u64,
+    final_hash: u64,
+    /// The state hash after every 600th tick.
+    every: Vec<u64>,
+    /// How many `h` lines were checked, and the first that differs: its tick, its hash and the world's.
+    checked: u64,
+    first_divergence: Option<(u64, u64, u64)>,
+}
+
+/// Plays `replay` through `game` from `world` for at most `until` ticks, checking its `h` lines if `verify`.
+fn play<G: Game>(replay: &mut Replay, game: &mut G, world: &mut World, until: u64, verify: bool) -> Played {
+    let lines = replay.hashes();
+    let mut next: usize = 0;
+    let mut mapper = InputMapper::new();
+    let mut out = Played { ticks: 0, final_hash: 0, every: Vec::new(), checked: 0, first_divergence: None };
+    while out.ticks < until {
+        let Some(f) = replay.player.next() else {
+            break;
+        };
+        tick(game, world, &mut mapper, f);
+        out.ticks += 1;
+        if out.ticks % HASH_STRIDE == 0 {
+            out.every.push(state_hash(world));
+        }
+        if verify && next < lines.len() && lines[next].0 == out.ticks {
+            let (t, want) = lines[next];
+            let got = state_hash(world);
+            out.checked = out.checked.saturating_add(1);
+            if out.first_divergence.is_none() && got != want {
+                out.first_divergence = Some((t, want, got));
+            }
+            next += 1;
+        }
+    }
+    out.final_hash = state_hash(world);
+    out
+}
+
+/// `replay`, with the files it reads from `files`.
+pub(crate) fn replay<G: Game>(
+    o: &mut Outcome,
+    game: &mut G,
+    p: &Parsed,
+    argv: &[&[u8]],
+    files: &FileMap,
+    binary: &str,
+) {
+    let l = line(argv, p);
+    let sub = l.op(argv, 0).unwrap_or(b"");
+    let hash = sub == b"hash";
+    if sub == b"record" {
+        let message =
+            format!("`{binary} replay record` records a window's input, and windows arrive with the platform layer");
+        let fix = "until then a test records a replay in code with app::Recorder, as engine/app/tests/golden does";
+        report(o, p.json, Code::NotYet, 0, message, fix.to_string());
+        o.status = ERROR;
+        return;
+    }
+    if sub == b"verify" {
+        let message = format!("`{binary} replay verify --race` arrives with the leaderboard (specs/0013)");
+        let fix = format!("`{binary} replay play <file> --verify` checks a replay's h lines now");
+        report(o, p.json, Code::NotYet, 0, message, fix);
+        o.status = ERROR;
+        return;
+    }
+    if !hash && sub != b"play" {
+        let message = if sub.is_empty() {
+            "`replay` needs a subcommand: play, hash or record".to_string()
+        } else {
+            format!("`{}` is not a replay subcommand", text(sub))
+        };
+        report(o, p.json, Code::Usage, 0, message, forms(binary));
+        o.status = USAGE;
+        return;
+    }
+    let sub = if hash { "hash" } else { "play" };
+    for (f, _) in l.flags.iter() {
+        let flag = argv.get(*f).copied().unwrap_or(b"");
+        if hash || (flag != b"--verify" && flag != b"--until") {
+            let message = format!("`{binary} replay {sub}` takes no `{}`", text(flag));
+            report(o, p.json, Code::Usage, 0, message, forms(binary));
+            o.status = USAGE;
+            return;
+        }
+    }
+    let Some(path) = l.op(argv, 1) else {
+        let message = format!("`{binary} replay {sub}` needs a replay file");
+        report(o, p.json, Code::Usage, 0, message, forms(binary));
+        o.status = USAGE;
+        return;
+    };
+    if l.ops.len() > 2 {
+        let message = format!("`{binary} replay {sub}` takes one replay file");
+        report(o, p.json, Code::Usage, 0, message, forms(binary));
+        o.status = USAGE;
+        return;
+    }
+    let mut until = u64::MAX;
+    if let Some(v) = l.flag(argv, "--until") {
+        match v.and_then(|i| argv.get(i).copied()).and_then(number) {
+            Some(n) => until = n,
+            None => {
+                let message = "`--until` takes a tick: a whole number, 0 or more".to_string();
+                report(o, p.json, Code::Usage, 0, message, forms(binary));
+                o.status = USAGE;
+                return;
+            }
+        }
+    }
+    let verify = l.flag(argv, "--verify").is_some();
+    let Some(source) = files.read(path) else {
+        let message = format!("can't read the replay `{}`", text(path));
+        let fix = "check the path: it is relative to the current directory".to_string();
+        report(o, p.json, Code::Unreadable, 0, message, fix);
+        o.status = ERROR;
+        return;
+    };
+    let mut r = match read_replay(&source) {
+        Ok(r) => r,
+        Err(d) => return fail(o, p.json, d, path),
+    };
+    if let Some(d) = check_schema(&r.meta) {
+        return fail(o, p.json, d, path);
+    }
+    let scene_path = r.meta.scene.path.clone();
+    let Some(scene_text) = files.read(&scene_path) else {
+        return unpinned(o, p.json, &scene_path);
+    };
+    if let Some(d) = check_file(&r.meta.scene, &scene_text) {
+        return fail(o, p.json, d, path);
+    }
+    for pin in r.meta.data.iter() {
+        let Some(bytes) = files.read(&pin.path) else {
+            return unpinned(o, p.json, &pin.path);
+        };
+        if let Some(d) = check_file(pin, &bytes) {
+            return fail(o, p.json, d, path);
+        }
+    }
+    let mut world = match load(&scene_path, &scene_text, files) {
+        Ok(w) => w,
+        Err(ds) => {
+            for d in ds {
+                emit(o, p.json, d);
+            }
+            o.status = ERROR;
+            return;
+        }
+    };
+    world.rng = Rng::from_seed(r.meta.seed);
+    let played = play(&mut r, game, &mut world, until, verify && !hash);
+    if !p.quiet {
+        result(o, p.json, &played, hash, verify);
+    }
+    if let Some((t, want, got)) = played.first_divergence {
+        let message =
+            format!("after tick {t} the state hash is {} and the replay's h line says {}", hex(got), hex(want));
+        let fix = "the game or its data changed since the replay was recorded: find the change, or record it again \
+                   and say why in the PR"
+            .to_string();
+        let mut file = Vec::new();
+        file.extend_from_slice(path);
+        emit(o, p.json, divergence(text(&file), message, fix));
+        o.status = ERROR;
+    }
+}
+
+/// RPL007, for a state hash that differs from the replay's.
+#[total]
+fn divergence(file: String, message: String, fix: String) -> Diagnostic {
+    Diagnostic { code: *b"RPL007", severity: Severity::Error, file, line: 0, col: 0, message, fix, edits: Vec::new() }
+}
+
+/// Reports `d`, a problem with the replay at `path`.
+fn fail(o: &mut Outcome, json: bool, mut d: Diagnostic, path: &[u8]) {
+    if d.file.is_empty() {
+        d.file = text(path);
+    }
+    emit(o, json, d);
+    o.status = ERROR;
+}
+
+/// Reports that the file at `path`, which the replay pins, can't be read.
+fn unpinned(o: &mut Outcome, json: bool, path: &[u8]) {
+    let message = format!("can't read `{}`, which the replay pins", text(path));
+    let fix = "pinned paths are inside the game directory: run from it, or give it with --root".to_string();
+    report(o, json, Code::Unreadable, 0, message, fix);
+    o.status = ERROR;
+}
+
+/// Writes what `played` found to `o.out`: one JSON object with `json`, else one `key value` line each.
+fn result(o: &mut Outcome, json: bool, played: &Played, hash: bool, verify: bool) {
+    let mut s = String::new();
+    if json {
+        s.push_str(&format!("{{\"ticks\":{},\"final_hash\":\"{}\"", played.ticks, hex(played.final_hash)));
+        if hash {
+            s.push_str(",\"hash_every_600\":[");
+            for (k, h) in played.every.iter().enumerate() {
+                s.push_str(if k == 0 { "\"" } else { ",\"" });
+                s.push_str(&hex(*h));
+                s.push('"');
+            }
+            s.push(']');
+        } else if verify {
+            s.push_str(&format!(",\"verified\":{}", played.checked));
+            if let Some((t, want, got)) = played.first_divergence {
+                s.push_str(&format!(
+                    ",\"first_divergence\":{{\"tick\":{t},\"expected\":\"{}\",\"actual\":\"{}\"}}",
+                    hex(want),
+                    hex(got)
+                ));
+            }
+        }
+        s.push_str("}\n");
+    } else {
+        s.push_str(&format!("ticks {}\n", played.ticks));
+        if hash {
+            for (k, h) in played.every.iter().enumerate() {
+                let t = (k as u64).saturating_add(1).saturating_mul(HASH_STRIDE);
+                s.push_str(&format!("hash {t} {}\n", hex(*h)));
+            }
+        }
+        s.push_str(&format!("final_hash {}\n", hex(played.final_hash)));
+        if verify && !hash {
+            s.push_str(&format!("verified {}\n", played.checked));
+            if let Some((t, want, got)) = played.first_divergence {
+                s.push_str(&format!("first_divergence {t} {} {}\n", hex(want), hex(got)));
+            }
+        }
+    }
+    o.out.extend_from_slice(s.as_bytes());
+}
+
+/// The file at `path`, from disk.
+#[unconfined]
+fn read_file(path: &[u8]) -> Option<Vec<u8>> {
+    let s = core::str::from_utf8(path).ok()?;
+    std::fs::read(s).ok()
+}
+
+/// `path` inside `root`.
+fn joined(root: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if root != b"." {
+        out.extend_from_slice(root);
+        if root.last() != Some(&b'/') {
+            out.push(b'/');
+        }
+    }
+    out.extend_from_slice(path);
+    out
+}
+
+/// Whether `list` holds `item`.
+fn listed(list: &Vec<Vec<u8>>, item: &[u8]) -> bool {
+    for x in list.iter() {
+        if x.as_slice() == item {
+            return true;
+        }
+    }
+    false
+}
+
+/// The files `replay play` and `replay hash` on `argv` read, read from disk: the replay at its path, and the scene,
+/// its prefabs and the data the replay pins at their paths inside the game directory. A file that can't be read is
+/// left out, for `replay` to report; any other command line reads nothing.
+#[unconfined]
+pub(crate) fn preload(argv: &[&[u8]]) -> FileMap {
+    let mut files = FileMap::new();
+    let Ok(p) = parse(argv) else {
+        return files;
+    };
+    if p.command != Some(Command::Replay) {
+        return files;
+    }
+    let l = line(argv, &p);
+    let (Some(sub), Some(path)) = (l.op(argv, 0), l.op(argv, 1)) else {
+        return files;
+    };
+    if sub != b"play" && sub != b"hash" {
+        return files;
+    }
+    let Some(source) = read_file(path) else {
+        return files;
+    };
+    files.insert(path, &source);
+    let Ok(r) = read_replay(&source) else {
+        return files;
+    };
+    let root: &[u8] = match p.root {
+        Some(i) => argv.get(i).copied().unwrap_or(b"."),
+        None => b".",
+    };
+    // The scene, then the prefabs that it and they name, each once.
+    let mut queue: Vec<Vec<u8>> = Vec::new();
+    queue.push(r.meta.scene.path.clone());
+    let mut k: usize = 0;
+    while k < queue.len() && k < FILES_MAX {
+        let at = queue[k].clone();
+        if let Some(t) = read_file(&joined(root, &at)) {
+            for q in prefabs(&at, &t) {
+                if !listed(&queue, &q) {
+                    queue.push(q);
+                }
+            }
+            files.insert(&at, &t);
+        }
+        k += 1;
+    }
+    for pin in r.meta.data.iter() {
+        if let Some(t) = read_file(&joined(root, &pin.path)) {
+            files.insert(&pin.path, &t);
+        }
+    }
+    files
+}
