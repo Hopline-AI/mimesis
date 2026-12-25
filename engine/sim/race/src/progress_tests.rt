@@ -1,0 +1,555 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Progress: the race clock, laps on a 1,885 m ring and a 4 km straight, the race order, wrong way and triggers.
+
+use crate::*;
+use components::{Bike, BikeMode, BikeTuning, RaceClock, RacePhase, RaceProgress, Rider, Trigger};
+use fixed::{Angle, Fx, Rng};
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+
+#[partial]
+fn track(text: &str) -> Track {
+    match parse(String::from(text).as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// A 1,885 m ring of four quarter circles, then `extra`. Its checkpoints are the starts of the last three quarters.
+#[partial]
+fn ring(extra: &str) -> Track {
+    let mut text = String::from("mimesis-track 1\ntrack \"Ring\"\nstart 0 0 0 heading 0\n");
+    for _ in 0..4 {
+        text.push_str("segment curve right radius 300 angle 90\n");
+    }
+    text.push_str("close auto\n");
+    text.push_str(extra);
+    track(&text)
+}
+
+/// A 4 km straight, its one checkpoint at 2 km.
+#[partial]
+fn straight() -> Track {
+    track("mimesis-track 1\ntrack \"Straight\"\nstart 0 0 0 heading 0\nsegment straight 2000\nsegment straight 2000\n")
+}
+
+/// A bike at `s` riding at 20 m/s.
+#[partial]
+fn bike(s: i64) -> Bike {
+    assert!(0 <= s && s <= 6000 * M);
+    let b = Bike {
+        s: Fx { raw: s as i32 },
+        prev_s: Fx { raw: s as i32 },
+        speed: Fx { raw: (20 * M) as i32 },
+        mode: BikeMode::Riding,
+        ..Bike::default()
+    };
+    assert!(b.in_range());
+    b
+}
+
+#[derive(Clone, Copy)]
+struct Race {
+    bikes: [Bike; MAX_RIDERS],
+    riders: [Rider; MAX_RIDERS],
+    race: [RaceProgress; MAX_RIDERS],
+    n: usize,
+}
+
+/// `n` riders on the line.
+#[partial]
+fn race(n: usize) -> Race {
+    let bikes = [bike(0); MAX_RIDERS];
+    Race { bikes, riders: [Rider::default(); MAX_RIDERS], race: [RaceProgress::default(); MAX_RIDERS], n }
+}
+
+/// Rider `k` moves `ds` along the track, then a tick of progress at race tick `tick`.
+#[partial]
+fn go(t: &Track, r: &mut Race, k: usize, ds: i64, tick: u32) {
+    assert!(k < MAX_RIDERS && -10 * M <= ds && ds <= 10 * M);
+    let b = r.bikes[k];
+    let len = t.length.raw as i64;
+    assert!(M <= len && len <= 6000 * M);
+    let s = b.s.raw as i64 + ds;
+    let s = if t.looped { s.rem_euclid(len) } else if s < 0 { 0 } else if s > len { len } else { s };
+    assert!(0 <= s && s <= len);
+    r.bikes[k] = Bike { prev_s: b.s, s: Fx { raw: s as i32 }, ..b };
+    progress(t, &mut r.bikes, &mut r.riders, &mut r.race, r.n, tick);
+}
+
+/// Rider `k` put at `s`, as a respawn would, without passing anything on the way.
+#[partial]
+fn put(r: &mut Race, k: usize, s: i64) {
+    assert!(k < MAX_RIDERS && 0 <= s && s <= 6000 * M);
+    r.bikes[k] = Bike { s: Fx { raw: s as i32 }, prev_s: Fx { raw: s as i32 }, ..r.bikes[k] };
+}
+
+/// The ring's checkpoint `k`, raw.
+#[partial]
+fn cp(t: &Track, k: usize) -> i64
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 393216000) }
+{
+    assert!(k < t.checkpoints.len());
+    let at = t.checkpoints[k].raw as i64;
+    assert!(0 <= at && at <= 6000 * M);
+    at
+}
+
+#[test]
+#[partial]
+fn the_clock_counts_down_180_ticks_then_starts_the_race_and_the_grid() {
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    bikes[1] = Bike { mode: BikeMode::Crashing, ..Bike::default() };
+    let mut c = RaceClock::default();
+    assert!(c.phase == RacePhase::Grid && bikes[0].mode == BikeMode::Grid);
+    c = race_clock(c, &mut bikes, 2);
+    assert!(c.phase == RacePhase::Countdown && c.ticks == 0);
+    for i in 1..180 {
+        c = race_clock(c, &mut bikes, 2);
+        assert!(c.phase == RacePhase::Countdown && c.ticks == i && bikes[0].mode == BikeMode::Grid);
+    }
+    c = race_clock(c, &mut bikes, 2);
+    assert!(c.phase == RacePhase::Racing && c.ticks == 1);
+    // The grid rides off; a bike not on it, and one past `n`, are left alone.
+    assert!(bikes[0].mode == BikeMode::Riding && bikes[1].mode == BikeMode::Crashing);
+    assert!(bikes[2].mode == BikeMode::Grid);
+    c = race_clock(c, &mut bikes, 2);
+    assert!(c.phase == RacePhase::Racing && c.ticks == 2);
+    // The race finishes once every rider has, and its clock stops.
+    bikes[0] = Bike { mode: BikeMode::Finished, ..bikes[0] };
+    c = race_clock(c, &mut bikes, 2);
+    assert!(c.phase == RacePhase::Racing && c.ticks == 3);
+    bikes[1] = Bike { mode: BikeMode::Finished, ..bikes[1] };
+    c = race_clock(c, &mut bikes, 2);
+    assert!(c.phase == RacePhase::Finished && c.ticks == 3);
+    c = race_clock(c, &mut bikes, 2);
+    assert!(c.phase == RacePhase::Finished && c.ticks == 3);
+}
+
+#[test]
+#[partial]
+fn a_lap_counts_at_the_line_after_every_checkpoint_with_its_time() {
+    let t = ring("laps 2\n");
+    assert!(t.checkpoints.len() == 3 && t.laps == 2);
+    let len = t.length.raw as i64;
+    assert!(1884 * M < len && len < 1886 * M);
+    let mut r = race(1);
+    // The first lap at 1 m a tick, from the line.
+    let mut tick: u32 = 0;
+    for _ in 0..2000 {
+        if r.race[0].lap == 0 {
+            assert!(tick < 100000);
+            tick += 1;
+            go(&t, &mut r, 0, M, tick);
+            let s = r.bikes[0].s.raw as i64;
+            if r.race[0].lap == 0 {
+                let passed = (if cp(&t, 0) <= s { 1 } else { 0 }) + (if cp(&t, 1) <= s { 1 } else { 0 })
+                    + (if cp(&t, 2) <= s { 1 } else { 0 });
+                assert!(r.race[0].next_cp == passed);
+            }
+        }
+    }
+    let first = (len + M - 1) / M;
+    let p = r.race[0];
+    assert!(tick as i64 == first && p.lap == 1 && p.next_cp == 0 && p.lap_start == tick);
+    assert!(p.last_lap == tick && p.best_lap == tick && p.finish_tick == 0 && r.bikes[0].mode == BikeMode::Riding);
+    // The second at 2 m a tick: the best lap, and the finish.
+    let past = r.bikes[0].s.raw as i64;
+    assert!(0 <= past && past < M);
+    let second = (len - past + 2 * M - 1) / (2 * M);
+    for _ in 0..1000 {
+        if r.race[0].lap == 1 {
+            assert!(tick < 100000);
+            tick += 1;
+            go(&t, &mut r, 0, 2 * M, tick);
+        }
+    }
+    let p = r.race[0];
+    assert!(tick as i64 == first + second && p.lap == 2 && p.last_lap as i64 == second && p.best_lap as i64 == second);
+    assert!(p.finish_tick == tick && r.bikes[0].mode == BikeMode::Finished);
+    // A finished rider's progress stays as it is.
+    for _ in 0..2000 {
+        assert!(tick < 100000);
+        tick += 1;
+        go(&t, &mut r, 0, 2 * M, tick);
+    }
+    let q = r.race[0];
+    assert!(q.lap == 2 && q.finish_tick == p.finish_tick && q.best_lap == p.best_lap && q.lap_start == p.lap_start);
+}
+
+#[test]
+#[partial]
+fn a_slower_lap_keeps_the_best_and_records_the_last() {
+    let t = ring("");
+    let mut r = race(1);
+    r.race[0] = RaceProgress { lap: 1, next_cp: 3, lap_start: 1000, best_lap: 900, last_lap: 900, ..r.race[0] };
+    let len = t.length.raw as i64;
+    put(&mut r, 0, len - M / 2);
+    go(&t, &mut r, 0, M, 1950);
+    let p = r.race[0];
+    assert!(p.lap == 2 && p.best_lap == 900 && p.last_lap == 950 && p.lap_start == 1950 && p.finish_tick == 0);
+}
+
+#[test]
+#[partial]
+fn cutting_a_checkpoint_does_not_count_a_lap() {
+    let t = ring("");
+    let len = t.length.raw as i64;
+    let mut r = race(1);
+    let mut tick: u32 = 0;
+    for _ in 0..600 {
+        if r.race[0].next_cp == 0 {
+            assert!(tick < 100000);
+            tick += 1;
+            go(&t, &mut r, 0, M, tick);
+        }
+    }
+    assert!(r.race[0].next_cp == 1);
+    // Past checkpoint 1 without crossing it, then round past the line.
+    put(&mut r, 0, cp(&t, 1) + 5 * M);
+    for _ in 0..1000 {
+        if r.bikes[0].s.raw as i64 > M {
+            assert!(tick < 100000);
+            tick += 1;
+            go(&t, &mut r, 0, M, tick);
+        }
+    }
+    assert!(r.bikes[0].s.raw as i64 <= M && r.race[0].lap == 0 && r.race[0].next_cp == 1);
+    // Cutting the last checkpoint doesn't count one either.
+    let mut r = race(1);
+    r.race[0] = RaceProgress { next_cp: 2, ..r.race[0] };
+    put(&mut r, 0, cp(&t, 2) + M);
+    for _ in 0..600 {
+        assert!(tick < 100000);
+        tick += 1;
+        go(&t, &mut r, 0, M, tick);
+    }
+    assert!(r.race[0].lap == 0 && r.race[0].next_cp == 2);
+    // Nor does the line from a grid behind it.
+    let mut r = race(1);
+    put(&mut r, 0, len - 5 * M);
+    for _ in 0..10 {
+        assert!(tick < 100000);
+        tick += 1;
+        go(&t, &mut r, 0, M, tick);
+    }
+    assert!(r.bikes[0].s.raw as i64 <= 5 * M && r.race[0].lap == 0 && r.race[0].next_cp == 0);
+}
+
+#[test]
+#[partial]
+fn reversing_past_a_checkpoint_does_not_count_it() {
+    let t = ring("");
+    let mut r = race(1);
+    put(&mut r, 0, cp(&t, 0) + 2 * M);
+    go(&t, &mut r, 0, -3 * M, 1);
+    assert!(r.race[0].next_cp == 0);
+    go(&t, &mut r, 0, 3 * M, 2);
+    assert!(r.race[0].next_cp == 1);
+    // Leaving from exactly on one doesn't pass it: `prev_s < checkpoint ≤ s`.
+    let mut q = race(1);
+    put(&mut q, 0, cp(&t, 0));
+    go(&t, &mut q, 0, 0, 1);
+    go(&t, &mut q, 0, M, 2);
+    assert!(q.race[0].next_cp == 0);
+    // Back over it and on again counts it once.
+    go(&t, &mut r, 0, -3 * M, 3);
+    go(&t, &mut r, 0, 3 * M, 4);
+    assert!(r.race[0].next_cp == 1);
+    // Backing over the line counts no lap, and leaves the next crossing to count.
+    let len = t.length.raw as i64;
+    r.race[0] = RaceProgress { next_cp: 3, ..r.race[0] };
+    put(&mut r, 0, 2 * M);
+    go(&t, &mut r, 0, -4 * M, 5);
+    assert!(r.bikes[0].s.raw as i64 == len - 2 * M && r.race[0].lap == 0 && r.race[0].next_cp == 3);
+    go(&t, &mut r, 0, 4 * M, 6);
+    assert!(r.race[0].lap == 1 && r.race[0].next_cp == 0);
+}
+
+#[test]
+#[partial]
+fn checkpoints_passed_in_one_tick_all_count_in_order() {
+    let t = ring("checkpoint at 500\ncheckpoint at 501\ncheckpoint at 1500\n");
+    assert!(t.checkpoints.len() == 3);
+    let mut r = race(1);
+    put(&mut r, 0, 499 * M + M / 2);
+    go(&t, &mut r, 0, 2 * M, 1);
+    assert!(r.race[0].next_cp == 2);
+}
+
+#[test]
+#[partial]
+fn laps_never_decrease() {
+    let t = ring("laps 9\n");
+    let mut rng = Rng::from_seed(7);
+    let mut r = race(1);
+    let mut last: u8 = 0;
+    let mut forward = 0;
+    let mut back = 0;
+    for tick in 1..30000 {
+        let ds = rng.range(Fx { raw: (-2 * M) as i32 }, Fx { raw: (4 * M) as i32 }).raw as i64;
+        assert!(-2 * M <= ds && ds <= 4 * M);
+        let before = r.race[0].next_cp;
+        go(&t, &mut r, 0, ds, tick);
+        let p = r.race[0];
+        assert!(p.lap >= last && p.next_cp <= 3);
+        if ds < 0 {
+            // Going back never counts a checkpoint.
+            assert!(p.next_cp == before);
+            assert!(back < 100000);
+            back += 1;
+        } else {
+            assert!(forward < 100000);
+            forward += 1;
+        }
+        last = p.lap;
+    }
+    assert!(last == 9 && r.bikes[0].mode == BikeMode::Finished && back > 5000 && forward > 5000);
+}
+
+#[test]
+#[partial]
+fn a_point_to_point_track_finishes_at_its_end_after_its_checkpoint() {
+    let t = straight();
+    assert!(!t.looped && t.checkpoints.len() == 1 && t.laps == 3);
+    let mut r = race(1);
+    put(&mut r, 0, 3999 * M);
+    go(&t, &mut r, 0, 2 * M, 100);
+    assert!(r.bikes[0].s.raw as i64 == 4000 * M && r.race[0].lap == 0 && r.bikes[0].mode == BikeMode::Riding);
+    let mut r = race(1);
+    put(&mut r, 0, 1999 * M);
+    go(&t, &mut r, 0, 2 * M, 100);
+    assert!(r.race[0].next_cp == 1);
+    put(&mut r, 0, 3999 * M);
+    go(&t, &mut r, 0, 2 * M, 101);
+    let p = r.race[0];
+    assert!(p.lap == 1 && p.finish_tick == 101 && p.last_lap == 101 && r.bikes[0].mode == BikeMode::Finished);
+}
+
+#[test]
+#[partial]
+fn riders_on_the_grid_or_crashing_count_as_they_should() {
+    let t = ring("");
+    let mut r = race(2);
+    r.bikes[0] = Bike { mode: BikeMode::Grid, ..r.bikes[0] };
+    r.bikes[1] = Bike { mode: BikeMode::Crashing, ..r.bikes[1] };
+    put(&mut r, 0, cp(&t, 0) - M);
+    put(&mut r, 1, cp(&t, 0) - M);
+    go(&t, &mut r, 0, 2 * M, 1);
+    go(&t, &mut r, 1, 2 * M, 1);
+    // A bike sliding in a crash passes checkpoints; one on the grid doesn't race yet.
+    assert!(r.race[0].next_cp == 0 && r.race[1].next_cp == 1);
+}
+
+/// Progress values and an `s` for each rider, the spec's key in order: finished first by finish tick, then lap, next
+/// checkpoint and `s`, furthest first, then entity index. Lower is ahead.
+#[partial]
+fn key(p: RaceProgress, s: Fx, id: u32) -> [i64; 6] {
+    if p.finish_tick > 0 {
+        [0, p.finish_tick as i64, 0, 0, 0, id as i64]
+    } else {
+        [1, 0, -(p.lap as i64), -(p.next_cp as i64), -(s.raw as i64), id as i64]
+    }
+}
+
+#[partial]
+fn less(a: [i64; 6], b: [i64; 6]) -> bool {
+    let mut out = false;
+    let mut decided = false;
+    for i in 0..6 {
+        if !decided && a[i] != b[i] {
+            out = a[i] < b[i];
+            decided = true;
+        }
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn the_race_order_puts_finishers_first_then_the_furthest_then_the_lower_index() {
+    let mut race = [RaceProgress::default(); MAX_RIDERS];
+    let mut bikes = [bike(0); MAX_RIDERS];
+    let ids: [u32; MAX_RIDERS] = [3, 7, 8, 9, 2, 4, 0, 0];
+    race[0] = RaceProgress { lap: 1, next_cp: 2, ..race[0] };
+    bikes[0] = bike(900 * M);
+    race[1] = RaceProgress { lap: 3, finish_tick: 5000, ..race[1] };
+    race[2] = RaceProgress { lap: 3, finish_tick: 4990, ..race[2] };
+    race[3] = RaceProgress { lap: 1, next_cp: 2, ..race[3] };
+    bikes[3] = bike(950 * M);
+    race[4] = RaceProgress { lap: 2, ..race[4] };
+    bikes[4] = bike(10 * M);
+    race[5] = RaceProgress { lap: 1, next_cp: 2, ..race[5] };
+    bikes[5] = bike(950 * M);
+    let order = ranking(&race, &bikes, &ids, 6);
+    assert!(order[0] == 2 && order[1] == 1 && order[2] == 4 && order[3] == 5 && order[4] == 3 && order[5] == 0);
+}
+
+#[test]
+#[partial]
+fn the_race_order_is_a_permutation_sorted_by_the_key() {
+    let mut rng = Rng::from_seed(11);
+    for _ in 0..500 {
+        let n = 1 + rng.below(8) as usize;
+        let shift = rng.below(8) as usize;
+        let mut race = [RaceProgress::default(); MAX_RIDERS];
+        let mut bikes = [bike(0); MAX_RIDERS];
+        let mut ids = [0u32; MAX_RIDERS];
+        for k in 0..n {
+            let finish = if rng.chance(Fx { raw: 19661 }) { 1 + rng.below(3) } else { 0 };
+            race[k] = RaceProgress {
+                lap: rng.below(3) as u8,
+                next_cp: rng.below(3) as u16,
+                finish_tick: finish,
+                ..RaceProgress::default()
+            };
+            bikes[k] = bike(rng.below(3) as i64 * M);
+            ids[k] = ((k + shift) % 8 * 3) as u32;
+        }
+        let order = ranking(&race, &bikes, &ids, n);
+        let mut seen = [false; MAX_RIDERS];
+        for i in 0..n {
+            let k = order[i] as usize;
+            assert!(k < n && !seen[k]);
+            seen[k] = true;
+        }
+        for i in 1..n {
+            let (a, b) = (order[i - 1] as usize, order[i] as usize);
+            assert!(a < n && b < n);
+            assert!(less(key(race[a], bikes[a].s, ids[a]), key(race[b], bikes[b].s, ids[b])));
+        }
+    }
+}
+
+/// One tick of wrong-way counting for a fresh rider facing `heading` at `speed` in `mode`.
+#[partial]
+fn counted(heading: u16, speed: i64, mode: BikeMode) -> u16 {
+    let t = straight();
+    let mut r = race(1);
+    assert!(0 <= speed && speed <= 80 * M);
+    r.bikes[0] = Bike { heading: Angle { bam: heading }, speed: Fx { raw: speed as i32 }, mode, ..bike(1000 * M) };
+    go(&t, &mut r, 0, 0, 1);
+    r.race[0].wrong_way
+}
+
+#[test]
+#[partial]
+fn facing_back_for_120_ticks_respawns_the_rider_facing_forward() {
+    let t = straight();
+    let mut r = race(1);
+    r.bikes[0] = Bike {
+        heading: Angle { bam: 32768 },
+        course: Angle { bam: 32768 },
+        speed: Fx { raw: (6 * M) as i32 },
+        d: Fx { raw: (3 * M) as i32 },
+        lean: Fx { raw: (M / 2) as i32 },
+        ..bike(1000 * M)
+    };
+    r.riders[0] = Rider { balance: 40, slick: 12, ..r.riders[0] };
+    for i in 1..120 {
+        go(&t, &mut r, 0, 0, i);
+        assert!(r.race[0].wrong_way == i as u16 && r.bikes[0].mode == BikeMode::Riding);
+    }
+    go(&t, &mut r, 0, 0, 120);
+    let (b, rider) = (r.bikes[0], r.riders[0]);
+    assert!(b.mode == BikeMode::Respawning && b.heading.bam == 0 && b.course.bam == 0 && b.speed.raw == 0);
+    assert!(b.lean.raw == 0 && b.s.raw as i64 == 1000 * M && b.d.raw as i64 == 3 * M && r.race[0].wrong_way == 0);
+    assert!(rider.invuln == 60 && rider.balance == 100 && rider.slick == 0);
+    // Past 120° either way, faster than 5 m/s, ridden.
+    assert!(counted(21845, 6 * M, BikeMode::Riding) == 0 && counted(21846, 6 * M, BikeMode::Riding) == 1);
+    assert!(counted(43691, 6 * M, BikeMode::Riding) == 0 && counted(43690, 6 * M, BikeMode::Riding) == 1);
+    assert!(counted(32768, 5 * M, BikeMode::Riding) == 0 && counted(32768, 5 * M + 1, BikeMode::Riding) == 1);
+    assert!(counted(32768, 6 * M, BikeMode::Wobble) == 1 && counted(32768, 6 * M, BikeMode::Crashing) == 0);
+    assert!(counted(32768, 6 * M, BikeMode::Respawning) == 0);
+    // Turning round, or slowing down, starts the count again.
+    let mut r = race(1);
+    r.bikes[0] = Bike { heading: Angle { bam: 32768 }, speed: Fx { raw: (6 * M) as i32 }, ..bike(1000 * M) };
+    for i in 1..100 {
+        go(&t, &mut r, 0, 0, i);
+    }
+    r.bikes[0] = Bike { speed: Fx { raw: (4 * M) as i32 }, ..r.bikes[0] };
+    go(&t, &mut r, 0, 0, 100);
+    assert!(r.race[0].wrong_way == 0);
+}
+
+/// A tick of triggers for rider 0 moving from `from` to `to` at `d` and `speed` in `mode`, with `v_max`.
+#[derive(Clone, Copy)]
+struct Entered {
+    trigger: Option<Trigger>,
+    bike: Bike,
+    rider: Rider,
+}
+
+#[partial]
+fn enter(t: &Track, from: i64, to: i64, d: i64, speed: i64, mode: BikeMode, v_max: i64) -> Entered {
+    assert!(0 <= from && from <= 6000 * M && -12 * M <= d && d <= 12 * M && 0 <= speed && speed <= 80 * M);
+    let mut r = race(1);
+    r.bikes[0] = Bike {
+        prev_s: Fx { raw: from as i32 },
+        d: Fx { raw: d as i32 },
+        speed: Fx { raw: speed as i32 },
+        mode,
+        ..bike(to)
+    };
+    assert!(20 * M <= v_max && v_max <= 80 * M);
+    let tuning = BikeTuning { v_max: Fx { raw: v_max as i32 }, ..BikeTuning::default() };
+    let entered = triggers(t, &mut r.bikes, &mut r.riders, 1, &tuning);
+    Entered { trigger: entered[0], bike: r.bikes[0], rider: r.riders[0] }
+}
+
+#[test]
+#[partial]
+fn a_boost_adds_4_m_s_on_entry_up_to_v_max() {
+    let t = ring("trigger boost from 300 to 320\n");
+    let e = enter(&t, 299 * M + M / 2, 300 * M + M / 2, 0, 20 * M, BikeMode::Riding, 62 * M);
+    assert!(e.trigger == Some(Trigger::Boost) && e.bike.speed.raw as i64 == 24 * M);
+    assert!(enter(&t, 299 * M, 300 * M, 0, 60 * M, BikeMode::Riding, 62 * M).bike.speed.raw as i64 == 62 * M);
+    assert!(enter(&t, 299 * M, 300 * M, 0, 28 * M, BikeMode::Wheelie, 30 * M).bike.speed.raw as i64 == 30 * M);
+    // Inside it, going back over its start, or not riding, nothing.
+    let e = enter(&t, 300 * M + M / 2, 301 * M + M / 2, 0, 20 * M, BikeMode::Riding, 62 * M);
+    assert!(e.trigger == None && e.bike.speed.raw as i64 == 20 * M);
+    assert!(enter(&t, 300 * M + M / 2, 299 * M + M / 2, 0, 20 * M, BikeMode::Riding, 62 * M).trigger == None);
+    let e = enter(&t, 299 * M, 300 * M, 0, 20 * M, BikeMode::Crashing, 62 * M);
+    assert!(e.trigger == None && e.bike.speed.raw as i64 == 20 * M);
+}
+
+#[test]
+#[partial]
+fn a_slick_inside_its_band_halves_grip_for_30_ticks() {
+    let t = ring("trigger slick from 700 to 720 d -2..2\ntrigger boost from 700 to 720\n");
+    // The first trigger in the list is the one entered.
+    let e = enter(&t, 699 * M, 700 * M, 2 * M, 20 * M, BikeMode::Riding, 62 * M);
+    assert!(e.trigger == Some(Trigger::Slick) && e.rider.slick == 30 && e.bike.speed.raw as i64 == 20 * M);
+    let e = enter(&t, 699 * M, 700 * M, 2 * M + 1, 20 * M, BikeMode::Riding, 62 * M);
+    assert!(e.trigger == Some(Trigger::Boost) && e.rider.slick == 0);
+    // It wears off a tick at a time.
+    let mut r = race(1);
+    r.riders[0] = Rider { slick: 30, ..r.riders[0] };
+    let tuning = BikeTuning::default();
+    for i in 1..31 {
+        let entered = triggers(&t, &mut r.bikes, &mut r.riders, 1, &tuning);
+        assert!(entered[0] == None && r.riders[0].slick as i32 == 30 - i);
+    }
+    triggers(&t, &mut r.bikes, &mut r.riders, 1, &tuning);
+    assert!(r.riders[0].slick == 0);
+}
+
+#[test]
+#[partial]
+fn every_rider_entering_a_trigger_gets_its_event() {
+    let t = ring("trigger boost from 300 to 320\n");
+    let mut r = race(3);
+    r.bikes[0] = Bike { prev_s: Fx { raw: (299 * M) as i32 }, ..bike(300 * M) };
+    r.bikes[2] = Bike { prev_s: Fx { raw: (299 * M) as i32 }, ..bike(300 * M) };
+    r.bikes[3] = Bike { prev_s: Fx { raw: (299 * M) as i32 }, ..bike(300 * M) };
+    let entered = triggers(&t, &mut r.bikes, &mut r.riders, 3, &BikeTuning::default());
+    assert!(entered[0] == Some(Trigger::Boost) && entered[1] == None && entered[2] == Some(Trigger::Boost));
+    assert!(entered[3] == None && r.bikes[3].speed.raw as i64 == 20 * M);
+}

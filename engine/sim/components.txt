@@ -52,6 +52,7 @@ component Controls 21 cap=8
   brake    fx range=0..1
   steer    fx range=-1..1
   attack   enum:Attack
+# slick: ticks left at half grip after a slick trigger.
 component Rider 22 cap=8
   balance     u8  range=0..100 default=100
   strike_t    u8  range=0..12
@@ -59,6 +60,7 @@ component Rider 22 cap=8
   strike_kind enum:Kind
   cooldown    u8  range=0..30
   invuln      u16 range=0..60
+  slick       u8  range=0..30
 # dir is +1 with the race and -1 oncoming; kind is 0 sedan, 1 van, 2 truck.
 component Car 23 cap=48
   s           fx range=0..6000

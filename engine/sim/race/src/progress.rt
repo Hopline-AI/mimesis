@@ -1,0 +1,234 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Progress (0006 "Progress"): the race clock, checkpoints and laps, the race order, wrong way and triggers. Times
+//! are race ticks: the race clock's `ticks` while racing, 1 on the first tick riders move.
+
+use crate::contact::{clamp, ridden};
+use crate::crash::respawned;
+use crate::order::MAX_RIDERS;
+use components::{Bike, BikeMode, BikeTuning, RaceClock, RacePhase, RaceProgress, Rider, Trigger};
+use fixed::Fx;
+use track::{Track, TriggerKind};
+
+const M: i64 = 65536;
+const COUNTDOWN: u32 = 180;
+/// Facing back: `|heading| > 120°`, a heading between 21,845 and 43,691 BAM.
+const BACK_FROM: u16 = 21845;
+const BACK_TO: u16 = 43691;
+const WRONG_SPEED: i64 = 5 * M;
+const WRONG_TICKS: u16 = 120;
+const BOOST: i64 = 4 * M;
+const SLICK_TICKS: u8 = 30;
+/// Race ticks stop counting here, about two years in.
+const TICKS_MAX: u32 = 4000000000;
+
+/// Whether `mode` is `Grid`.
+#[total]
+fn on_grid(mode: BikeMode) -> bool {
+    match mode {
+        BikeMode::Grid => true,
+        _ => false,
+    }
+}
+
+/// Whether `mode` is `Finished`.
+#[total]
+fn finished(mode: BikeMode) -> bool {
+    match mode {
+        BikeMode::Finished => true,
+        _ => false,
+    }
+}
+
+/// One tick of the race clock. The grid starts the countdown; after 180 ticks of it the race starts, and so do the
+/// bikes on the grid; the race is finished once every rider is.
+#[total]
+pub fn race_clock(clock: RaceClock, bikes: &mut [Bike; MAX_RIDERS], n: usize) -> RaceClock {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    let ticks = if clock.ticks < TICKS_MAX { clock.ticks + 1 } else { TICKS_MAX };
+    match clock.phase {
+        RacePhase::Grid => RaceClock { phase: RacePhase::Countdown, ticks: 0 },
+        RacePhase::Countdown => {
+            if ticks < COUNTDOWN {
+                RaceClock { ticks, ..clock }
+            } else {
+                for k in 0..n {
+                    if on_grid(bikes[k].mode) {
+                        bikes[k] = Bike { mode: BikeMode::Riding, timer: 0, ..bikes[k] };
+                    }
+                }
+                RaceClock { phase: RacePhase::Racing, ticks: 1 }
+            }
+        }
+        RacePhase::Racing => {
+            let mut done = n > 0;
+            for k in 0..n {
+                if !finished(bikes[k].mode) {
+                    done = false;
+                }
+            }
+            if done { RaceClock { phase: RacePhase::Finished, ..clock } } else { RaceClock { ticks, ..clock } }
+        }
+        RacePhase::Finished => clock,
+    }
+}
+
+/// Whether moving from `prev` to `s` passes `at` forwards: `prev < at ≤ s`, the short way round on a loop.
+#[total]
+fn crossed(track: &Track, prev: Fx, s: Fx, at: Fx) -> bool {
+    let to = track.wrap_delta(prev, at).raw;
+    0 < to && to <= track.wrap_delta(prev, s).raw
+}
+
+/// One tick of progress at race tick `tick`, for every rider off the grid and not yet finished: the checkpoints
+/// passed, in order; a lap when the line is crossed after all of them, with its time; and the finish after the
+/// track's laps, or at the end of a point-to-point track. A ridden bike facing back faster than 5 m/s for 120 ticks
+/// respawns where it is, facing forward.
+#[total]
+pub fn progress(
+    track: &Track,
+    bikes: &mut [Bike; MAX_RIDERS],
+    riders: &mut [Rider; MAX_RIDERS],
+    race: &mut [RaceProgress; MAX_RIDERS],
+    n: usize,
+    tick: u32,
+) {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    // A point-to-point track is one lap from the start to its end.
+    let (line, laps) = if track.looped { (Fx { raw: 0 }, track.laps) } else { (track.length, 1) };
+    let total = track.checkpoints.len();
+    for k in 0..n {
+        let (b, p) = (bikes[k], race[k]);
+        if !(on_grid(b.mode) || finished(b.mode)) {
+            let mut next = p.next_cp;
+            for c in 0..total {
+                if c == next as usize && c < 65535 && crossed(track, b.prev_s, b.s, track.checkpoints[c]) {
+                    next = c as u16 + 1;
+                }
+            }
+            let mut p = RaceProgress { next_cp: next, ..p };
+            let mut b = b;
+            if next as usize >= total && crossed(track, b.prev_s, b.s, line) {
+                let time = if tick > p.lap_start { tick - p.lap_start } else { 0 };
+                let best = if p.best_lap == 0 || time < p.best_lap { time } else { p.best_lap };
+                let lap = if p.lap < 255 { p.lap + 1 } else { 255 };
+                p = RaceProgress { lap, next_cp: 0, lap_start: tick, best_lap: best, last_lap: time, ..p };
+                if lap >= laps {
+                    p = RaceProgress { finish_tick: tick, ..p };
+                    b = Bike { mode: BikeMode::Finished, timer: 0, ..b };
+                }
+            }
+            let back = ridden(b.mode) && BACK_FROM < b.heading.bam && b.heading.bam < BACK_TO;
+            let wrong = if back && b.speed.raw as i64 > WRONG_SPEED && p.wrong_way < WRONG_TICKS {
+                p.wrong_way + 1
+            } else {
+                0
+            };
+            if wrong >= WRONG_TICKS {
+                let (b2, r) = respawned(b, riders[k], b.d.raw as i64);
+                b = b2;
+                riders[k] = r;
+            }
+            bikes[k] = b;
+            race[k] = RaceProgress { wrong_way: if wrong >= WRONG_TICKS { 0 } else { wrong }, ..p };
+        } else {
+            race[k] = RaceProgress { wrong_way: 0, ..p };
+        }
+    }
+}
+
+/// Whether rider `a` is ahead of rider `b`: finished first, by finish tick; then by lap, next checkpoint and `s`,
+/// furthest first; then by entity index.
+#[total]
+fn ahead(pa: RaceProgress, sa: Fx, ia: u32, pb: RaceProgress, sb: Fx, ib: u32) -> bool {
+    let (fa, fb) = (pa.finish_tick > 0, pb.finish_tick > 0);
+    if fa != fb {
+        fa
+    } else if fa && pa.finish_tick != pb.finish_tick {
+        pa.finish_tick < pb.finish_tick
+    } else if !fa && pa.lap != pb.lap {
+        pa.lap > pb.lap
+    } else if !fa && pa.next_cp != pb.next_cp {
+        pa.next_cp > pb.next_cp
+    } else if !fa && sa.raw != sb.raw {
+        sa.raw > sb.raw
+    } else {
+        ia < ib
+    }
+}
+
+/// The race order: `result[i]` is the rider in place `i + 1`, a permutation of `0..n`.
+#[total]
+pub fn ranking(
+    race: &[RaceProgress; MAX_RIDERS],
+    bikes: &[Bike; MAX_RIDERS],
+    ids: &[u32; MAX_RIDERS],
+    n: usize,
+) -> [u8; MAX_RIDERS] {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    let mut order = [0u8; MAX_RIDERS];
+    for k in 0..n {
+        order[k] = k as u8;
+    }
+    for i in 1..n {
+        // Move entry `i` back past every rider it is ahead of.
+        for step in 0..i {
+            let j = i - step;
+            let (here, back) = (order[j] as usize, order[j - 1] as usize);
+            if here >= MAX_RIDERS
+                || back >= MAX_RIDERS
+                || !ahead(race[here], bikes[here].s, ids[here], race[back], bikes[back].s, ids[back])
+            {
+                break;
+            }
+            order[j] = back as u8;
+            order[j - 1] = here as u8;
+        }
+    }
+    order
+}
+
+/// One tick of triggers. Slicks wear off a tick at a time; then a ridden bike passing a trigger's start, inside its
+/// `d` range if it has one, enters it: a boost adds 4 m/s up to `v_max`, and a slick halves grip for 30 ticks. Returns
+/// the trigger each rider entered, the first in the track's list, for its `TriggerEnter` event.
+#[total]
+pub fn triggers(
+    track: &Track,
+    bikes: &mut [Bike; MAX_RIDERS],
+    riders: &mut [Rider; MAX_RIDERS],
+    n: usize,
+    tuning: &BikeTuning,
+) -> [Option<Trigger>; MAX_RIDERS] {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    let v_max = clamp(tuning.v_max.raw as i64, 0, 80 * M);
+    let mut entered: [Option<Trigger>; MAX_RIDERS] = [None; MAX_RIDERS];
+    for k in 0..n {
+        let r = riders[k];
+        riders[k] = Rider { slick: if r.slick > 0 { r.slick - 1 } else { 0 }, ..r };
+        let b = bikes[k];
+        if ridden(b.mode) {
+            for t in track.triggers.iter() {
+                let inside = match t.d {
+                    Some((lo, hi)) => lo.raw <= b.d.raw && b.d.raw <= hi.raw,
+                    None => true,
+                };
+                if entered[k].is_none() && inside && crossed(track, b.prev_s, b.s, t.span.from) {
+                    entered[k] = Some(match t.kind {
+                        TriggerKind::Boost => Trigger::Boost,
+                        TriggerKind::Slick => Trigger::Slick,
+                    });
+                }
+            }
+            match entered[k] {
+                Some(Trigger::Boost) => {
+                    let speed = clamp(clamp(b.speed.raw as i64, 0, 80 * M) + BOOST, 0, v_max);
+                    bikes[k] = Bike { speed: Fx { raw: speed as i32 }, ..b };
+                }
+                Some(Trigger::Slick) => riders[k] = Rider { slick: SLICK_TICKS, ..riders[k] },
+                None => {}
+            }
+        }
+    }
+    entered
+}
