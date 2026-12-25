@@ -3,13 +3,21 @@
 
 //! `mcp`: the MCP server on standard input and output (specs/0010-agent-interface.md, "MCP server").
 
+use crate::GameInfo;
+use app::Game;
+
 /// What `initialize` reports as `serverInfo.version`.
 pub const VERSION: &str = "0.1.0";
 
-/// Serves until standard input ends: true then, false if a stream fails.
+/// Serves `game` until standard input ends: true then, false if a stream fails. The game's input map, if it has one,
+/// is read once, here, and names the actions that `sim_step` takes.
 #[partial]
 #[unconfined]
-pub fn serve() -> bool {
+pub fn serve<G: Game>(game: &mut G, info: &GameInfo) -> bool {
     let mut server = mcp::Server::new(VERSION);
-    mcp::serve_stdio(&mut server)
+    if !info.input_map.is_empty() {
+        server.input.path = info.input_map.as_bytes().to_vec();
+        server.input.text = std::fs::read(info.input_map).ok();
+    }
+    mcp::serve_stdio(&mut server, game)
 }

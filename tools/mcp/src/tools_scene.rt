@@ -10,7 +10,7 @@
 //! gives every field of every component, those that scene files can't hold included.
 
 use crate::server::{bad_arguments, only, Tool};
-use app::state_hash;
+use app::{state_hash, InputMapper, Recorder};
 use components::default_line;
 use diag::{Diagnostic, Severity};
 use ecs::Entity;
@@ -29,6 +29,10 @@ pub struct Project {
     pub world: World,
     pub tree: Hierarchy,
     pub path: Vec<u8>,
+    /// The input mapper that the sim tools carry from tick to tick, once they have stepped the world.
+    pub mapper: Option<InputMapper>,
+    /// The replay that `replay_record` is recording, and its ticks so far.
+    pub recording: Option<(Recorder, u64)>,
 }
 
 /// What a tool gives back: its result, or the diagnostics of its failure.
@@ -136,39 +140,39 @@ pub const ENTITY_REMOVE: Tool = Tool {
     output: "{\"type\":\"object\",\"properties\":{\"removed\":{\"type\":\"boolean\"}},\"required\":[\"removed\"]}",
 };
 
-fn one(d: Diagnostic) -> Vec<Diagnostic> {
+pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
     let mut v = Vec::new();
     v.push(d);
     v
 }
 
-fn refuse(message: String) -> Vec<Diagnostic> {
+pub(crate) fn refuse(message: String) -> Vec<Diagnostic> {
     one(bad_arguments(message))
 }
 
 /// MCP001 with its own fix.
-fn refuse_with(message: &str, fix: &str) -> Vec<Diagnostic> {
+pub(crate) fn refuse_with(message: &str, fix: &str) -> Vec<Diagnostic> {
     let mut d = bad_arguments(String::from(message));
     d.fix = String::from(fix);
     one(d)
 }
 
 /// A tool's string argument.
-fn text<'a>(args: &'a Json, name: &str) -> Result<&'a str, Vec<Diagnostic>> {
+pub(crate) fn text<'a>(args: &'a Json, name: &str) -> Result<&'a str, Vec<Diagnostic>> {
     match get_str(args, "arguments", name) {
         Ok(s) => Ok(s),
         Err(e) => Err(refuse(e.message())),
     }
 }
 
-fn object<'a>(args: &'a Json, name: &str) -> Result<&'a Json, Vec<Diagnostic>> {
+pub(crate) fn object<'a>(args: &'a Json, name: &str) -> Result<&'a Json, Vec<Diagnostic>> {
     match get_object(args, "arguments", name) {
         Ok(o) => Ok(o),
         Err(e) => Err(refuse(e.message())),
     }
 }
 
-fn array<'a>(args: &'a Json, name: &str) -> Result<&'a [Json], Vec<Diagnostic>> {
+pub(crate) fn array<'a>(args: &'a Json, name: &str) -> Result<&'a [Json], Vec<Diagnostic>> {
     match get_array(args, "arguments", name) {
         Ok(a) => Ok(a),
         Err(e) => Err(refuse(e.message())),
@@ -176,7 +180,7 @@ fn array<'a>(args: &'a Json, name: &str) -> Result<&'a [Json], Vec<Diagnostic>> 
 }
 
 /// The arguments' names are all in `names`.
-fn known(args: &Json, names: &[&str]) -> Result<(), Vec<Diagnostic>> {
+pub(crate) fn known(args: &Json, names: &[&str]) -> Result<(), Vec<Diagnostic>> {
     match only(args, names) {
         Ok(()) => Ok(()),
         Err(d) => Err(one(d)),
@@ -184,7 +188,7 @@ fn known(args: &Json, names: &[&str]) -> Result<(), Vec<Diagnostic>> {
 }
 
 /// The project, or MCP001 before there is one.
-fn held(p: &mut Option<Project>) -> Result<&mut Project, Vec<Diagnostic>> {
+pub(crate) fn held(p: &mut Option<Project>) -> Result<&mut Project, Vec<Diagnostic>> {
     match p {
         Some(project) => Ok(project),
         None => Err(refuse_with("there is no scene yet", "call scene_create or scene_load first")),
@@ -220,7 +224,7 @@ pub fn inside(path: &str) -> bool {
 }
 
 /// A path argument, checked to be inside the game directory.
-fn path_arg<'a>(args: &'a Json, name: &str) -> Result<&'a str, Vec<Diagnostic>> {
+pub(crate) fn path_arg<'a>(args: &'a Json, name: &str) -> Result<&'a str, Vec<Diagnostic>> {
     let path = text(args, name)?;
     if !inside(path) {
         return Err(refuse(format!("arguments.{name}: \"{path}\" is not a relative path inside the game directory")));
@@ -276,7 +280,7 @@ fn parse_entity(s: &str) -> Option<Entity> {
 }
 
 /// The entity that `s` names, alive in `w`: MCP001 if `s` is not `index:generation`, ECS005 if it is not alive.
-fn entity_arg(w: &World, s: &str) -> Result<Entity, Vec<Diagnostic>> {
+pub(crate) fn entity_arg(w: &World, s: &str) -> Result<Entity, Vec<Diagnostic>> {
     let Some(e) = parse_entity(s) else {
         return Err(refuse(format!("arguments.entity: wanted index:generation, such as 3:0, found \"{s}\"")));
     };
@@ -310,7 +314,7 @@ fn word(s: &str) -> bool {
 }
 
 /// A JSON number as scene text writes it: its own digits, which may have no exponent.
-fn number<'a>(v: &'a Json) -> Option<&'a str> {
+pub(crate) fn number<'a>(v: &'a Json) -> Option<&'a str> {
     match v {
         Json::Number(n) if !n.as_str().contains('e') && !n.as_str().contains('E') => Some(n.as_str()),
         _ => None,
@@ -500,13 +504,13 @@ fn summary(p: &Project) -> Json {
 }
 
 /// A project from scene text, with its hierarchy.
-fn open<F: Files>(path: &str, scene: &[u8], files: &F) -> Result<Project, Vec<Diagnostic>> {
+pub(crate) fn open<F: Files>(path: &str, scene: &[u8], files: &F) -> Result<Project, Vec<Diagnostic>> {
     let mut world = load(path.as_bytes(), scene, files)?;
     let Ok(mut tree) = Hierarchy::with_capacity(world.entities.capacity()) else {
         return Err(refuse(String::from("the scene's entity capacity is too large to hold")));
     };
     propagate(&mut tree, &world.transform, &world.parent, &mut world.global_transform);
-    Ok(Project { world, tree, path: path.as_bytes().to_vec() })
+    Ok(Project { world, tree, path: path.as_bytes().to_vec(), mapper: None, recording: None })
 }
 
 pub fn scene_create(p: &mut Option<Project>, args: &Json) -> Outcome {

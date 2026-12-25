@@ -18,7 +18,7 @@ struct Called {
 fn tool(s: &mut Server, files: &FileMap, name: &str, args: &str) -> Called {
     let head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":";
     let line = format!("{head}{{\"name\":\"{name}\",\"arguments\":{args}}}}}");
-    let a = s.answer(line.as_bytes(), files);
+    let a = s.answer(line.as_bytes(), files, &mut Idle {});
     let Some(bytes) = a.line else {
         panic!();
     };

@@ -1,0 +1,421 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use app::{file_hash, Actions, Game};
+use components::{Attack, Controls, Trigger, TriggerEnter, SCHEMA_HASH};
+use ecs::{Entity, Frame, SparseSet};
+use fixed::Fx;
+use json::{get_array, get_bool, get_object, get_str, get_u64, Json};
+use scene::FileMap;
+use std::string::String;
+use std::vec::Vec;
+use world::{Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+/// A game for the tests: it copies the player's actions into entity 0:0's `Controls`, adds a 64th of its steer to
+/// its `Transform`'s x each tick and counts the ticks with an action pressed in its `RaceProgress.next_cp`, so the
+/// state keeps every tick's input, counts the ticks in `RaceProgress.lap_start`, and sends a `TriggerEnter` in tick
+/// 29.
+#[derive(Drop)]
+struct Pilot {}
+
+/// Sets `e`'s value in `set` to `v` if `v` is in range, keeping the `World`'s invariant, as sim_race's `put` does.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        world::stored::remove(set, e);
+        let _ = set.insert(e, v);
+    }
+}
+
+impl Game for Pilot {
+    fn step(&mut self, w: &mut World, input: &Actions, f: &Frame) {
+        let e = Entity { index: 0, generation: 0 };
+        if w.controls.get(e).is_some() {
+            let attack = if input.pressed != 0 { Attack::Auto } else { Attack::None };
+            let c = Controls { throttle: input.throttle, brake: input.brake, steer: input.steer, attack };
+            put(&mut w.controls, e, c);
+        }
+        if let Some(t) = w.transform.get(e) {
+            let mut t = *t;
+            t.pos.x = Fx { raw: t.pos.x.raw.saturating_add(input.steer.raw / 64) };
+            put(&mut w.transform, e, t);
+        }
+        if let Some(r) = w.race_progress.get(e) {
+            let mut r = *r;
+            r.lap_start = if f.tick > 4294967295 { 4294967295 } else { f.tick as u32 };
+            if input.pressed != 0 {
+                r.next_cp = r.next_cp.saturating_add(1);
+            }
+            put(&mut w.race_progress, e, r);
+        }
+        if f.tick == 29 {
+            let _ = w.ev_trigger_enter.send(TriggerEnter { rider: e, trigger: Trigger::Boost });
+        }
+        w.ev_hit.swap();
+        w.ev_trigger_enter.swap();
+    }
+}
+
+const SCENE: &str = "mimesis-scene 1\ncapacity entities 8\nentity pilot\n  Transform pos=(0,0,0)\n  Controls\n  \
+                     RaceProgress\n";
+const MAP: &str = "mimesis-input 1\naction throttle hold Up\naction attack tap Space\naction dodge double_tap Left \
+                   within 12\n";
+
+/// What a call gives: its structured content, whether it failed, and the file it has written.
+#[derive(Drop)]
+struct Called {
+    out: Json,
+    failed: bool,
+    write: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+fn call(s: &mut Server, files: &FileMap, name: &str, args: &str) -> Called {
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":";
+    let line = format!("{head}{{\"name\":\"{name}\",\"arguments\":{args}}}}}");
+    let a = s.answer(line.as_bytes(), files, &mut Pilot {});
+    let Some(bytes) = a.line else {
+        panic!();
+    };
+    let Some(reply) = json::read(&bytes) else {
+        panic!();
+    };
+    let Ok(result) = get_object(&reply, "", "result") else {
+        panic!();
+    };
+    let (Ok(out), Ok(failed)) = (get_object(result, "", "structuredContent"), get_bool(result, "", "isError")) else {
+        panic!();
+    };
+    Called { out: out.clone(), failed, write: a.write }
+}
+
+fn ok(s: &mut Server, files: &FileMap, name: &str, args: &str) -> Json {
+    let c = call(s, files, name, args);
+    assert!(!c.failed);
+    c.out
+}
+
+/// The code of the first diagnostic of a call that must fail.
+fn refused(s: &mut Server, files: &FileMap, name: &str, args: &str) -> String {
+    let c = call(s, files, name, args);
+    assert!(c.failed);
+    let Ok(ds) = get_array(&c.out, "", "diagnostics") else {
+        panic!();
+    };
+    let Some(d) = ds.first() else {
+        panic!();
+    };
+    let Ok(code) = get_str(d, "", "code") else {
+        panic!();
+    };
+    String::from(code)
+}
+
+fn text(j: &Json, name: &str) -> String {
+    let Ok(s) = get_str(j, "", name) else {
+        panic!();
+    };
+    String::from(s)
+}
+
+fn count(j: &Json, name: &str) -> u64 {
+    let Ok(n) = get_u64(j, "", name) else {
+        panic!();
+    };
+    n
+}
+
+/// The files of the tests: the scene, and the input map.
+fn files() -> FileMap {
+    let mut f = FileMap::new();
+    f.insert(b"scenes/pilot.scene", SCENE.as_bytes());
+    f.insert(b"input.actions", MAP.as_bytes());
+    f
+}
+
+/// A server with the input map, and the scene loaded.
+fn loaded() -> Server {
+    let mut s = Server::new("test");
+    s.input = InputSource { path: b"input.actions".to_vec(), text: Some(MAP.as_bytes().to_vec()) };
+    ok(&mut s, &files(), "scene_load", "{\"path\":\"scenes/pilot.scene\"}");
+    s
+}
+
+/// A replay of the test scene by hand: `ticks` ticks of the `k` lines `runs`.
+fn replay(ticks: u64, runs: &str) -> Vec<u8> {
+    let zeros = "0000000000000000000000000000000000000000";
+    let scene = file_hash(SCENE.as_bytes());
+    let text = format!("mimesis-replay 1\nengine {zeros} 0x0000000000000000\nschema {SCHEMA_HASH:#018x}\nscene \
+                        \"scenes/pilot.scene\" {scene:#018x}\nseed 0\nticks {ticks}\n{runs}");
+    text.into_bytes()
+}
+
+#[test]
+fn sim_step_from_the_same_scene_gives_the_same_state_hash() {
+    let args = "{\"ticks\":600,\"inputs\":[{\"tick\":0,\"actions\":[\"throttle\"],\"analog\":{\"steer\":0.5}},\
+                {\"tick\":300,\"actions\":[]}]}";
+    let (mut a, mut b) = (loaded(), loaded());
+    let (x, y) = (ok(&mut a, &files(), "sim_step", args), ok(&mut b, &files(), "sim_step", args));
+    assert!(count(&x, "tick") == 600 && text(&x, "state_hash") == text(&y, "state_hash"));
+    assert!(text(&x, "state_hash").len() == 18);
+    // The input is in the state: another steer gives another hash.
+    let other = "{\"ticks\":600,\"inputs\":[{\"tick\":0,\"actions\":[\"throttle\"],\"analog\":{\"steer\":0.25}},\
+                 {\"tick\":300,\"actions\":[]}]}";
+    let z = ok(&mut loaded(), &files(), "sim_step", other);
+    assert!(text(&z, "state_hash") != text(&x, "state_hash"));
+    // The one event, seen after tick 29, which leaves the world at tick 30.
+    let Ok(events) = get_array(&x, "", "events") else {
+        panic!();
+    };
+    assert!(events.len() == 1 && count(&events[0], "tick") == 30 && text(&events[0], "event") == "TriggerEnter");
+    let Ok(fields) = get_object(&events[0], "", "fields") else {
+        panic!();
+    };
+    assert!(text(fields, "rider") == "0:0" && text(fields, "trigger") == "Boost");
+    // Steps carry on from the last: 600 then 600 is the tick of 1200.
+    let w = ok(&mut a, &files(), "sim_step", "{\"ticks\":600}");
+    assert!(count(&w, "tick") == 1200);
+}
+
+#[test]
+fn sim_steps_carry_held_keys_from_call_to_call() {
+    let hold = "{\"ticks\":10,\"inputs\":[{\"tick\":0,\"actions\":[\"throttle\"]}]}";
+    let mut a = loaded();
+    ok(&mut a, &files(), "sim_step", hold);
+    let two = ok(&mut a, &files(), "sim_step", hold);
+    let one = ok(&mut loaded(), &files(), "sim_step", "{\"ticks\":20,\"inputs\":[{\"tick\":0,\"actions\":\
+                                                      [\"throttle\"]}]}");
+    // Held through both calls, throttle is pressed once, as it is held through one.
+    assert!(text(&two, "state_hash") == text(&one, "state_hash"));
+    let q = "{\"with\":[\"RaceProgress\"],\"fields\":[\"RaceProgress\"]}";
+    let got = ok(&mut a, &files(), "entity_query", q);
+    let Ok(list) = get_array(&got, "", "entities") else {
+        panic!();
+    };
+    let Some(first) = list.first() else {
+        panic!();
+    };
+    let Ok(comps) = get_object(first, "", "components") else {
+        panic!();
+    };
+    let Ok(rp) = get_object(comps, "components", "RaceProgress") else {
+        panic!();
+    };
+    assert!(count(rp, "next_cp") == 1 && count(rp, "lap_start") == 19);
+}
+
+#[test]
+fn sim_step_quantises_analog_input_as_a_replay_holds_it() {
+    let x = ok(&mut loaded(), &files(), "sim_step", "{\"ticks\":120,\"inputs\":[{\"tick\":0,\"actions\":[],\
+                                                     \"analog\":{\"steer\":0.5}}]}");
+    // 0.5 is 16,383 of the stick's 32,767, past the dead zone of 8,000: 8,383 × 127 / 24,767 is 42.
+    let mut f = files();
+    f.insert(b"r/42.replay", &replay(120, "k 120 - a42,0,0\n"));
+    f.insert(b"r/41.replay", &replay(120, "k 120 - a41,0,0\n"));
+    let mut s = Server::new("test");
+    let h42 = ok(&mut s, &f, "replay_hash", "{\"path\":\"r/42.replay\"}");
+    assert!(count(&h42, "ticks") == 120 && text(&h42, "final_hash") == text(&x, "state_hash"));
+    let h41 = ok(&mut s, &f, "replay_hash", "{\"path\":\"r/41.replay\"}");
+    assert!(text(&h41, "final_hash") != text(&x, "state_hash"));
+    // Full deflection either way is 127, and a trigger at 1 is 255.
+    let full = ok(&mut loaded(), &files(), "sim_step", "{\"ticks\":120,\"inputs\":[{\"tick\":0,\"actions\":[],\
+                                                        \"analog\":{\"steer\":-1,\"throttle\":1,\"brake\":0.5}}]}");
+    f.insert(b"r/full.replay", &replay(120, "k 120 - a-127,255,127\n"));
+    let hf = ok(&mut s, &f, "replay_hash", "{\"path\":\"r/full.replay\"}");
+    assert!(text(&hf, "final_hash") == text(&full, "state_hash"));
+    // Each input holds its own analog values until the next.
+    let two = ok(&mut loaded(), &files(), "sim_step", "{\"ticks\":120,\"inputs\":[{\"tick\":0,\"actions\":[],\
+                                                       \"analog\":{\"steer\":0.5}},{\"tick\":60,\"actions\":[],\
+                                                       \"analog\":{\"steer\":-1,\"brake\":1}}]}");
+    f.insert(b"r/two.replay", &replay(120, "k 60 - a42,0,0\nk 60 - a-127,0,255\n"));
+    let ht = ok(&mut s, &f, "replay_hash", "{\"path\":\"r/two.replay\"}");
+    assert!(text(&ht, "final_hash") == text(&two, "state_hash"));
+    // replay_hash leaves the server with no scene, as it found it.
+    assert!(s.project.is_none());
+    // Its hash_every_600 is the state after ticks 600 and 1200.
+    f.insert(b"r/long.replay", &replay(1300, "k 1300 -\n"));
+    let long = ok(&mut s, &f, "replay_hash", "{\"path\":\"r/long.replay\"}");
+    let Ok(every) = get_array(&long, "", "hash_every_600") else {
+        panic!();
+    };
+    let mut l = loaded();
+    let at600 = ok(&mut l, &files(), "sim_step", "{\"ticks\":600}");
+    let at1200 = ok(&mut l, &files(), "sim_step", "{\"ticks\":600}");
+    assert!(every.len() == 2 && count(&long, "ticks") == 1300);
+    let (Json::String(a), Json::String(b)) = (&every[0], &every[1]) else {
+        panic!();
+    };
+    assert!(*a == text(&at600, "state_hash") && *b == text(&at1200, "state_hash"));
+}
+
+#[test]
+fn sim_step_refuses_bad_scripts() {
+    let mut s = loaded();
+    let f = files();
+    assert!(refused(&mut s, &f, "sim_step", "{\"ticks\":0}") == "MCP001");
+    assert!(refused(&mut s, &f, "sim_step", "{\"ticks\":36001}") == "MCP001");
+    let late = "{\"ticks\":10,\"inputs\":[{\"tick\":10,\"actions\":[]}]}";
+    assert!(refused(&mut s, &f, "sim_step", late) == "MCP001");
+    let back = "{\"ticks\":10,\"inputs\":[{\"tick\":5,\"actions\":[]},{\"tick\":5,\"actions\":[]}]}";
+    assert!(refused(&mut s, &f, "sim_step", back) == "MCP001");
+    let unknown = "{\"ticks\":10,\"inputs\":[{\"tick\":0,\"actions\":[\"jump\"]}]}";
+    assert!(refused(&mut s, &f, "sim_step", unknown) == "MCP001");
+    let double = "{\"ticks\":10,\"inputs\":[{\"tick\":0,\"actions\":[\"dodge\"]}]}";
+    assert!(refused(&mut s, &f, "sim_step", double) == "MCP001");
+    let wide = "{\"ticks\":10,\"inputs\":[{\"tick\":0,\"actions\":[],\"analog\":{\"steer\":1.5}}]}";
+    assert!(refused(&mut s, &f, "sim_step", wide) == "MCP001");
+    let negative = "{\"ticks\":10,\"inputs\":[{\"tick\":0,\"actions\":[],\"analog\":{\"throttle\":-0.5}}]}";
+    assert!(refused(&mut s, &f, "sim_step", negative) == "MCP001");
+    // A refused call steps nothing.
+    let x = ok(&mut s, &f, "sim_step", "{\"ticks\":1}");
+    assert!(count(&x, "tick") == 1);
+    // With no input map, actions have no names.
+    let mut bare = Server::new("test");
+    ok(&mut bare, &f, "scene_load", "{\"path\":\"scenes/pilot.scene\"}");
+    let named = "{\"ticks\":10,\"inputs\":[{\"tick\":0,\"actions\":[\"throttle\"]}]}";
+    assert!(refused(&mut bare, &f, "sim_step", named) == "MCP001");
+    assert!(refused(&mut Server::new("test"), &f, "sim_step", "{\"ticks\":1}") == "MCP001");
+}
+
+#[test]
+fn sim_run_until_stops_at_a_tick_an_event_or_a_condition() {
+    let mut s = loaded();
+    let f = files();
+    let event = ok(&mut s, &f, "sim_run_until", "{\"until\":{\"event\":\"TriggerEnter\"},\"max_ticks\":600}");
+    assert!(text(&event, "reason") == "event" && count(&event, "tick") == 30);
+    let at = ok(&mut s, &f, "sim_run_until", "{\"until\":{\"tick\":100},\"max_ticks\":600}");
+    assert!(text(&at, "reason") == "tick" && count(&at, "tick") == 100);
+    // lap_start holds the tick that ran: 150 is in the tick that leaves the world at 151.
+    let cond = "{\"until\":{\"component\":\"RaceProgress\",\"entity\":\"0:0\",\"field\":\"lap_start\",\"op\":\">=\",\
+                \"value\":150},\"max_ticks\":600}";
+    let c = ok(&mut s, &f, "sim_run_until", cond);
+    assert!(text(&c, "reason") == "component" && count(&c, "tick") == 151);
+    let y = "{\"until\":{\"component\":\"Transform\",\"entity\":\"0:0\",\"field\":\"pos.y\",\"op\":\"==\",\
+             \"value\":0.0},\"max_ticks\":5}";
+    assert!(count(&ok(&mut s, &f, "sim_run_until", y), "tick") == 152);
+    let never = ok(&mut s, &f, "sim_run_until", "{\"until\":{\"event\":\"Hit\"},\"max_ticks\":10}");
+    assert!(text(&never, "reason") == "max_ticks" && count(&never, "tick") == 162);
+    assert!(text(&never, "state_hash").len() == 18);
+    // Ten ticks of full left steer leave x at -10 × 1,024 / 65,536, -0.15625, where it stays with no input.
+    let left = "{\"ticks\":10,\"inputs\":[{\"tick\":0,\"actions\":[],\"analog\":{\"steer\":-1}}]}";
+    ok(&mut s, &f, "sim_step", left);
+    let x = "{\"until\":{\"component\":\"Transform\",\"entity\":\"0:0\",\"field\":\"pos.x\",\"op\":\"<=\",\
+             \"value\":-0.1},\"max_ticks\":5}";
+    assert!(text(&ok(&mut s, &f, "sim_run_until", x), "reason") == "component");
+    let below = "{\"until\":{\"component\":\"Transform\",\"entity\":\"0:0\",\"field\":\"pos.0\",\"op\":\
+                 \"<=\",\"value\":-0.2},\"max_ticks\":5}";
+    assert!(text(&ok(&mut s, &f, "sim_run_until", below), "reason") == "max_ticks");
+    let exact = "{\"until\":{\"component\":\"Transform\",\"entity\":\"0:0\",\"field\":\"pos.x\",\"op\":\
+                 \"==\",\"value\":-0.156250},\"max_ticks\":5}";
+    assert!(text(&ok(&mut s, &f, "sim_run_until", exact), "reason") == "component");
+    // Values that are not numbers compare equal or not: attack stays None with no input.
+    let none = "{\"until\":{\"component\":\"Controls\",\"entity\":\"0:0\",\"field\":\"attack\",\"op\":\"==\",\
+                \"value\":\"None\"},\"max_ticks\":5}";
+    assert!(text(&ok(&mut s, &f, "sim_run_until", none), "reason") == "component");
+    let auto = "{\"until\":{\"component\":\"Controls\",\"entity\":\"0:0\",\"field\":\"attack\",\"op\":\"!=\",\
+                \"value\":\"None\"},\"max_ticks\":5}";
+    assert!(text(&ok(&mut s, &f, "sim_run_until", auto), "reason") == "max_ticks");
+    // Each refusal names the problem.
+    let past = "{\"until\":{\"tick\":5},\"max_ticks\":10}";
+    assert!(refused(&mut s, &f, "sim_run_until", past) == "MCP001");
+    let crash = "{\"until\":{\"event\":\"Crash\"},\"max_ticks\":10}";
+    assert!(refused(&mut s, &f, "sim_run_until", crash) == "MCP001");
+    let two = "{\"until\":{\"tick\":500,\"event\":\"Hit\"},\"max_ticks\":10}";
+    assert!(refused(&mut s, &f, "sim_run_until", two) == "MCP001");
+    let order = "{\"until\":{\"component\":\"Controls\",\"entity\":\"0:0\",\"field\":\"attack\",\"op\":\"<\",\
+                 \"value\":\"Auto\"},\"max_ticks\":10}";
+    assert!(refused(&mut s, &f, "sim_run_until", order) == "MCP001");
+    let field = "{\"until\":{\"component\":\"Controls\",\"entity\":\"0:0\",\"field\":\"wings\",\"op\":\"==\",\
+                 \"value\":1},\"max_ticks\":10}";
+    assert!(refused(&mut s, &f, "sim_run_until", field) == "MCP001");
+    let dead = "{\"until\":{\"component\":\"Controls\",\"entity\":\"5:0\",\"field\":\"steer\",\"op\":\"==\",\
+                \"value\":1},\"max_ticks\":10}";
+    assert!(refused(&mut s, &f, "sim_run_until", dead) == "ECS005");
+    assert!(count(&ok(&mut s, &f, "sim_step", "{\"ticks\":1}"), "tick") == 186);
+}
+
+#[test]
+fn replay_record_then_replay_play_gives_the_same_hashes() {
+    let mut s = loaded();
+    let f = files();
+    ok(&mut s, &f, "replay_record", "{\"action\":\"start\"}");
+    assert!(refused(&mut s, &f, "replay_record", "{\"action\":\"start\"}") == "MCP001");
+    assert!(refused(&mut s, &f, "entity_set", "{\"entity\":\"0:0\",\"components\":{}}") == "MCP001");
+    let script = "{\"ticks\":150,\"inputs\":[{\"tick\":0,\"actions\":[\"throttle\"],\"analog\":{\"steer\":-0.3}},\
+                  {\"tick\":40,\"actions\":[\"throttle\",\"attack\"]},{\"tick\":41,\"actions\":[]}]}";
+    let live = ok(&mut s, &f, "sim_step", script);
+    let until = ok(&mut s, &f, "sim_run_until", "{\"until\":{\"tick\":170},\"max_ticks\":100}");
+    let c = call(&mut s, &f, "replay_record", "{\"action\":\"stop\",\"path\":\"replays/run.replay\"}");
+    assert!(!c.failed && count(&c.out, "ticks") == 170 && text(&c.out, "path") == "replays/run.replay");
+    let Some((path, bytes)) = c.write else {
+        panic!();
+    };
+    assert!(path.as_slice() == b"replays/run.replay");
+    let mut g = files();
+    g.insert(&path, &bytes);
+    let mut t = Server::new("test");
+    t.input = InputSource { path: b"input.actions".to_vec(), text: Some(MAP.as_bytes().to_vec()) };
+    let played = ok(&mut t, &g, "replay_play", "{\"path\":\"replays/run.replay\",\"verify\":true}");
+    assert!(count(&played, "ticks") == 170 && text(&played, "final_hash") == text(&until, "state_hash"));
+    assert!(get_object(&played, "", "first_divergence").is_err());
+    // Played to a tick, the scene is where the live run was then, and steps on from there.
+    let half = ok(&mut t, &g, "replay_play", "{\"path\":\"replays/run.replay\",\"verify\":false,\"until\":100}");
+    assert!(count(&half, "ticks") == 100);
+    // The live run held nothing after tick 41, and neither does this.
+    let on = ok(&mut t, &g, "sim_step", "{\"ticks\":50}");
+    assert!(text(&on, "state_hash") == text(&live, "state_hash"));
+    let h = ok(&mut t, &g, "replay_hash", "{\"path\":\"replays/run.replay\"}");
+    assert!(text(&h, "final_hash") == text(&until, "state_hash"));
+    let Ok(every) = get_array(&h, "", "hash_every_600") else {
+        panic!();
+    };
+    assert!(every.is_empty());
+    // A replay whose h line is wrong diverges there, when verified.
+    let line = text(&played, "final_hash");
+    let wrong = String::from_utf8_lossy(&bytes).replace(&format!("h 170 {line}"), "h 170 0x0000000000000001");
+    assert!(wrong.as_bytes() != bytes.as_slice());
+    let mut bad = files();
+    bad.insert(b"replays/wrong.replay", wrong.as_bytes());
+    let v = ok(&mut t, &bad, "replay_play", "{\"path\":\"replays/wrong.replay\",\"verify\":true}");
+    let Ok(d) = get_object(&v, "", "first_divergence") else {
+        panic!();
+    };
+    assert!(count(d, "tick") == 170 && text(d, "expected") == "0x0000000000000001" && text(d, "actual") == line);
+    let quiet = ok(&mut t, &bad, "replay_play", "{\"path\":\"replays/wrong.replay\",\"verify\":false}");
+    assert!(get_object(&quiet, "", "first_divergence").is_err());
+    // Changed data is refused: the scene, the input map.
+    let mut changed = files();
+    changed.insert(&path, &bytes);
+    changed.insert(b"scenes/pilot.scene", format!("{SCENE}# a comment\n").as_bytes());
+    assert!(refused(&mut t, &changed, "replay_play", "{\"path\":\"replays/run.replay\",\"verify\":true}") == "RPL004");
+    let mut remapped = files();
+    remapped.insert(&path, &bytes);
+    remapped.insert(b"input.actions", b"mimesis-input 1\naction throttle hold Down\n");
+    assert!(refused(&mut t, &remapped, "replay_hash", "{\"path\":\"replays/run.replay\"}") == "RPL004");
+    assert!(refused(&mut t, &FileMap::new(), "replay_hash", "{\"path\":\"replays/run.replay\"}") == "MCP002");
+}
+
+#[test]
+fn replay_record_starts_only_from_the_scene_file() {
+    let f = files();
+    let mut s = loaded();
+    ok(&mut s, &f, "sim_step", "{\"ticks\":1}");
+    assert!(refused(&mut s, &f, "replay_record", "{\"action\":\"start\"}") == "MCP001");
+    assert!(refused(&mut s, &f, "replay_record", "{\"action\":\"stop\"}") == "MCP001");
+    assert!(refused(&mut s, &f, "replay_record", "{\"action\":\"pause\"}") == "MCP001");
+    // A scene that was never saved has no file to start from.
+    let mut fresh = Server::new("test");
+    ok(&mut fresh, &f, "scene_create", "{\"name\":\"blank\"}");
+    assert!(refused(&mut fresh, &f, "replay_record", "{\"action\":\"start\"}") == "MCP002");
+    // Stopped with no path, the recording is dropped and nothing is written.
+    let mut t = loaded();
+    ok(&mut t, &f, "replay_record", "{\"action\":\"start\"}");
+    ok(&mut t, &f, "sim_step", "{\"ticks\":5}");
+    let c = call(&mut t, &f, "replay_record", "{\"action\":\"stop\"}");
+    assert!(!c.failed && count(&c.out, "ticks") == 5 && c.write.is_none());
+    ok(&mut t, &f, "entity_set", "{\"entity\":\"0:0\",\"components\":{}}");
+}

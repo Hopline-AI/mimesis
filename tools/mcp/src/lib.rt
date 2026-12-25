@@ -12,17 +12,21 @@ pub mod rpc;
 mod server;
 mod tools_meta;
 mod tools_scene;
+mod tools_sim;
 
 pub use server::{entry_json, Answer, Server, Tool, TOOLS, VERSIONS};
 pub use tools_scene::{inside, Project};
+pub use tools_sim::{Idle, InputSource};
 
+use app::Game;
 use json::{get_object, get_str};
 use rpc::Message;
 use scene::{prefabs, FileMap};
 use std::io::{BufRead, Write};
+use std::string::String;
 use std::vec::Vec;
 
-/// The most files `preload` reads for one call: a scene and its prefabs.
+/// The most scene and prefab files `preload` reads for one call.
 const FILES_MAX: usize = 64;
 
 /// The file at `path`, relative to the current directory: the game directory.
@@ -48,11 +52,12 @@ fn write_file(path: &[u8], bytes: &[u8]) -> bool {
     std::fs::write(s, bytes).is_ok()
 }
 
-/// The files that the tool `line` calls reads: for `scene_load`, the scene and the prefabs that it and they name, each
-/// once. A file that can't be read is left out, for the tool to report.
+/// The files that the tool `line` calls reads, each once: for `scene_load`, the scene and the prefabs that it and
+/// they name; for `replay_record`, the same for the project's scene; for `replay_play` and `replay_hash`, the replay,
+/// its scene and prefabs, and the files that it pins. A file that can't be read is left out, for the tool to report.
 #[partial]
 #[unconfined]
-pub fn preload(line: &[u8]) -> FileMap {
+pub fn preload(server: &Server, line: &[u8]) -> FileMap {
     let mut files = FileMap::new();
     let Ok(Message::Request { method, params, .. }) = rpc::parse(line) else {
         return files;
@@ -60,14 +65,37 @@ pub fn preload(line: &[u8]) -> FileMap {
     let (Ok(name), Ok(args)) = (get_str(&params, "params", "name"), get_object(&params, "params", "arguments")) else {
         return files;
     };
-    let Ok(path) = get_str(args, "arguments", "path") else {
-        return files;
-    };
-    if method != "tools/call" || name != "scene_load" || !inside(path) {
+    if method != "tools/call" {
         return files;
     }
+    let path = get_str(args, "arguments", "path").unwrap_or("");
     let mut queue: Vec<Vec<u8>> = Vec::new();
-    queue.push(path.as_bytes().to_vec());
+    if name == "scene_load" && inside(path) {
+        queue.push(path.as_bytes().to_vec());
+    } else if name == "replay_record" {
+        if let Some(p) = &server.project {
+            queue.push(p.path.clone());
+        }
+    } else if (name == "replay_play" || name == "replay_hash") && inside(path) {
+        let Some(text) = read_file(path.as_bytes()) else {
+            return files;
+        };
+        if let Ok(r) = app::read_replay(&text) {
+            let scene = String::from_utf8_lossy(&r.meta.scene.path).into_owned();
+            if inside(&scene) {
+                queue.push(scene.into_bytes());
+            }
+            for pin in r.meta.data.iter() {
+                let at = String::from_utf8_lossy(&pin.path).into_owned();
+                if inside(&at) {
+                    if let Some(bytes) = read_file(&pin.path) {
+                        files.insert(&pin.path, &bytes);
+                    }
+                }
+            }
+        }
+        files.insert(path.as_bytes(), &text);
+    }
     let mut k: usize = 0;
     while k < queue.len() && k < FILES_MAX {
         let at = queue[k].clone();
@@ -84,11 +112,11 @@ pub fn preload(line: &[u8]) -> FileMap {
     files
 }
 
-/// Answers each line of standard input on standard output until the input ends, reading and writing the files that
-/// each call needs. False if a stream fails.
+/// Answers each line of standard input on standard output until the input ends, with `game` stepping the world and
+/// the files that each call needs read and written around it. False if a stream fails.
 #[partial]
 #[unconfined]
-pub fn serve_stdio(server: &mut Server) -> bool {
+pub fn serve_stdio<G: Game>(server: &mut Server, game: &mut G) -> bool {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout();
     let mut line = Vec::new();
@@ -99,8 +127,8 @@ pub fn serve_stdio(server: &mut Server) -> bool {
             Ok(_) => {}
             Err(_) => return false,
         }
-        let files = preload(&line);
-        let answer = server.answer(&line, &files);
+        let files = preload(server, &line);
+        let answer = server.answer(&line, &files, game);
         let mut reply = answer.line;
         if let Some((path, bytes)) = answer.write {
             if !write_file(&path, &bytes) {
@@ -119,3 +147,5 @@ pub fn serve_stdio(server: &mut Server) -> bool {
 mod tests;
 #[cfg(test)]
 mod tools_scene_tests;
+#[cfg(test)]
+mod tools_sim_tests;

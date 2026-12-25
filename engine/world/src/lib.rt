@@ -4,7 +4,8 @@
 //! The generated `World` (specs/0009-assets-schema.md): the tick, the RNG, the entities, one sparse set per component,
 //! the resources and the event buffers, with `World::new`, `despawn`, `world_hash` for `state_hash`, the snapshot
 //! body's `encode_world` and `decode_world`, scene text's `apply_comp` and `write_entity` (specs/0005-ecs-scene.md),
-//! and the agent interface's `has_comp` and `write_entity_json` (specs/0010-agent-interface.md).
+//! and the agent interface's `has_comp`, `write_entity_json`, `sent_event` and `write_events_json`
+//! (specs/0010-agent-interface.md).
 //!
 //! **Invariant.** Every value in every set, and every resource, is inside its schema range: the `World`'s ghost fields
 //! say so, each function that changes the world proves it again, and code that has a `World` may rely on it, as
@@ -17,7 +18,10 @@ pub mod json;
 pub mod stored;
 
 pub use codec::{Corrupt, Reader};
-pub use generated::scene_io::{apply_comp, has_comp, set_capacity, write_capacities, write_entity, write_entity_json};
+pub use generated::scene_io::{
+    apply_comp, has_comp, sent_event, set_capacity, write_capacities, write_entity, write_entity_json, write_events_json,
+    EVENT_NAMES,
+};
 pub use generated::world::*;
 pub use stored::Stored;
 

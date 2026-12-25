@@ -85,7 +85,7 @@ pub struct Outcome {
 pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
     let files = cmd_replay::preload(argv);
     let o = run(game, info, argv, &files);
-    if o.serve && cmd_mcp::serve() {
+    if o.serve && cmd_mcp::serve(game, info) {
         return OK;
     }
     let _ = std::io::stdout().write_all(&o.out);

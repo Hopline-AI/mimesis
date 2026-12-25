@@ -413,12 +413,14 @@ fn {snake}_reads_back_what_it_writes() {{
 
 pub fn scene_io(schema: &Schema, list: &str) -> String {
     let comps = components(schema);
+    let events: Vec<&Def> = schema.defs.iter().filter(|d| d.kind == Kind::Event).collect();
     let defs = held(schema);
     let mut out = header("//", list, schema.hash);
     out.push_str("
 //! Scene text for a `World`: `apply_comp` sets the component that a line names, and `write_entity` writes an
 //! entity's component lines, each through engine/components' `read_T` and `write_T`. For every component, `has_comp`
-//! and `write_entity_json` give the agent interface an entity's components by name.
+//! and `write_entity_json` give the agent interface an entity's components by name, and for every event,
+//! `sent_event` and `write_events_json` the events of the last tick.
 
 ");
     out.push_str("use crate::generated::world::{Capacities, World};\n");
@@ -438,7 +440,7 @@ pub fn scene_io(schema: &Schema, list: &str) -> String {
         .enums
         .iter()
         .enumerate()
-        .filter(|(i, _)| comps.iter().any(|d| d.fields.iter().any(|f| f.ty == Ty::Enum(*i))))
+        .filter(|(i, _)| comps.iter().chain(&events).any(|d| d.fields.iter().any(|f| f.ty == Ty::Enum(*i))))
         .map(|(_, e)| e.name.clone())
         .collect();
     enums.sort();
@@ -530,6 +532,7 @@ fn write_entity_{snake}(w: &World, e: Entity, out: &mut Vec<u8>) {{
     }
     if !comps.is_empty() {
         json_fns(&mut out, schema, &comps);
+        event_fns(&mut out, schema, &events);
     }
     out
 }
@@ -564,6 +567,50 @@ fn json_writer(ty: Ty, name: &str, schema: &Schema) -> String {
         }
         _ => format!("json_int(out, x.{name} as i64);"),
     }
+}
+
+/// `EVENT_NAMES`, `sent_event` and `write_events_json`, over every event.
+fn event_fns(out: &mut String, schema: &Schema, events: &[&Def]) {
+    let names: Vec<String> = events.iter().map(|d| format!("\"{}\"", d.name)).collect();
+    out.push_str("\n/// The events, in schema order.\n");
+    out.push_str(&format!("pub const EVENT_NAMES: [&str; {}] = [{}];\n", events.len(), names.join(", ")));
+    let w = if events.is_empty() { "_w" } else { "w" };
+    out.push_str(&format!("
+/// Whether the last tick sent an event called `name`, or `None` if no event is called that.
+pub fn sent_event({w}: &World, name: &[u8]) -> Option<bool> {{
+"));
+    for d in events {
+        let (t, m) = (&d.name, member(Kind::Event, &d.name));
+        out.push_str(&format!("    if name == b\"{t}\" {{\n"));
+        out.push_str(&format!("        return Some(!w.{m}.iter_prev().is_empty());\n    }}\n"));
+    }
+    out.push_str(if events.is_empty() { "    let _ = name;\n    None\n}\n" } else { "    None\n}\n" });
+    let p = if events.is_empty() { "_" } else { "" };
+    out.push_str(&format!("
+/// The events that the last tick sent, each type's `prev` buffer in schema order, as JSON objects
+/// `{{\"tick\":t,\"event\":\"Hit\",\"fields\":{{...}}}}` after the last in `out`, at most `room` of them. How
+/// many it wrote.
+pub fn write_events_json(
+    {w}: &World,
+    {p}tick: u64,
+    {p}room: usize,
+    {p}out: &mut Vec<u8>,
+    {p}first: &mut bool,
+) -> usize {{
+    let mut n: usize = 0;
+"));
+    for d in events {
+        let (t, m) = (&d.name, member(Kind::Event, &d.name));
+        out.push_str(&format!("    for x in w.{m}.iter_prev() {{\n        if n < room {{\n"));
+        out.push_str(&format!("            json_event(out, first, tick, b\"{t}\");\n"));
+        for (i, f) in d.fields.iter().enumerate() {
+            let open = if i == 0 { "" } else { "," };
+            out.push_str(&format!("            out.extend_from_slice(b\"{open}\\\"{}\\\":\");\n", f.name));
+            out.push_str(&format!("            {}\n", json_writer(f.ty, &f.name, schema)));
+        }
+        out.push_str("            out.extend_from_slice(b\"}}\");\n            n += 1;\n        }\n    }\n");
+    }
+    out.push_str("    n\n}\n");
 }
 
 /// `has_comp` and `write_entity_json`, over every component.
