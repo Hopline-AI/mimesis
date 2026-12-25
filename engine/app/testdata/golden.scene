@@ -1,0 +1,604 @@
+mimesis-scene 1
+# The golden replay's scene (specs/0005-ecs-scene.md, "Golden replay"): 200 entities that move, a parent
+# chain 12 deep, and a third of the rest under another entity. engine/app/tests/golden spawns and despawns.
+capacity entities 256
+entity chain0
+  Transform pos=(0,0,0)
+  Velocity linear=(-0.375,0,-0.25)
+entity chain1 parent chain0
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(0.1875,-0.375,-0.25)
+entity chain2 parent chain1
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(0.3125,0.125,-0.125)
+entity chain3 parent chain2
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(0.0625,0.125,-0.375)
+entity chain4 parent chain3
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(-0.1875,0.375,-0.5)
+entity chain5 parent chain4
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(-0.0625,-0.25,0.375)
+entity chain6 parent chain5
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(-0.4375,0.125,-0.375)
+entity chain7 parent chain6
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(-0.375,0.3125,0.4375)
+entity chain8 parent chain7
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(-0.375,0.25,0)
+entity chain9 parent chain8
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(0.125,-0.25,-0.5)
+entity chain10 parent chain9
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(-0.5,-0.25,0.5)
+entity chain11 parent chain10
+  Transform pos=(0.25,0.125,0)
+  Velocity linear=(-0.0625,-0.375,-0.25)
+entity e0
+  Transform pos=(1.4375,-3.9375,1.5625)
+  Velocity linear=(-2.9375,1.9375,-2.5)
+entity e1
+  Transform pos=(2.3125,3.5,1.4375)
+  Velocity linear=(1.1875,-1.4375,1.9375)
+entity e2
+  Transform pos=(-0.1875,1.6875,2.9375)
+  Velocity linear=(0.4375,-2.75,1.6875)
+entity e3
+  Transform pos=(1.875,-3.3125,3.1875)
+  Velocity linear=(-3.75,1.875,1.625)
+entity e4
+  Transform pos=(0.625,-2.9375,2.8125)
+  Velocity linear=(-2,5.875,6)
+entity e5
+  Transform pos=(-3.25,-2,-0.25)
+  Velocity linear=(1.9375,6.8125,-7.875)
+entity e6
+  Transform pos=(-3.0625,3.0625,-0.5625)
+  Velocity linear=(0.0625,4.125,2.5625)
+entity e7 parent e5
+  Transform pos=(0.0625,-2.125,2.625)
+  Velocity linear=(-7.8125,-4.6875,4)
+entity e8 parent e2
+  Transform pos=(-1.5625,0.375,-3.5625)
+  Velocity linear=(5.9375,0.125,-0.1875)
+entity e9 parent e0
+  Transform pos=(-3.4375,-3.75,0.375)
+  Velocity linear=(2.4375,4.5,5.0625)
+entity e10 parent e7
+  Transform pos=(3,-1.9375,0.9375)
+  Velocity linear=(5.5,-6.75,2.4375)
+entity e11
+  Transform pos=(-2.4375,2.6875,3.625)
+  Velocity linear=(6.5,-2.875,-1.0625)
+entity e12
+  Transform pos=(-1.125,-1.9375,0.125)
+  Velocity linear=(-2.5,5,-0.6875)
+entity e13 parent e9
+  Transform pos=(0.8125,1.25,-2)
+  Velocity linear=(2.5,5.4375,-0.5625)
+entity e14
+  Transform pos=(-2.875,0.3125,-0.75)
+  Velocity linear=(5.625,-6.375,4.8125)
+entity e15
+  Transform pos=(3.8125,-3.25,-0.6875)
+  Velocity linear=(5.75,-1.6875,-2.1875)
+entity e16 parent e14
+  Transform pos=(-0.6875,-0.1875,-0.9375)
+  Velocity linear=(-3.25,-2.125,-1.4375)
+entity e17
+  Transform pos=(-2.0625,3.8125,-1.0625)
+  Velocity linear=(0.5625,-2.6875,0.5)
+entity e18 parent e11
+  Transform pos=(2,-0.8125,-0.75)
+  Velocity linear=(-2.1875,-6.5,2)
+entity e19
+  Transform pos=(2.6875,-3.625,0.3125)
+  Velocity linear=(7.25,4.875,-0.0625)
+entity e20
+  Transform pos=(-0.6875,1.625,-2.4375)
+  Velocity linear=(7.4375,-2.625,7.75)
+entity e21
+  Transform pos=(0.4375,1.5625,2.5)
+  Velocity linear=(-3.9375,-2.4375,3.0625)
+entity e22
+  Transform pos=(-3.5625,-3.4375,-2.3125)
+  Velocity linear=(-5.375,4.4375,-3.875)
+entity e23 parent e18
+  Transform pos=(-3.5,2.4375,-1.25)
+  Velocity linear=(2.8125,4.375,2)
+entity e24
+  Transform pos=(1.4375,-1.25,1.5625)
+  Velocity linear=(-0.9375,2.1875,2.75)
+entity e25
+  Transform pos=(-4,1,0.9375)
+  Velocity linear=(0.5,5.125,-6.5625)
+entity e26
+  Transform pos=(1.4375,-3.25,3.3125)
+  Velocity linear=(0.875,-4.875,-7.125)
+entity e27
+  Transform pos=(-3,-3.0625,-1.1875)
+  Velocity linear=(3,2.625,4.875)
+entity e28
+  Transform pos=(2.6875,-0.625,-1.3125)
+  Velocity linear=(-7.5625,-2.5,6.125)
+entity e29
+  Transform pos=(3.625,-1.75,-1.1875)
+  Velocity linear=(6.625,5.6875,-1.625)
+entity e30 parent e8
+  Transform pos=(1,0.4375,-0.0625)
+  Velocity linear=(4.3125,-4.25,4.5)
+entity e31 parent e25
+  Transform pos=(-2.25,-1.25,-1.875)
+  Velocity linear=(-0.375,-5.375,0)
+entity e32
+  Transform pos=(-2.3125,-0.3125,-1.5625)
+  Velocity linear=(6.5,1.375,-2.125)
+entity e33 parent e15
+  Transform pos=(-3.6875,-2,-0.4375)
+  Velocity linear=(2,-2.5625,0.6875)
+entity e34
+  Transform pos=(-0.4375,1.3125,-1.9375)
+  Velocity linear=(6.4375,2.4375,7.125)
+entity e35
+  Transform pos=(-2.75,3.8125,3)
+  Velocity linear=(-5.5,4.3125,-5.5)
+entity e36
+  Transform pos=(2.5,2.25,-2.125)
+  Velocity linear=(-6.6875,-6.3125,0.3125)
+entity e37 parent e22
+  Transform pos=(-3.3125,-2.6875,-1.9375)
+  Velocity linear=(7.9375,3,-4.5625)
+entity e38
+  Transform pos=(-0.5625,-1.75,-3.25)
+  Velocity linear=(0.5,2.875,7.5)
+entity e39
+  Transform pos=(0.75,-1.25,-0.875)
+  Velocity linear=(-1.5625,-2.875,7.9375)
+entity e40 parent e22
+  Transform pos=(-1.625,1.125,2.625)
+  Velocity linear=(-4,-1.375,-7.875)
+entity e41 parent e28
+  Transform pos=(-3.375,-3.3125,2.0625)
+  Velocity linear=(3.6875,0.875,1.8125)
+entity e42
+  Transform pos=(-3.625,-1.75,-3.125)
+  Velocity linear=(5.75,-2.25,-4.0625)
+entity e43 parent e28
+  Transform pos=(-3.25,1.5,-3.9375)
+  Velocity linear=(1.5,7.8125,2.1875)
+entity e44 parent e42
+  Transform pos=(-0.25,-0.8125,-0.75)
+  Velocity linear=(-6,-6,3.625)
+entity e45
+  Transform pos=(-3.5,0.625,3.25)
+  Velocity linear=(-5.25,-7.125,-2.9375)
+entity e46
+  Transform pos=(1.625,-1.875,-2.1875)
+  Velocity linear=(-3,-6.9375,6.8125)
+entity e47
+  Transform pos=(-3.9375,3.3125,-2.125)
+  Velocity linear=(-5.0625,6.9375,-6.4375)
+entity e48 parent e38
+  Transform pos=(0.5625,3.375,2.75)
+  Velocity linear=(6.25,1.75,6.4375)
+entity e49 parent e23
+  Transform pos=(0.3125,3.25,1.3125)
+  Velocity linear=(-1,-3.5625,-4.6875)
+entity e50 parent e48
+  Transform pos=(2.125,-3.25,-0.6875)
+  Velocity linear=(1,2.25,-4.5625)
+entity e51
+  Transform pos=(3.3125,-3.4375,-3.1875)
+  Velocity linear=(2.5625,0.0625,4.5625)
+entity e52
+  Transform pos=(2.875,0.1875,-3.75)
+  Velocity linear=(-5.125,-0.6875,-2.6875)
+entity e53
+  Transform pos=(-0.8125,2.125,3.4375)
+  Velocity linear=(0.6875,-6.5625,2.375)
+entity e54 parent e41
+  Transform pos=(0.25,2.1875,0.9375)
+  Velocity linear=(2.0625,-3.4375,-4.8125)
+entity e55
+  Transform pos=(2.5625,3.8125,-3)
+  Velocity linear=(4.5,-1.0625,4.6875)
+entity e56
+  Transform pos=(0,0.5625,-1.1875)
+  Velocity linear=(0.4375,5.125,2.5625)
+entity e57 parent e54
+  Transform pos=(-2.5625,-3.125,-3.75)
+  Velocity linear=(-1.5625,3.0625,-4.875)
+entity e58
+  Transform pos=(0,1.3125,-3.4375)
+  Velocity linear=(-3.125,-1.9375,-5.5)
+entity e59
+  Transform pos=(2.625,-3.3125,1.0625)
+  Velocity linear=(2.1875,-3.875,-7.25)
+entity e60
+  Transform pos=(-3.5,-3,-2.875)
+  Velocity linear=(-4.1875,5.5,-3.3125)
+entity e61 parent e47
+  Transform pos=(-3.875,1.875,0.625)
+  Velocity linear=(-0.8125,-3.3125,-1.0625)
+entity e62 parent e20
+  Transform pos=(2,0.125,-3.875)
+  Velocity linear=(-0.75,-6.625,-7.75)
+entity e63
+  Transform pos=(0.75,-2.25,-0.5625)
+  Velocity linear=(-0.5,4.8125,-7.6875)
+entity e64
+  Transform pos=(2.875,-1.125,-4)
+  Velocity linear=(7.625,-3.25,-7)
+entity e65
+  Transform pos=(-4,-2.625,-0.75)
+  Velocity linear=(6.1875,7.1875,-0.8125)
+entity e66
+  Transform pos=(-3.5625,3.75,0.5625)
+  Velocity linear=(5.125,-7.75,-4.125)
+entity e67 parent e3
+  Transform pos=(-1.75,3.0625,-0.375)
+  Velocity linear=(-3.4375,0.1875,-2.875)
+entity e68
+  Transform pos=(2.9375,-0.75,-2.5)
+  Velocity linear=(2.5,-7.5,-3.4375)
+entity e69
+  Transform pos=(-1.3125,0.3125,-3.875)
+  Velocity linear=(6.1875,-3.625,2.6875)
+entity e70 parent e41
+  Transform pos=(0.375,-2.5,-1.125)
+  Velocity linear=(-7.5625,-1.8125,3.75)
+entity e71
+  Transform pos=(-1.125,0,-1.375)
+  Velocity linear=(5.5625,-3.5625,-4.125)
+entity e72
+  Transform pos=(-1.3125,-2.25,-3.5)
+  Velocity linear=(-1.25,-2.75,2.6875)
+entity e73 parent e34
+  Transform pos=(1.0625,0.5,-2.9375)
+  Velocity linear=(-7,-1.375,-4.9375)
+entity e74 parent e67
+  Transform pos=(-3.8125,1.8125,-1.25)
+  Velocity linear=(-3.375,7.5,7.625)
+entity e75
+  Transform pos=(-0.5625,-1.8125,1.625)
+  Velocity linear=(1.0625,4.625,2.8125)
+entity e76
+  Transform pos=(-1.25,-3.5625,2.6875)
+  Velocity linear=(-6.0625,-5.5,-6.9375)
+entity e77 parent e62
+  Transform pos=(-1.875,3.5,-3.125)
+  Velocity linear=(-4.9375,-2.25,3.875)
+entity e78
+  Transform pos=(0.9375,-0.9375,1.5)
+  Velocity linear=(-1.4375,2.6875,1.75)
+entity e79
+  Transform pos=(-3,-3.4375,-3.625)
+  Velocity linear=(5.3125,-3.125,5.25)
+entity e80
+  Transform pos=(2.4375,-3.9375,3.125)
+  Velocity linear=(-2.1875,-5.625,-1.6875)
+entity e81
+  Transform pos=(-1,0.4375,-0.6875)
+  Velocity linear=(-4.75,-2.5,1.25)
+entity e82
+  Transform pos=(-0.8125,3.5625,3)
+  Velocity linear=(-3.875,-7.3125,2.0625)
+entity e83 parent e34
+  Transform pos=(-2.125,2.875,3.25)
+  Velocity linear=(-6.5625,0.5,0.125)
+entity e84
+  Transform pos=(-2.5625,2.9375,3.1875)
+  Velocity linear=(4.875,7.75,7.75)
+entity e85
+  Transform pos=(1.1875,3.3125,1.0625)
+  Velocity linear=(5.375,6,-0.6875)
+entity e86 parent e44
+  Transform pos=(3.0625,-1.25,3.1875)
+  Velocity linear=(-7,1.1875,4)
+entity e87 parent e30
+  Transform pos=(3.8125,0.5625,-2.1875)
+  Velocity linear=(-7.3125,-6.625,2.875)
+entity e88
+  Transform pos=(1.875,1.1875,3.0625)
+  Velocity linear=(2.1875,-3.6875,7.4375)
+entity e89 parent e29
+  Transform pos=(3.3125,0.6875,2.125)
+  Velocity linear=(-6.3125,-0.8125,-0.25)
+entity e90 parent e28
+  Transform pos=(-2.4375,2.9375,-2.375)
+  Velocity linear=(6.8125,-3.8125,-8)
+entity e91
+  Transform pos=(0.4375,2.5625,3)
+  Velocity linear=(-7.5,-1,-5.9375)
+entity e92
+  Transform pos=(-0.0625,-2.4375,-2)
+  Velocity linear=(-7.875,-1.6875,0.375)
+entity e93
+  Transform pos=(-3.875,1,2.6875)
+  Velocity linear=(-0.875,-3.75,-4.4375)
+entity e94
+  Transform pos=(-1.375,-3.0625,1.3125)
+  Velocity linear=(-6.875,5.25,7.5)
+entity e95
+  Transform pos=(1.25,-3.5,-1.125)
+  Velocity linear=(3.5,3.3125,2.4375)
+entity e96
+  Transform pos=(3.125,-1.4375,-0.9375)
+  Velocity linear=(7.5,-4.4375,-7.5625)
+entity e97
+  Transform pos=(-0.8125,-2.5,-3.4375)
+  Velocity linear=(-5.1875,6.375,-0.125)
+entity e98
+  Transform pos=(-3.5625,3.25,-3.5)
+  Velocity linear=(-1.3125,6.125,-2)
+entity e99
+  Transform pos=(-2.875,0.125,-2.9375)
+  Velocity linear=(-3.6875,-4.0625,-6.75)
+entity e100
+  Transform pos=(0.25,-3.1875,0)
+  Velocity linear=(-4.5625,2.875,-2)
+entity e101
+  Transform pos=(-1.9375,2.75,2.3125)
+  Velocity linear=(0.875,2.125,7.4375)
+entity e102
+  Transform pos=(-1.75,-1.625,2.0625)
+  Velocity linear=(-7.8125,-2.875,1.75)
+entity e103
+  Transform pos=(3,2.1875,-3.25)
+  Velocity linear=(-1.25,6.25,1.75)
+entity e104
+  Transform pos=(2.25,2.625,-2.5625)
+  Velocity linear=(6.1875,0.5,5.1875)
+entity e105
+  Transform pos=(-3.5625,-0.6875,3.6875)
+  Velocity linear=(6.875,-4,-5.625)
+entity e106
+  Transform pos=(-3.5,-2,1.8125)
+  Velocity linear=(-2.875,-3,7.25)
+entity e107 parent e15
+  Transform pos=(3.375,3.375,1.625)
+  Velocity linear=(3.625,4.4375,-4.0625)
+entity e108
+  Transform pos=(-1.25,-0.75,-4)
+  Velocity linear=(1.75,4.3125,4.75)
+entity e109
+  Transform pos=(1.0625,0.1875,-1.9375)
+  Velocity linear=(7.75,-5.5625,4.0625)
+entity e110
+  Transform pos=(-0.625,3.875,2.25)
+  Velocity linear=(-0.0625,4.0625,-1.625)
+entity e111
+  Transform pos=(-2.25,-0.0625,3.125)
+  Velocity linear=(-3.4375,5.1875,5.0625)
+entity e112
+  Transform pos=(0.25,1.375,0.5625)
+  Velocity linear=(-6.75,7.6875,-7.8125)
+entity e113
+  Transform pos=(2.875,1.125,-0.5625)
+  Velocity linear=(-7.375,-3.3125,6.25)
+entity e114 parent e51
+  Transform pos=(-3.5625,3.0625,3.0625)
+  Velocity linear=(7.25,5.375,-3.5)
+entity e115 parent e35
+  Transform pos=(-0.875,-0.0625,0.6875)
+  Velocity linear=(-2.25,1.0625,5.3125)
+entity e116
+  Transform pos=(-1.25,2.4375,-0.5625)
+  Velocity linear=(5,3.4375,-0.75)
+entity e117 parent e74
+  Transform pos=(1.3125,1.375,-1.4375)
+  Velocity linear=(-7.6875,6.3125,-7.6875)
+entity e118
+  Transform pos=(-2.25,3.375,-1.9375)
+  Velocity linear=(-7.3125,-7.0625,6.6875)
+entity e119 parent e55
+  Transform pos=(-1.125,-1,0.5625)
+  Velocity linear=(4.6875,-0.8125,-5)
+entity e120
+  Transform pos=(-1.1875,0.25,0.0625)
+  Velocity linear=(0.3125,-0.4375,6.1875)
+entity e121
+  Transform pos=(-0.25,-1.625,1.3125)
+  Velocity linear=(3.1875,2.375,1.6875)
+entity e122
+  Transform pos=(-2.375,1.5625,-2.5625)
+  Velocity linear=(3.4375,3.25,0.875)
+entity e123 parent e116
+  Transform pos=(1.375,-2.875,-2.1875)
+  Velocity linear=(-3.75,-0.9375,4.4375)
+entity e124
+  Transform pos=(2.625,-3.625,-1.0625)
+  Velocity linear=(-1.9375,-6.75,0.875)
+entity e125
+  Transform pos=(1.5625,3.5625,-3.8125)
+  Velocity linear=(-2.1875,-3.375,0.125)
+entity e126
+  Transform pos=(0.4375,-2.1875,-0.375)
+  Velocity linear=(3.8125,1.3125,4.375)
+entity e127
+  Transform pos=(-2.625,3.5,3.75)
+  Velocity linear=(3.4375,2,3.0625)
+entity e128 parent e114
+  Transform pos=(-4,0.625,1.6875)
+  Velocity linear=(-2,-3.625,0.125)
+entity e129 parent e17
+  Transform pos=(-0.25,-2.1875,1)
+  Velocity linear=(7.0625,-2.4375,7.6875)
+entity e130 parent e102
+  Transform pos=(-1.5625,-0.75,3.8125)
+  Velocity linear=(-3.4375,-5.4375,-5.875)
+entity e131
+  Transform pos=(3.5,3,-2.875)
+  Velocity linear=(-4.9375,-4.9375,-7.125)
+entity e132
+  Transform pos=(-3.375,0.875,2.75)
+  Velocity linear=(5.3125,-1.5625,7.5625)
+entity e133 parent e102
+  Transform pos=(0.875,2.1875,-2.25)
+  Velocity linear=(-3.0625,-5,-5)
+entity e134 parent e12
+  Transform pos=(-2.4375,3.125,1.4375)
+  Velocity linear=(2.25,-6.9375,-0.1875)
+entity e135
+  Transform pos=(0.625,-2.875,-1.75)
+  Velocity linear=(3.75,7.5625,-4.0625)
+entity e136
+  Transform pos=(0.4375,-3.5,-1.125)
+  Velocity linear=(-5.375,-3.5,-3.625)
+entity e137
+  Transform pos=(0.5625,0.1875,-1.75)
+  Velocity linear=(-7.8125,6.5625,2.9375)
+entity e138
+  Transform pos=(-0.5625,2.4375,-1.25)
+  Velocity linear=(-3.625,-2.8125,-2.875)
+entity e139
+  Transform pos=(2.5,2.8125,1.875)
+  Velocity linear=(7.9375,-7.6875,-3.0625)
+entity e140
+  Transform pos=(1.8125,3.75,2.25)
+  Velocity linear=(-2.5625,2.375,-7.0625)
+entity e141
+  Transform pos=(2.4375,-2.1875,1.3125)
+  Velocity linear=(7.8125,-0.75,-4.5625)
+entity e142
+  Transform pos=(1.125,-1.375,1.3125)
+  Velocity linear=(5.5625,6.8125,4.1875)
+entity e143
+  Transform pos=(-2.3125,-1.25,-0.4375)
+  Velocity linear=(3.0625,-4.25,-2.5)
+entity e144 parent e119
+  Transform pos=(0.125,-2.0625,1.75)
+  Velocity linear=(3,5.75,2.0625)
+entity e145 parent e21
+  Transform pos=(0.0625,-2.9375,-0.75)
+  Velocity linear=(4.3125,5.0625,1.1875)
+entity e146
+  Transform pos=(1.4375,-0.5,-3)
+  Velocity linear=(1.4375,-1.875,2.125)
+entity e147
+  Transform pos=(-3.1875,-1.5625,-0.1875)
+  Velocity linear=(-6.1875,4.0625,7.5625)
+entity e148
+  Transform pos=(3.5,-2.125,-0.625)
+  Velocity linear=(-6.9375,3.25,3.8125)
+entity e149
+  Transform pos=(1.75,0.5,1.1875)
+  Velocity linear=(1.875,6.8125,7.875)
+entity e150
+  Transform pos=(-3.875,2.125,-1.875)
+  Velocity linear=(2.3125,-6.625,-2.5625)
+entity e151 parent e137
+  Transform pos=(0.375,-2.5,-2.6875)
+  Velocity linear=(2.625,-0.375,-4.4375)
+entity e152
+  Transform pos=(-3.8125,3.4375,0.375)
+  Velocity linear=(4.625,-3.4375,-7.375)
+entity e153
+  Transform pos=(0.3125,-2.9375,-0.875)
+  Velocity linear=(-4.0625,5.5,6)
+entity e154 parent e128
+  Transform pos=(-2.375,2.875,3.625)
+  Velocity linear=(4.4375,-1.8125,2.0625)
+entity e155 parent e124
+  Transform pos=(0.3125,0,-3.5625)
+  Velocity linear=(7.8125,-1,-5.1875)
+entity e156
+  Transform pos=(-3,2.5,-2.25)
+  Velocity linear=(7.1875,2.875,-2.8125)
+entity e157 parent e44
+  Transform pos=(-2.0625,-1.0625,-3.3125)
+  Velocity linear=(3,-1.5,1)
+entity e158
+  Transform pos=(-2.4375,-3.8125,1.75)
+  Velocity linear=(6.4375,2.1875,-7.4375)
+entity e159
+  Transform pos=(-1.9375,3.9375,3.625)
+  Velocity linear=(6.75,-6.4375,-5.25)
+entity e160
+  Transform pos=(3.5,3.75,2.125)
+  Velocity linear=(-5.8125,-0.75,-2.5625)
+entity e161
+  Transform pos=(0.25,-1.4375,1.9375)
+  Velocity linear=(-2.8125,6.6875,1.9375)
+entity e162
+  Transform pos=(-1.875,-2.1875,0.5)
+  Velocity linear=(0.8125,-4.1875,-2.25)
+entity e163 parent e68
+  Transform pos=(-0.8125,3.4375,-2.75)
+  Velocity linear=(0.6875,6.75,-6.5625)
+entity e164
+  Transform pos=(1.6875,1.625,-0.25)
+  Velocity linear=(-7.75,3.75,-1.6875)
+entity e165 parent e161
+  Transform pos=(-1.625,0.6875,3.4375)
+  Velocity linear=(-1.6875,-6.9375,0.1875)
+entity e166
+  Transform pos=(-1.875,-3.8125,-2.125)
+  Velocity linear=(-3.5,-6.875,-1.625)
+entity e167 parent e143
+  Transform pos=(-2.6875,-2.875,-3.375)
+  Velocity linear=(1.75,-3.8125,5.9375)
+entity e168
+  Transform pos=(2.125,2.375,-3.875)
+  Velocity linear=(5.25,-1.4375,5.125)
+entity e169
+  Transform pos=(0.75,-0.3125,-1.25)
+  Velocity linear=(-7.75,-1.625,1.0625)
+entity e170 parent e103
+  Transform pos=(-3.1875,3.0625,1.4375)
+  Velocity linear=(-3.125,5.5,-1.0625)
+entity e171
+  Transform pos=(-3.6875,-3.5625,-2.8125)
+  Velocity linear=(7.625,1,-0.3125)
+entity e172 parent e104
+  Transform pos=(-2.125,-1.5625,0.875)
+  Velocity linear=(7.625,-6.4375,-0.625)
+entity e173 parent e144
+  Transform pos=(3.4375,3.9375,1.5625)
+  Velocity linear=(-5.3125,6.0625,-5)
+entity e174
+  Transform pos=(1.5,-3,-0.0625)
+  Velocity linear=(-5.5625,-6.9375,0.4375)
+entity e175
+  Transform pos=(3.5625,1.5625,1.4375)
+  Velocity linear=(5.25,0.5625,4)
+entity e176 parent e157
+  Transform pos=(-2.3125,-1.75,-3.4375)
+  Velocity linear=(3,-2.8125,-3.5)
+entity e177
+  Transform pos=(-2.875,-1.1875,-3.3125)
+  Velocity linear=(-2.6875,7.875,2.5625)
+entity e178 parent e31
+  Transform pos=(2.9375,0.5,2.625)
+  Velocity linear=(-3.125,-7.8125,-2.3125)
+entity e179
+  Transform pos=(1,0.6875,1.25)
+  Velocity linear=(-5.125,2.9375,3.6875)
+entity e180
+  Transform pos=(3.875,0.5625,3.1875)
+  Velocity linear=(-3.75,-2.875,-4.8125)
+entity e181
+  Transform pos=(-1.6875,2.125,-0.625)
+  Velocity linear=(-5.5,0.6875,0.0625)
+entity e182
+  Transform pos=(0.875,2.5625,2.1875)
+  Velocity linear=(-2.75,3.9375,-3.5625)
+entity e183
+  Transform pos=(2.9375,0.125,-0.6875)
+  Velocity linear=(-6.375,2.4375,0.75)
+entity e184
+  Transform pos=(-3.0625,-0.5,1)
+  Velocity linear=(-5.875,7.4375,-5.4375)
+entity e185
+  Transform pos=(0.8125,1.5,1.5625)
+  Velocity linear=(-5.125,-0.25,6.0625)
+entity e186 parent e176
+  Transform pos=(3,3.25,-0.9375)
+  Velocity linear=(6,-1.125,4.5625)
+entity e187 parent e53
+  Transform pos=(-1.5,3.125,-0.9375)
+  Velocity linear=(6.25,0.375,0)
