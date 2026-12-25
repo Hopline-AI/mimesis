@@ -1,0 +1,114 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The camera against matrices worked out by hand, and its depth range. The expected matrices are `P · V`, with `V`
+//! the view from `pos` towards `target` with +Y up and `P` the projection with lanes `cot / aspect`, `cot`,
+//! `A = far / (near − far)`, `B = near · far / (near − far)` and `−1`; `cot` is the fixed-point value that
+//! `cot_half_fovy_follows_the_fixed_point_tables` pins.
+
+use crate::*;
+use components::Camera;
+use engine_lanes::{Floats, Mat4, Quad, QuadFlags, Vec3x8};
+use fixed::{Angle, Fx, Vec3};
+
+/// Entries and depths may differ from the hand-computed ones by this much.
+const TOLERANCE: f32 = 0.00001;
+
+fn metres(m: i16) -> Fx {
+    Fx { raw: m as i32 * 65536 }
+}
+
+fn at(x: i16, y: i16, z: i16) -> Vec3 {
+    Vec3 { x: metres(x), y: metres(y), z: metres(z) }
+}
+
+/// A camera at `pos` looking at `target`, `fov` degrees high, from `near` (raw) to `far` metres.
+fn camera(pos: Vec3, target: Vec3, fov: i16, near: i32, far: i16) -> Camera {
+    Camera { pos, target, fov: Angle::from_deg(metres(fov)), near: Fx { raw: near }, far: metres(far) }
+}
+
+fn matrix(cols: [[f32; 4]; 4]) -> Mat4 {
+    Mat4 {
+        cols: [
+            Quad::from_array(cols[0]),
+            Quad::from_array(cols[1]),
+            Quad::from_array(cols[2]),
+            Quad::from_array(cols[3]),
+        ],
+    }
+}
+
+/// Every entry within `TOLERANCE`. A NaN fails, since it is never below the bound.
+#[partial]
+fn close(got: &Mat4, want: &Mat4) -> bool {
+    let bound = Quad::all(TOLERANCE);
+    let mut within = QuadFlags::all(true);
+    for c in 0..4 {
+        let miss = got.cols[c] - want.cols[c];
+        within = within & miss.max(-miss).below(bound);
+    }
+    !(!within).any()
+}
+
+#[test]
+#[partial]
+fn cot_half_fovy_follows_the_fixed_point_tables() {
+    // tan(90° − fov/2) from 0004's sine table: within 1.1e-4 of the exact value at each of these.
+    let cot = |deg: i16| cot_half_fovy(Angle::from_deg(metres(deg))).raw;
+    assert!(cot(90) == 65536);
+    assert!(cot(60) == 113519 && cot(120) == 37842);
+    assert!(cot(10) == 749256 && cot(45) == 158214);
+}
+
+#[test]
+#[partial]
+fn view_proj_matches_matrices_worked_out_by_hand() {
+    // At the origin looking down −z, 90° high on a square viewport, 1 to 101 m: V is the identity, cot is 1 and
+    // A = B = −1.01.
+    let c = camera(at(0, 0, 0), at(0, 0, -10), 90, 65536, 101);
+    let want = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.00999999, -1.0],
+        [0.0, 0.0, -1.00999999, 0.0],
+    ];
+    assert!(close(&view_proj(&c, 1.0), &matrix(want)));
+    // 5 m back and 2 m up looking down −z, 60° high on 16:9, 0.5 to 100 m: V moves the world by (0, −2, −5), so the
+    // last column is (0, −2 · cot, −5 · A + B, 5), with cot = 113519 / 65536.
+    let c = camera(at(0, 2, 5), at(0, 2, 0), 60, 32768, 100);
+    let want = [
+        [0.974341393, 0.0, 0.0, 0.0],
+        [0.0, 1.73216248, 0.0, 0.0],
+        [0.0, 0.0, -1.00502515, -1.0],
+        [0.0, -3.46432495, 4.52261305, 5.0],
+    ];
+    assert!(close(&view_proj(&c, 1.7777778), &matrix(want)));
+    // 10 m up and 10 m back looking down at the origin, 120° high on 2:1, 0.25 to 900 m: with a = 1/√2, V's rows are
+    // (1, 0, 0, 0), (0, a, −a, 0), (0, a, a, −20a) and (0, 0, 0, 1), and cot = 37842 / 65536.
+    let c = camera(at(0, 10, 10), at(0, 0, 0), 120, 16384, 900);
+    let want = [
+        [0.288711548, 0.0, 0.0, 0.0],
+        [0.0, 0.408299774, -0.707303226, -0.707106769],
+        [0.0, -0.408299774, -0.707303226, -0.707106769],
+        [0.0, 0.0, 13.8959961, 14.1421356],
+    ];
+    assert!(close(&view_proj(&c, 2.0), &matrix(want)));
+}
+
+#[test]
+#[partial]
+fn the_near_plane_is_depth_0_and_the_far_plane_depth_1() {
+    // The second camera above: the near plane is at z = 4.5 and the far plane at z = −95. Four points on each, inside
+    // the frustum.
+    let c = camera(at(0, 2, 5), at(0, 2, 0), 60, 32768, 100);
+    let points = Vec3x8 {
+        x: Floats::from_array([0.0, 0.1, -0.2, 0.25, 0.0, 10.0, -30.0, 50.0]),
+        y: Floats::from_array([2.0, 2.1, 1.9, 2.2, 2.0, 20.0, -10.0, 30.0]),
+        z: Floats::from_array([4.5, 4.5, 4.5, 4.5, -95.0, -95.0, -95.0, -95.0]),
+    };
+    let (clip, w) = view_proj(&c, 1.7777778).transform_points(&points);
+    let miss = clip.z / w - Floats::from_array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    assert!(!(!miss.max(-miss).below(Floats::all(TOLERANCE))).any());
+    // And all eight are in front of the camera.
+    assert!(!(!w.is_positive()).any());
+}

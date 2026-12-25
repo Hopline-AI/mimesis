@@ -1,0 +1,33 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The camera (specs/0007-render-audio.md, "Camera, resources, lights, fog"). `Camera` is a fixed-point schema
+//! component (`pos`, `target`, `fov`, `near`, `far`; up is +Y). Its fields become `f32` only here, through
+//! engine_lanes' exact conversion, and `cot(fov / 2)` comes from fixed-point trigonometry.
+
+use components::Camera;
+use engine_lanes::{Mat4, quad_from_fx};
+use fixed::{Angle, Fx, Vec3, Vec4};
+
+/// A quarter turn, in BAM.
+const QUARTER: u16 = 16384;
+
+/// `cot(fov / 2)`, as the tangent of what half the fov leaves of a quarter turn: fixed point, truncated as
+/// `Angle::tan_clamped` truncates.
+pub fn cot_half_fovy(fov: Angle) -> Fx {
+    Angle { bam: QUARTER }.sub(Angle { bam: fov.bam / 2 }).tan_clamped()
+}
+
+/// `v` as three floats.
+fn point(v: Vec3) -> [f32; 3] {
+    let q = quad_from_fx(Vec4 { x: v.x, y: v.y, z: v.z, w: Fx::ZERO });
+    [q.get(0), q.get(1), q.get(2)]
+}
+
+/// The view-projection matrix of `c` for a viewport `aspect` times as wide as it is high: right-handed, from `pos`
+/// towards `target` with +Y up, and depth 0 at `near` and 1 at `far` (Vulkan).
+pub fn view_proj(c: &Camera, aspect: f32) -> Mat4 {
+    let lens = quad_from_fx(Vec4 { x: cot_half_fovy(c.fov), y: c.near, z: c.far, w: Fx::ZERO });
+    let view = Mat4::look_at(point(c.pos), point(c.target), [0.0, 1.0, 0.0]);
+    Mat4::perspective(lens.get(0), aspect, lens.get(1), lens.get(2)).mul(&view)
+}
