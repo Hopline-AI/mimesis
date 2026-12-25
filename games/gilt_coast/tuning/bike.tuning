@@ -1,0 +1,17 @@
+mimesis-tuning 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The motorcycle's tuning (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"), with 0013's defaults. Speeds are in
+# m/s, accelerations in m/s², drag per metre, turn_k in rad/s, lean_rate per second, offroad_vmax a factor of v_max,
+# grip_rate and drift_rate per tick. The ranges are BikeTuning's in engine/sim/components.txt; a value outside one is
+# TUN005. A key left out keeps its default.
+v_max = 62
+a_max = 9
+brake = 14
+drag = 0.0004
+turn_k = 1.4
+lean_rate = 4
+offroad_vmax = 0.55
+grip_rate = 0.25
+drift_rate = 0.06

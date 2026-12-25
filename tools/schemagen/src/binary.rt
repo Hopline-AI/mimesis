@@ -125,6 +125,10 @@ pub fn specs(schema: &Schema, out: &mut String) {
         for (variant, value) in &e.variants {
             out.push_str(&format!("value-{n} Rattle.components.types.{variant} = {value}\n"));
         }
+        let reader = member(Kind::Component, n);
+        out.push_str(&format!("\n-- The bytes that a `{n}` is written as, which `get_{reader}` reads.\n"));
+        out.push_str(&format!("abbrev pub enc-{n} : generated-types-{n} → List ℕ\n"));
+        out.push_str(&format!("enc-{n} x = enc-{} (value-{n} x)\n", if e.wide { "u16" } else { "u8" }));
     }
     for def in &schema.defs {
         let t = &def.name;
@@ -183,14 +187,34 @@ fn puts(ty: Ty, v: &str, schema: &Schema) -> Vec<String> {
 /// What reads a field back, or returns `None` from `decode_T`.
 fn get(ty: Ty, schema: &Schema) -> String {
     match ty {
-        Ty::Enum(e) => {
-            let en = &schema.enums[e];
-            let arms: Vec<String> =
-                en.variants.iter().map(|(name, value)| format!("{value} => {}::{name}", en.name)).collect();
-            format!("match r.get_{}()? {{ {}, _ => return None }}", wide(schema, e), arms.join(", "))
-        }
+        Ty::Enum(e) => format!("get_{}(r)?", member(Kind::Component, &schema.enums[e].name)),
         Ty::Array(..) => format!("get_{}(r)?", list(ty)),
         _ => format!("r.get_{}()?", codec(ty)),
+    }
+}
+
+/// The enums that some type's field holds, by index.
+fn used_enums(schema: &Schema) -> Vec<usize> {
+    let used = |e: usize| schema.defs.iter().any(|d| d.fields.iter().any(|f| f.ty == Ty::Enum(e)));
+    (0..schema.enums.len()).filter(|&e| used(e)).collect()
+}
+
+/// Each enum's reader: its number, as the variant it names. Its own contract keeps the decoders a plain chain of
+/// reads, one per field, which `proofs` writes out.
+fn enum_readers(schema: &Schema, out: &mut String) {
+    for e in used_enums(schema) {
+        let en = &schema.enums[e];
+        let (n, snake, w) = (&en.name, member(Kind::Component, &en.name), wide(schema, e));
+        out.push_str(&format!("\n/// A `{n}` from its number, or `None` if the bytes end or no variant has it.\n"));
+        out.push_str(&format!("#[total]\npub fn get_{snake}(r: &mut Reader) -> Option<{n}>\n"));
+        out.push_str("    ensures {\n        (r.new.bytes ≡ r.old.bytes)\n");
+        out.push_str(&format!("            × Reads any enc_{n} r.old.bytes.now r.old.at r.new.at result\n"));
+        out.push_str("    }\n{\n");
+        out.push_str(&format!("    match r.get_{w}()? {{\n"));
+        for (variant, value) in &en.variants {
+            out.push_str(&format!("        {value} => Some({n}::{variant}),\n"));
+        }
+        out.push_str("        _ => None,\n    }\n}\n");
     }
 }
 
@@ -209,14 +233,21 @@ ghost { from Rattle.components.specs.Codec use Reads };
 ",
     );
     if !schema.defs.is_empty() {
-        let names: Vec<String> =
+        let mut names: Vec<String> =
             schema.defs.iter().map(|d| format!("fits-{0} as fits_{0}, enc-{0} as enc_{0}", d.name)).collect();
+        names.extend(used_enums(schema).iter().map(|&e| format!("enc-{0} as enc_{0}", schema.enums[e].name)));
         let names = names.join(",\n        ");
         out.push_str(&format!("ghost {{\n    from Rattle.components.specs.Gen use\n        {names}\n}};\n"));
     }
     let lists = arrays(schema);
+    if lists.is_empty() && !used_enums(schema).is_empty() {
+        out.push_str("ghost { from Rattle.components.specs.Codec use any };\n");
+    }
     if !lists.is_empty() {
         let mut names = vec!["enc-list as enc_list", "fits-list as fits_list"];
+        if !used_enums(schema).is_empty() {
+            names.push("any");
+        }
         for ty in &lists {
             let Ty::Array(elem, _) = ty else { continue };
             names.push(match elem {
@@ -235,6 +266,7 @@ ghost { from Rattle.components.specs.Codec use Reads };
         }
     }
     list_codecs(schema, &mut out);
+    enum_readers(schema, &mut out);
     for def in &schema.defs {
         let (t, snake) = (&def.name, member(Kind::Component, &def.name));
         let empty = def.fields.is_empty();
@@ -443,15 +475,15 @@ fn enc_term(ty: Ty, name: &str, schema: &Schema) -> String {
     }
 }
 
-/// Whether a type's decoder is a plain chain of reads, one per field, that `proofs` can write out. The tactic proves
-/// one with an enum field, whose read ends in a `match`.
+/// Whether a type's decoder is a chain of reads, one per field, that `proofs` writes out: any with a field.
 fn chained(def: &crate::schema::Def) -> bool {
-    !def.fields.is_empty() && def.fields.iter().all(|f| !matches!(f.ty, Ty::Enum(_)))
+    !def.fields.is_empty()
 }
 
 /// The call that writes or reads a field, as a goal names it before its number.
 fn call(dir: &str, ty: Ty, schema: &Schema) -> String {
     match ty {
+        Ty::Enum(e) if dir == "get" => format!("get_{}", member(Kind::Component, &schema.enums[e].name)),
         Ty::Enum(e) => format!("{dir}_{}", wide(schema, e)),
         Ty::Array(..) => format!("{dir}_{}", list(ty)),
         _ => format!("{dir}_{}", codec(ty)),
@@ -680,6 +712,10 @@ pub fn proofs(schema: &Schema, list: &str) -> String {
     if !arrays(schema).is_empty() {
         out.push_str("from Rattle.components.crate.proofs.Codec use\n");
         out.push_str("    enc-end, enc-next, read-cons, read-cons-head, read-cons-tail, read-nil\n");
+    }
+    let values: Vec<String> = used_enums(schema).iter().map(|&e| format!("value-{}", schema.enums[e].name)).collect();
+    if !values.is_empty() {
+        out.push_str(&format!("from Rattle.components.specs.Gen use {}\n", values.join(", ")));
     }
     out.push_str("from std.List use append-nil, append_assoc\nfrom std.Path use ap\n");
     out.push_str(&body);

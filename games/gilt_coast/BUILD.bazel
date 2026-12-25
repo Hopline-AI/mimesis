@@ -1,0 +1,9 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Gilt Coast, the flagship racer (specs/0013-gilt-coast.md). So far its data files.
+
+exports_files(
+    ["tuning/bike.tuning"],
+    visibility = ["//engine/sim/bike:__pkg__"],
+)

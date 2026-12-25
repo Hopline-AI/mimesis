@@ -1,0 +1,58 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# sim_bike: the motorcycle (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"). So far its tuning file.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_library(
+    name = "sim_bike",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/components",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/textio",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":sim_bike",
+)
+
+# The game's tuning file reads and holds 0013's defaults, and each file in testdata/bad/ fails with the code and at
+# the line its name gives.
+sh_test(
+    name = "fixtures",
+    size = "small",
+    srcs = ["tests/fixtures_test.sh"],
+    args = [
+        "$(rootpath //engine/sim/bike/check:tuningcheck)",
+        "$(rootpath //games/gilt_coast:tuning/bike.tuning)",
+        "engine/sim/bike/testdata/bad",
+    ],
+    data = [
+        "//engine/sim/bike/check:tuningcheck",
+        "//games/gilt_coast:tuning/bike.tuning",
+    ] + glob(["testdata/**"]),
+)
+
+test_suite(
+    name = "tuning_tests",
+    tests = [
+        ":fixtures",
+        ":unit",
+    ],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":fixtures",
+        ":unit",
+    ],
+)

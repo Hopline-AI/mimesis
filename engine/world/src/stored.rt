@@ -108,6 +108,16 @@ pub fn encode_set<T: Stored>(id: u16, set: &SparseSet<T>, out: &mut Vec<u8>) {
     }
 }
 
+/// Takes `e`'s value out of `set`, if it has one. What stays was there, so it stays in range: the generated
+/// `despawn_T` calls this rather than `SparseSet::remove`, so its proof never unfolds `T`'s range.
+#[total]
+pub fn remove<T: Stored>(set: &mut SparseSet<T>, e: Entity)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    set.remove(e);
+}
+
 /// Reads what `encode_set` wrote into `set`, refusing a value outside its range, so every value that `set` holds
 /// stays in range.
 #[total]

@@ -1,0 +1,12 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The motorcycle (specs/0006-sim-physics.md, "Motorcycle (sim_bike)"). So far its tuning file: `read_tuning` reads
+//! games/gilt_coast/tuning/bike.tuning into the `BikeTuning` resource, and `write_tuning` writes one back.
+
+mod tuning;
+
+pub use tuning::{read_tuning, write_tuning, HEADER, KEYS};
+
+#[cfg(test)]
+mod tuning_tests;

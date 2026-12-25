@@ -1,0 +1,108 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::tuning::{get, set};
+use crate::*;
+use components::BikeTuning;
+use diag::Diagnostic;
+use fixed::Fx;
+use std::vec::Vec;
+use textio::write_fx;
+
+/// The first diagnostic's code, line and column, or `no err` if `text` reads.
+fn first(text: &[u8]) -> ([u8; 6], u32, u32) {
+    match read_tuning(text) {
+        Ok(_) => (*b"no err", 0, 0),
+        Err(ds) => match ds.first() {
+            Some(d) => (d.code, d.line, d.col),
+            None => (*b"empty!", 0, 0),
+        },
+    }
+}
+
+fn all(text: &[u8]) -> Vec<Diagnostic> {
+    match read_tuning(text) {
+        Ok(_) => Vec::new(),
+        Err(ds) => ds,
+    }
+}
+
+/// A file that sets `KEYS[k]` to `raw` on its second line.
+fn one(k: usize, raw: i32) -> Vec<u8> {
+    assert!(k < 9);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"mimesis-tuning 1\n");
+    out.extend_from_slice(KEYS[k].0.as_bytes());
+    out.extend_from_slice(b" = ");
+    write_fx(&mut out, Fx { raw });
+    out.push(b'\n');
+    out
+}
+
+#[test]
+fn keys_hold_the_schema_ranges_exactly() {
+    for k in 0..9 {
+        let (_, lo, hi) = KEYS[k];
+        let mut t = BikeTuning::default();
+        set(&mut t, k, Fx { raw: lo });
+        assert!(t.in_range() && get(&t, k).raw == lo);
+        set(&mut t, k, Fx { raw: hi });
+        assert!(t.in_range());
+        set(&mut t, k, Fx { raw: hi + 1 });
+        assert!(!t.in_range());
+        set(&mut t, k, Fx { raw: lo - 1 });
+        assert!(!t.in_range());
+    }
+    assert!(BikeTuning::default().in_range());
+}
+
+#[test]
+fn the_defaults_round_trip_and_a_file_sets_only_what_it_names() {
+    let d = BikeTuning::default();
+    let text = write_tuning(&d);
+    assert!(text.starts_with(b"mimesis-tuning 1\nv_max = 62\na_max = 9\nbrake = 14\ndrag = 0.0004\n"));
+    assert!(read_tuning(&text).unwrap() == d);
+    let t = read_tuning(b"mimesis-tuning 1\n# faster\nv_max = 70.5\n\ndrift_rate=0.1\n").unwrap();
+    assert!(t.v_max.raw == 4620288 && t.drift_rate.raw == 6554 && t.a_max == d.a_max && t.drag == d.drag);
+    // CRLF line ends, and spaces around the `=`, read the same.
+    assert!(read_tuning(b"mimesis-tuning 1\r\n  v_max   =  70.5  \r\n").unwrap().v_max.raw == 4620288);
+    assert!(read_tuning(b"mimesis-tuning 1\n").unwrap() == d);
+}
+
+#[test]
+fn each_out_of_range_key_gives_tun005_at_its_line_and_value() {
+    for k in 0..9 {
+        let (_, lo, hi) = KEYS[k];
+        assert!(first(&one(k, hi)) == (*b"no err", 0, 0));
+        assert!(first(&one(k, lo)) == (*b"no err", 0, 0));
+        let col = KEYS[k].0.len() as u32 + 4;
+        assert!(first(&one(k, hi + 1)) == (*b"TUN005", 2, col));
+        assert!(first(&one(k, lo - 1)) == (*b"TUN005", 2, col));
+    }
+    // Beyond what an Fx holds is out of range too.
+    assert!(first(b"mimesis-tuning 1\nv_max = 40000\n") == (*b"TUN005", 2, 9));
+    let ds = all(b"mimesis-tuning 1\nv_max = 81\n");
+    assert!(ds.len() == 1 && ds[0].message.as_bytes() == b"`v_max` is outside its range");
+    assert!(ds[0].fix.as_bytes() == b"give `v_max` a value from 20 to 80");
+}
+
+#[test]
+fn each_problem_has_its_code_line_and_column() {
+    assert!(first(b"") == (*b"TUN001", 1, 1));
+    assert!(first(b"v_max = 62\n") == (*b"TUN001", 1, 1));
+    assert!(first(b"mimesis-tuning 2\n") == (*b"TUN001", 1, 1));
+    assert!(first(b"# tuning\nmimesis-tuning 1 x\n") == (*b"TUN001", 2, 1));
+    assert!(first(b"mimesis-tuning 1\nv_max 62\n") == (*b"TUN002", 2, 7));
+    assert!(first(b"mimesis-tuning 1\nv_max = fast\n") == (*b"TUN002", 2, 9));
+    assert!(first(b"mimesis-tuning 1\nv_max = 62 m/s\n") == (*b"TUN002", 2, 12));
+    assert!(first(b"mimesis-tuning 1\n= 62\n") == (*b"TUN002", 2, 1));
+    assert!(first(b"mimesis-tuning 1\nvmax = 62\n") == (*b"TUN003", 2, 1));
+    assert!(first(b"mimesis-tuning 1\n  vmax = 62\n") == (*b"TUN003", 2, 3));
+    assert!(first(b"mimesis-tuning 1\nv_max = 62\nbrake = 10\nv_max = 60\n") == (*b"TUN004", 4, 1));
+    let ds = all(b"mimesis-tuning 1\nv_max = 62\nv_max = 60\n");
+    assert!(ds.len() == 1 && ds[0].fix.as_bytes() == b"remove one of the two lines; the first is line 2");
+    // Every line's problem is reported, not only the first.
+    let ds = all(b"mimesis-tuning 1\nvmax = 1\nv_max = 1\ndrag = x\n");
+    assert!(ds.len() == 3 && ds[0].code == *b"TUN003" && ds[1].code == *b"TUN005" && ds[2].code == *b"TUN002");
+    assert!(ds[1].line == 3 && ds[2].line == 4);
+}

@@ -4,3 +4,4 @@
 # The schema files, in order (specs/0009-assets-schema.md). After editing any of them, run
 # `bazel run //tools/schemagen`.
 engine/schema/components.txt
+engine/sim/components.txt

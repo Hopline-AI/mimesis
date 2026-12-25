@@ -251,7 +251,7 @@ fn the_snapshot_body_round_trips_in_dense_order() {
     let (mut w, e, f) = world();
     // Removing and re-inserting puts `e`'s Transform after `f`'s, so dense order isn't index order.
     let t = *w.transform.get(e).unwrap();
-    w.transform.remove(e);
+    crate::stored::remove(&mut w.transform, e);
     put(&mut w.transform, e, t);
     assert!(w.transform.index_of(f) == Some(0));
     let mut bytes = Vec::new();

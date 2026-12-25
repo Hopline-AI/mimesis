@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 131] = [
+pub static CODES: [Entry; 136] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -144,6 +144,11 @@ pub static CODES: [Entry; 131] = [
     Entry { code: *b"TRK021", severity: Some(Severity::Error), meaning: "checkpoints not increasing, or fewer than 2 on a loop" },
     Entry { code: *b"TRK022", severity: Some(Severity::Error), meaning: "laps given without close" },
     Entry { code: *b"TRK030", severity: Some(Severity::Warning), meaning: "generator could not meet the whole request" },
+    Entry { code: *b"TUN001", severity: Some(Severity::Error), meaning: "a tuning file doesn't start with the line mimesis-tuning 1" },
+    Entry { code: *b"TUN002", severity: Some(Severity::Error), meaning: "tuning syntax error" },
+    Entry { code: *b"TUN003", severity: Some(Severity::Error), meaning: "unknown tuning key" },
+    Entry { code: *b"TUN004", severity: Some(Severity::Error), meaning: "tuning key set twice" },
+    Entry { code: *b"TUN005", severity: Some(Severity::Error), meaning: "tuning value out of range" },
 ];
 
 #[total]

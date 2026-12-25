@@ -1,0 +1,37 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Reads a tuning file on stdin. Exits 0 after printing its canonical text, 1 after printing its diagnostics as
+//! JSON lines, and 3 on an IO error. `tuningcheck --defaults` prints the defaults' canonical text instead.
+
+use components::BikeTuning;
+use std::io::{self, Read, Write};
+
+// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls, `read_tuning`,
+// `write_tuning` and `write_json`, are proved.
+#[unconfined]
+fn main() -> u8 {
+    let defaults = std::env::args().nth(1).as_deref() == Some("--defaults");
+    let (out, code) = if defaults {
+        (sim_bike::write_tuning(&BikeTuning::default()), 0)
+    } else {
+        let mut text = Vec::new();
+        if io::stdin().read_to_end(&mut text).is_err() {
+            return 3;
+        }
+        match sim_bike::read_tuning(text.as_slice()) {
+            Ok(t) => (sim_bike::write_tuning(&t), 0),
+            Err(diags) => {
+                let mut out = Vec::new();
+                for d in diags.iter() {
+                    diag::write_json(d, &mut out);
+                }
+                (out, 1)
+            }
+        }
+    };
+    if io::stdout().write_all(out.as_slice()).is_err() {
+        return 3;
+    }
+    code
+}
