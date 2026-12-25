@@ -1,0 +1,132 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The off-road and rail constraints, through `bike_step`, on a 5 km straight: road 9 m wide with a 1.5 m shoulder,
+//! so the half width is 4.5 m and the rails stand 6 m from the centreline.
+
+use crate::*;
+use components::{Attack, Bike, BikeMode, BikeTuning, Controls};
+use fixed::{Angle, Fx};
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+/// 5° and 30°, in BAM; 64,626 is -5°.
+const FIVE: u16 = 910;
+const THIRTY: u16 = 5461;
+
+/// The straight with `barrier` on its right side; the left keeps the default guardrail.
+#[partial]
+fn straight(barrier: &str) -> Track {
+    let mut text = String::from(
+        "mimesis-track 1
+track \"Straight\"
+start 0 0 0 heading 0
+segment straight 2000
+segment straight 2000
+segment straight 1000
+",
+    );
+    text.push_str(barrier);
+    match parse(text.as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// A riding bike `d` from the centreline, heading and moving at `angle`, at `speed`.
+#[partial]
+fn bike(d: i64, angle: u16, speed: i64, mode: BikeMode) -> Bike {
+    assert!(-12 * M <= d && d <= 12 * M && 0 <= speed && speed <= 80 * M);
+    Bike {
+        s: Fx { raw: (100 * M) as i32 },
+        d: Fx { raw: d as i32 },
+        heading: Angle { bam: angle },
+        course: Angle { bam: angle },
+        speed: Fx { raw: speed as i32 },
+        mode,
+        ..Bike::default()
+    }
+}
+
+/// One tick with no input and no drag, checking the ranges `bike_step` requires and ensures.
+#[partial]
+fn tick(b: Bike, track: &Track) -> Bike {
+    let t = BikeTuning { drag: Fx { raw: 0 }, ..BikeTuning::default() };
+    let c = Controls { throttle: Fx { raw: 0 }, brake: Fx { raw: 0 }, steer: b.lean, attack: Attack::None };
+    assert!(b.in_range() && t.in_range());
+    let next = bike_step(b, c, &t, track);
+    assert!(next.in_range());
+    next
+}
+
+#[test]
+#[partial]
+fn past_the_half_width_the_bike_wobbles_and_steers_at_six_tenths() {
+    let track = straight("");
+    let b = tick(bike(5 * M, 0, 20 * M, BikeMode::Riding), &track);
+    assert!(b.mode == BikeMode::Wobble && b.timer == 0);
+    // Full lean at 20 m/s turns 121.7 BAM a tick riding; wobbling, 0.6 of that: 73.
+    let lean = Bike { lean: Fx { raw: 65536 }, ..bike(5 * M, 0, 20 * M, BikeMode::Wobble) };
+    assert!(tick(lean, &track).heading.bam == 73);
+    // Back on the road it rides again, once a glance's wobble has run out.
+    assert!(tick(bike(4 * M, 0, 20 * M, BikeMode::Wobble), &track).mode == BikeMode::Riding);
+    let shaken = tick(Bike { timer: 5, ..bike(0, 0, 20 * M, BikeMode::Wobble) }, &track);
+    assert!(shaken.mode == BikeMode::Wobble && shaken.timer == 4);
+}
+
+#[test]
+#[partial]
+fn a_gentle_hit_glances_off_the_guardrail() {
+    let track = straight("");
+    for side in 0..2 {
+        let (d, angle, sign): (i64, u16, i64) = if side == 0 { (392561, FIVE, 1) } else { (-392561, 64626, -1) };
+        // 25 m/s at 5° crosses the rail at 6 m within the tick.
+        let b = tick(bike(d, angle, 25 * M, BikeMode::Riding), &track);
+        assert!(b.d.raw as i64 == 6 * M * sign && b.mode == BikeMode::Wobble && b.timer == 20);
+        // 15 % of the speed lost, the course turned along the rail and the lateral velocity, 25 · sin 5° = 2.18 m/s,
+        // reflected at 0.3: 0.654 m/s away from the rail.
+        assert!(b.speed.raw as i64 == 25 * M * 85 / 100 && b.course.bam == 0);
+        let away = -(b.v_lat.raw as i64) * sign;
+        assert!(42640 <= away && away <= 43040);
+    }
+}
+
+#[test]
+#[partial]
+fn a_steep_or_fast_hit_crashes() {
+    let track = straight("");
+    let steep = tick(bike(392561, THIRTY, 25 * M, BikeMode::Riding), &track);
+    assert!(steep.mode == BikeMode::Crashing && steep.d.raw as i64 == 6 * M);
+    let fast = tick(bike(392561, FIVE, 35 * M, BikeMode::Riding), &track);
+    assert!(fast.mode == BikeMode::Crashing && fast.d.raw as i64 == 6 * M);
+    // Riding along the rail, or already crashing, is only held there.
+    let along = tick(bike(6 * M, 0, 25 * M, BikeMode::Riding), &track);
+    assert!(along.mode == BikeMode::Wobble && along.d.raw as i64 == 6 * M && along.speed.raw as i64 == 25 * M);
+    let down = tick(bike(400000, FIVE, 10 * M, BikeMode::Crashing), &track);
+    assert!(down.mode == BikeMode::Crashing && down.d.raw as i64 == 6 * M);
+}
+
+#[test]
+#[partial]
+fn a_sea_side_crashes_on_contact_and_a_side_with_no_barrier_runs_off_to_12_m() {
+    let sea = straight("barrier sea side right\n");
+    let b = tick(bike(392561, FIVE, 10 * M, BikeMode::Riding), &sea);
+    assert!(b.mode == BikeMode::Crashing && b.d.raw as i64 == 6 * M);
+    // The left side is still a guardrail.
+    let left = tick(bike(-392561, 64626, 25 * M, BikeMode::Riding), &sea);
+    assert!(left.mode == BikeMode::Wobble && left.d.raw as i64 == -6 * M);
+    // The rail is the one where the tick ends: from s = 100.9 m, a guardrail, the bike crosses into the sea at 101.
+    let span = straight("barrier sea side right from 101 to 200\n");
+    let b = tick(Bike { s: Fx { raw: 6612582 }, ..bike(392561, FIVE, 25 * M, BikeMode::Riding) }, &span);
+    assert!(b.s.raw as i64 > 101 * M && b.mode == BikeMode::Crashing);
+    let open = straight("barrier none side right\n");
+    let b = tick(bike(392561, FIVE, 25 * M, BikeMode::Riding), &open);
+    assert!(b.mode == BikeMode::Wobble && b.d.raw as i64 > 6 * M && b.speed.raw as i64 == 25 * M);
+    let b = tick(bike(12 * M - 1000, FIVE, 25 * M, BikeMode::Riding), &open);
+    assert!(b.mode == BikeMode::Wobble && b.timer == 20 && b.d.raw as i64 == 12 * M);
+    assert!(b.speed.raw as i64 == 25 * M * 85 / 100);
+}

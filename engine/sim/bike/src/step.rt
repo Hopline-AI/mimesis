@@ -10,6 +10,8 @@ use components::{Bike, BikeMode, BikeTuning, Controls};
 use fixed::{Angle, Fx, Fxw};
 use track::Track;
 
+use crate::constrain::{offroad, rails};
+
 ghost { from Rattle.sim_bike.specs.Bike use BikeInRange, TuningInRange };
 
 /// One metre, one second or 1/m, raw.
@@ -24,13 +26,15 @@ const HZ: i64 = 60;
 const BAM_PER_RAD_X1000: i64 = 10430378;
 /// A drift's yaw gain, ×1.3, raw.
 const DRIFT_YAW: i64 = 85197;
+/// A wobbling bike's steering, ×0.6, raw.
+const WOBBLE_YAW: i64 = 39322;
 /// The slip under which a drift settles: 4°, in BAM.
 const SETTLED: i64 = 728;
 /// Ticks of settled slip that end a drift.
 const SETTLE_TICKS: u16 = 10;
 
 #[total]
-fn clamp(v: i64, lo: i64, hi: i64) -> i64
+pub(crate) fn clamp(v: i64, lo: i64, hi: i64) -> i64
     requires { lo ≤ℤ hi }
     ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
 {
@@ -64,7 +68,7 @@ fn turn(bam: i64) -> Angle {
 
 /// `a` as a signed number of BAM, the short way round: in `-32768..32768`.
 #[total]
-fn signed(a: Angle) -> i64
+pub(crate) fn signed(a: Angle) -> i64
     ensures { ((pos 0 -ℤ pos 32768) ≤ℤ result) × (result <ℤ pos 32768) }
 {
     let bam = a.bam as i64;
@@ -101,7 +105,7 @@ pub fn longitudinal(speed: Fx, off_road: bool, c: &Controls, t: &BikeTuning) -> 
 
 /// Phase 2, lean and yaw: `lean` moves towards `steer` by at most `LEAN_RATE · dt`, and the heading turns at
 /// `gain · TURN_K · lean / (1 + speed/20)` rad/s, + to the right, rounded to the nearest BAM each tick. `gain` is 1
-/// (raw 65536), or 1.3 in a drift.
+/// (raw 65536), 1.3 in a drift or 0.6 wobbling.
 #[total]
 pub fn lean_yaw(lean: Fx, heading: Angle, steer: Fx, speed: Fx, gain: i64, t: &BikeTuning) -> (Fx, Angle)
     ensures { ((pos 0 -ℤ pos 65536) ≤ℤ result.0.raw) × (result.0.raw ≤ℤ pos 65536) }
@@ -195,8 +199,8 @@ pub fn kinematics(b: Bike, kappa: Fx, track: &Track) -> Bike
     }
 }
 
-/// One tick of the motorcycle on `track`: 0006's phases in order. The wheelie (#106) and the off-road and rail
-/// constraints (#104) slot in between them.
+/// One tick of the motorcycle on `track`: 0006's phases in order, the constraints on the road where the bike ends
+/// up. The wheelie (#106) slots in after grip and drift.
 #[total]
 pub fn bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike
     requires { BikeInRange b × TuningInRange t.now }
@@ -208,9 +212,12 @@ pub fn bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike
     let speed = longitudinal(b.speed, off_road, &c, t);
     let gain = match b.mode {
         BikeMode::Drifting => DRIFT_YAW,
+        BikeMode::Wobble => WOBBLE_YAW,
         _ => M,
     };
     let (lean, heading) = lean_yaw(b.lean, b.heading, c.steer, speed, gain, t);
     let b = grip_drift(Bike { speed, lean, heading, ..b }, &c, t);
-    kinematics(b, road.curvature, track)
+    let b = kinematics(b, road.curvature, track);
+    let here = track.sample_at(b.s);
+    rails(offroad(b, here.half_width), &here)
 }

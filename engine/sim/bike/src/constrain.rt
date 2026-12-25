@@ -1,0 +1,94 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The off-road and rail constraints (specs/0006-sim-physics.md, "Motorcycle (sim_bike)", steps 6 and 7), each
+//! keeping `BikeInRange` like the other phases.
+
+use components::{Bike, BikeMode};
+use fixed::{Angle, Fx};
+use track::{Barrier, SampleLerp};
+
+use crate::step::{clamp, signed};
+
+ghost { from Rattle.sim_bike.specs.Bike use BikeInRange };
+
+const M: i64 = 65536;
+/// The furthest the road and its shoulder reach from the centreline: 11 m (0009's grammar).
+const MAX_EDGE: i64 = 11 * M;
+/// Where the runoff beside a side with no barrier ends and acts as a wall: 12 m.
+const RUNOFF: i64 = 12 * M;
+/// The steepest course a rail is glanced off: 0.35 rad (about 20°), in BAM.
+const STEEPEST: i64 = 3651;
+/// The fastest a rail is glanced off: 30 m/s.
+const FASTEST: i64 = 30 * M;
+/// Ticks of wobble after a glance.
+const GLANCE_WOBBLE: u16 = 20;
+
+/// Step 6, off-road: past `half_width` the bike wobbles for as long as it stays there. Back on the road it rides
+/// again, once any wobble from a glance (`timer`, counting down) has run out.
+#[total]
+pub fn offroad(b: Bike, half_width: Fx) -> Bike
+    requires { BikeInRange b }
+    ensures { BikeInRange result }
+{
+    let edge = clamp(half_width.raw as i64, 0, MAX_EDGE);
+    let off = b.d.raw as i64 > edge || (b.d.raw as i64) < -edge;
+    match b.mode {
+        BikeMode::Riding | BikeMode::Drifting | BikeMode::Wheelie => {
+            if off { Bike { mode: BikeMode::Wobble, timer: 0, ..b } } else { b }
+        }
+        BikeMode::Wobble => {
+            let timer = if b.timer > 0 { b.timer - 1 } else { 0 };
+            if off || timer > 0 { Bike { timer, ..b } } else { Bike { mode: BikeMode::Riding, timer: 0, ..b } }
+        }
+        _ => b,
+    }
+}
+
+/// Step 7, rails: on a guardrail or wall side `d` stops at `half_width + shoulder`, and on a side with no barrier
+/// at 12 m. Hitting it steeper than 0.35 rad or faster than 30 m/s crashes; a gentler hit glances off, with the
+/// lateral velocity reflected at restitution 0.3 (as `v_lat`, the course turned along the rail), 15 % of the speed
+/// lost and 20 ticks of wobble. A sea side crashes on contact. A bike moving away from the rail, or not under its
+/// own control, is only held there.
+#[total]
+pub fn rails(b: Bike, road: &SampleLerp) -> Bike
+    requires { BikeInRange b }
+    ensures { BikeInRange result }
+{
+    let right = b.d.raw >= 0;
+    let barrier = if right { road.barrier_r } else { road.barrier_l };
+    let edge = clamp(road.half_width.raw as i64 + road.shoulder.raw as i64, 0, MAX_EDGE);
+    let (wall, sea) = match barrier {
+        Barrier::None => (RUNOFF, false),
+        Barrier::Sea => (edge, true),
+        _ => (edge, false),
+    };
+    let d = b.d.raw as i64;
+    if (right && d < wall) || (!right && d > -wall) {
+        return b;
+    }
+    let side: i64 = if right { 1 } else { -1 };
+    let held = Bike { d: Fx { raw: (side * wall) as i32 }, ..b };
+    let speed = clamp(b.speed.raw as i64, 0, 80 * M);
+    let across = clamp(speed * clamp(b.course.sin().raw as i64, -M, M) / M, -80 * M, 80 * M);
+    let into = (across + clamp(b.v_lat.raw as i64, -16 * M, 16 * M)) * side;
+    let ridden = match b.mode {
+        BikeMode::Riding | BikeMode::Drifting | BikeMode::Wheelie | BikeMode::Wobble => true,
+        _ => false,
+    };
+    if into <= 0 || !ridden {
+        return held;
+    }
+    let steep = signed(b.course);
+    if sea || steep > STEEPEST || steep < -STEEPEST || speed > FASTEST {
+        return Bike { mode: BikeMode::Crashing, timer: 0, ..held };
+    }
+    Bike {
+        course: Angle { bam: 0 },
+        speed: Fx { raw: (speed * 85 / 100) as i32 },
+        v_lat: Fx { raw: clamp(-side * into * 3 / 10, -16 * M, 16 * M) as i32 },
+        mode: BikeMode::Wobble,
+        timer: GLANCE_WOBBLE,
+        ..held
+    }
+}
