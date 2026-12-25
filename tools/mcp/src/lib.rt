@@ -2,20 +2,90 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The MCP server (specs/0010-agent-interface.md, "MCP server"): newline-delimited JSON-RPC 2.0 on standard input and
-//! output, the lifecycle, and the tool registry. Everything is proved but `serve_stdio`, the loop that moves lines.
+//! output, the lifecycle, the tool registry, and the tools over the one scene a server holds. Everything is proved
+//! but `serve_stdio`, the loop that moves lines, and the file reads and writes around each call: `preload` reads the
+//! files a call needs before it runs, and `serve_stdio` writes the file a call gives back.
 
 #![targets("x86_64-linux")]
 
 pub mod rpc;
 mod server;
 mod tools_meta;
+mod tools_scene;
 
-pub use server::{entry_json, Server, Tool, TOOLS, VERSIONS};
+pub use server::{entry_json, Answer, Server, Tool, TOOLS, VERSIONS};
+pub use tools_scene::{inside, Project};
 
+use json::{get_object, get_str};
+use rpc::Message;
+use scene::{prefabs, FileMap};
 use std::io::{BufRead, Write};
 use std::vec::Vec;
 
-/// Answers each line of standard input on standard output until the input ends. False if a stream fails.
+/// The most files `preload` reads for one call: a scene and its prefabs.
+const FILES_MAX: usize = 64;
+
+/// The file at `path`, relative to the current directory: the game directory.
+#[partial]
+#[unconfined]
+fn read_file(path: &[u8]) -> Option<Vec<u8>> {
+    let s = core::str::from_utf8(path).ok()?;
+    std::fs::read(s).ok()
+}
+
+/// Writes `bytes` to `path`, making the directories above it. False if that fails.
+#[partial]
+#[unconfined]
+fn write_file(path: &[u8], bytes: &[u8]) -> bool {
+    let Ok(s) = core::str::from_utf8(path) else {
+        return false;
+    };
+    if let Some(cut) = s.rfind('/') {
+        if std::fs::create_dir_all(&s[..cut]).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(s, bytes).is_ok()
+}
+
+/// The files that the tool `line` calls reads: for `scene_load`, the scene and the prefabs that it and they name, each
+/// once. A file that can't be read is left out, for the tool to report.
+#[partial]
+#[unconfined]
+pub fn preload(line: &[u8]) -> FileMap {
+    let mut files = FileMap::new();
+    let Ok(Message::Request { method, params, .. }) = rpc::parse(line) else {
+        return files;
+    };
+    let (Ok(name), Ok(args)) = (get_str(&params, "params", "name"), get_object(&params, "params", "arguments")) else {
+        return files;
+    };
+    let Ok(path) = get_str(args, "arguments", "path") else {
+        return files;
+    };
+    if method != "tools/call" || name != "scene_load" || !inside(path) {
+        return files;
+    }
+    let mut queue: Vec<Vec<u8>> = Vec::new();
+    queue.push(path.as_bytes().to_vec());
+    let mut k: usize = 0;
+    while k < queue.len() && k < FILES_MAX {
+        let at = queue[k].clone();
+        if let Some(text) = read_file(&at) {
+            for q in prefabs(&at, &text) {
+                if !queue.contains(&q) {
+                    queue.push(q);
+                }
+            }
+            files.insert(&at, &text);
+        }
+        k += 1;
+    }
+    files
+}
+
+/// Answers each line of standard input on standard output until the input ends, reading and writing the files that
+/// each call needs. False if a stream fails.
 #[partial]
 #[unconfined]
 pub fn serve_stdio(server: &mut Server) -> bool {
@@ -29,8 +99,16 @@ pub fn serve_stdio(server: &mut Server) -> bool {
             Ok(_) => {}
             Err(_) => return false,
         }
-        if let Some(answer) = server.handle(&line) {
-            if output.write_all(&answer).is_err() || output.flush().is_err() {
+        let files = preload(&line);
+        let answer = server.answer(&line, &files);
+        let mut reply = answer.line;
+        if let Some((path, bytes)) = answer.write {
+            if !write_file(&path, &bytes) {
+                reply = server.unwritten(&line, &path);
+            }
+        }
+        if let Some(r) = reply {
+            if output.write_all(&r).is_err() || output.flush().is_err() {
                 return false;
             }
         }
@@ -39,3 +117,5 @@ pub fn serve_stdio(server: &mut Server) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tools_scene_tests;

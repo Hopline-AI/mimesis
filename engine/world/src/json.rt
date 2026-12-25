@@ -1,0 +1,171 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The JSON values that the generated `write_entity_json` writes for each field, in a scene's units: metres, degrees,
+//! an asset as `#` and its hash, and an entity as `index:generation`, as engine/schema/gen/components.schema.json
+//! declares them. Numbers are exact decimals, as scene text writes them.
+
+use components::{AssetRef, Str32};
+use ecs::Entity;
+use fixed::{Angle, Fx, Fxw, Rng, Vec2, Vec3};
+use fixed_geom::Quat;
+use std::vec::Vec;
+use textio::{write_fx, write_fxw, write_int};
+
+/// Whether `name` is one of `only`, or `only` is empty.
+pub fn wanted(only: &[&[u8]], name: &[u8]) -> bool {
+    only.is_empty() || only.contains(&name)
+}
+
+/// `"name":`, after a comma unless it is the object's first member.
+pub fn json_key(out: &mut Vec<u8>, first: &mut bool, name: &[u8]) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    out.push(b'"');
+    out.extend_from_slice(name);
+    out.extend_from_slice(b"\":");
+}
+
+pub fn json_fx(out: &mut Vec<u8>, x: Fx) {
+    write_fx(out, x);
+}
+
+pub fn json_fxw(out: &mut Vec<u8>, x: Fxw) {
+    write_fxw(out, x);
+}
+
+pub fn json_int(out: &mut Vec<u8>, n: i64) {
+    write_int(out, n);
+}
+
+/// `n` in decimal.
+pub fn json_u64(out: &mut Vec<u8>, n: u64) {
+    let mut digits = [0u8; 20];
+    let (mut k, mut m) = (0usize, n);
+    while k < 20 {
+        digits[k] = b'0' + (m % 10) as u8;
+        m /= 10;
+        k += 1;
+        if m == 0 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        if k < 20 {
+            out.push(digits[k]);
+        }
+    }
+}
+
+pub fn json_bool(out: &mut Vec<u8>, b: bool) {
+    out.extend_from_slice(if b { b"true" } else { b"false" });
+}
+
+/// In degrees, in `[0, 360)`.
+pub fn json_angle(out: &mut Vec<u8>, a: Angle) {
+    write_fx(out, a.to_deg());
+}
+
+pub fn json_vec2(out: &mut Vec<u8>, v: Vec2) {
+    out.push(b'[');
+    write_fx(out, v.x);
+    out.push(b',');
+    write_fx(out, v.y);
+    out.push(b']');
+}
+
+pub fn json_vec3(out: &mut Vec<u8>, v: Vec3) {
+    out.push(b'[');
+    write_fx(out, v.x);
+    out.push(b',');
+    write_fx(out, v.y);
+    out.push(b',');
+    write_fx(out, v.z);
+    out.push(b']');
+}
+
+/// `[x, y, z, w]`.
+pub fn json_quat(out: &mut Vec<u8>, q: Quat) {
+    out.push(b'[');
+    write_fx(out, q.x);
+    out.push(b',');
+    write_fx(out, q.y);
+    out.push(b',');
+    write_fx(out, q.z);
+    out.push(b',');
+    write_fx(out, q.w);
+    out.push(b']');
+}
+
+/// `bytes` as a JSON string: `"` and `\` escaped, and control bytes as `\u00XX`.
+pub fn json_text(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'"');
+    for b in bytes {
+        let b = *b;
+        if b == b'"' || b == b'\\' {
+            out.push(b'\\');
+            out.push(b);
+        } else if b < 0x20 {
+            out.extend_from_slice(b"\\u00");
+            out.push(hex(b >> 4));
+            out.push(hex(b & 15));
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'"');
+}
+
+/// The hex digit of `d`, which is below 16.
+fn hex(d: u8) -> u8 {
+    if d < 10 { b'0' + d } else { b'a' + (d - 10) % 6 }
+}
+
+pub fn json_str32(out: &mut Vec<u8>, s: &Str32) {
+    let n = if s.len < 31 { s.len as usize } else { 31 };
+    json_text(out, &s.bytes[..n]);
+}
+
+/// `"#"` and the hash in 16 lower-case hex digits, as a scene writes an asset it knows only by hash.
+pub fn json_asset(out: &mut Vec<u8>, a: AssetRef) {
+    out.extend_from_slice(b"\"#");
+    let mut i: u32 = 0;
+    while i < 16 {
+        out.push(hex(((a.0 >> (60 - 4 * i)) % 16) as u8));
+        i += 1;
+    }
+    out.push(b'"');
+}
+
+/// `"index:generation"`.
+pub fn json_entity(out: &mut Vec<u8>, e: Entity) {
+    out.push(b'"');
+    json_u64(out, e.index as u64);
+    out.push(b':');
+    json_u64(out, e.generation as u64);
+    out.push(b'"');
+}
+
+/// An enum's variant, by name.
+pub fn json_enum(out: &mut Vec<u8>, name: &[u8]) {
+    json_text(out, name);
+}
+
+/// The generator's four words, as decimal strings: a JSON number can't hold every `u64` exactly.
+pub fn json_rng(out: &mut Vec<u8>, r: &Rng) {
+    out.push(b'[');
+    let mut i: usize = 0;
+    while i < 4 {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        json_u64(out, r.s[i]);
+        out.push(b'"');
+        i += 1;
+    }
+    out.push(b']');
+}

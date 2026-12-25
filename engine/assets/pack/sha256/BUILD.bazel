@@ -8,7 +8,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "sha256",
-    visibility = ["//engine/assets:__subpackages__"],
+    visibility = [
+        "//engine/assets:__subpackages__",
+        "//tools/mcp:__pkg__",
+    ],
     deps = ["@rattle//library/std"],
 )
 

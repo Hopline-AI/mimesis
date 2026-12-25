@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # An MCP session through a game binary's `mcp` command, over real pipes (specs/0010-agent-interface.md, "MCP server"):
-# initialize, then tools/list, which returns the registry; framing errors that leave the server running; and a
-# clean exit when the input ends. Under `bazel test //tools/mcp:core` it runs test_game, a game binary with an
-# empty game; by hand, pass a game binary's path as $1.
+# initialize, then tools/list, which returns the registry; framing errors that leave the server running; a clean
+# exit when the input ends; and the scene tools' file reads and writes in a game directory. Under
+# `bazel test //tools/mcp:core` it runs test_game, a game binary with an empty game; by hand, pass a game binary's
+# path as $1.
 set -uo pipefail
 bin=${1:-tools/mcp/tests/game/test_game}
 [[ -x $bin ]] || bin=bazel-bin/tools/mcp/tests/game/test_game
@@ -65,6 +66,51 @@ assert [d["code"] for d in listed["diagnostics"]] == ["MCP001"] and listed["next
 assert got[7]["result"] == {}, got[7]
 print(f"{len(got)} answers, all as expected; {len(tools)} tool(s): {', '.join(names)}")
 PY
+
+# A session in a game directory: a scene made, saved where no directory was yet, and loaded back; a scene with a
+# prefab, which the server reads before the call; and a write that fails, which is a tool error, not a dead server.
+game="$scratch/game"
+mkdir -p "$game/prefabs"
+printf 'mimesis-scene 1\nentity rider\n  Name text="rider"\nentity seat parent rider\n  Transform pos=(0,1,0)\n' \
+  > "$game/prefabs/rider.scene"
+printf 'mimesis-scene 1\ncapacity entities 8\nentity a from "prefabs/rider.scene"\n  Transform pos=(4,0,0)\n' \
+  > "$game/prefab_scene.scene"
+touch "$game/blocked"
+cat > "$scratch/in2.jsonl" <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"scene_create","arguments":{"name":"pipe"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"entity_spawn","arguments":{"components":{"Transform":{"pos":[1,2,3]}}}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene_save","arguments":{}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scene_load","arguments":{"path":"scenes/pipe.scene"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"scene_save","arguments":{"path":"blocked/x.scene"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene_load","arguments":{"path":"prefab_scene.scene"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"entity_query","arguments":{"with":["Transform"],"fields":["GlobalTransform"]}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"scene_load","arguments":{"path":"scenes/missing.scene"}}}
+EOF
+bin_abs=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
+(cd "$game" && "$bin_abs" mcp < "$scratch/in2.jsonl" > "$scratch/out2.jsonl" 2> "$scratch/err2")
+python3 - "$scratch/out2.jsonl" "$game" <<'PY' || fail=1
+import hashlib, json, os, sys
+got = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8").read().split("\n")[:-1]]
+game = sys.argv[2]
+assert [a["id"] for a in got] == list(range(1, 9)), got
+out = [a["result"]["structuredContent"] for a in got]
+err = [a["result"]["isError"] for a in got]
+assert err == [False, False, False, False, True, False, False, True], (err, out)
+assert out[1] == {"entity": "0:0"}, out[1]
+saved = open(os.path.join(game, "scenes/pipe.scene"), "rb").read()
+want = {"path": "scenes/pipe.scene", "bytes": len(saved), "sha256": hashlib.sha256(saved).hexdigest()}
+assert out[2] == want, out[2]
+assert b"Transform pos=(1,2,3)" in saved, saved
+assert out[3]["path"] == "scenes/pipe.scene" and out[3]["entities"] == 1 and out[3]["tick"] == 0, out[3]
+assert out[4]["diagnostics"][0]["code"] == "MCP002" and out[4]["diagnostics"][0]["file"] == "blocked/x.scene", out[4]
+assert out[5]["entities"] == 2, out[5]
+# The prefab's seat sits 1 m above the instance, which is 4 m along x.
+globals = sorted(e["components"]["GlobalTransform"]["pos"] for e in out[6]["entities"])
+assert globals == [[4, 0, 0], [4, 1, 0]], out[6]
+assert out[7]["diagnostics"][0]["code"] == "MCP002", out[7]
+print(f"{len(got)} calls in a game directory, all as expected")
+PY
+[[ ! -s $scratch/err2 ]] || { echo "FAIL: wrote to stderr:"; cat "$scratch/err2"; fail=1; }
 
 [[ $fail == 0 ]] && echo "ok"
 exit $fail

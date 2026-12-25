@@ -1,0 +1,214 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use json::{get_array, get_bool, get_object, get_str, get_u64, Json};
+use scene::FileMap;
+use std::string::String;
+use std::vec::Vec;
+
+/// What a call of tool `name` gives: its structured content, whether it failed, and the file it has written.
+#[derive(Drop)]
+struct Called {
+    out: Json,
+    failed: bool,
+    write: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+fn tool(s: &mut Server, files: &FileMap, name: &str, args: &str) -> Called {
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":";
+    let line = format!("{head}{{\"name\":\"{name}\",\"arguments\":{args}}}}}");
+    let a = s.answer(line.as_bytes(), files);
+    let Some(bytes) = a.line else {
+        panic!();
+    };
+    let Some(reply) = json::read(&bytes) else {
+        panic!();
+    };
+    let Ok(result) = get_object(&reply, "", "result") else {
+        panic!();
+    };
+    let (Ok(out), Ok(failed)) = (get_object(result, "", "structuredContent"), get_bool(result, "", "isError")) else {
+        panic!();
+    };
+    Called { out: out.clone(), failed, write: a.write }
+}
+
+/// A call that must succeed.
+fn ok(s: &mut Server, name: &str, args: &str) -> Json {
+    let c = tool(s, &FileMap::new(), name, args);
+    assert!(!c.failed);
+    c.out
+}
+
+/// The code of the first diagnostic of a call that must fail.
+fn refused(s: &mut Server, name: &str, args: &str) -> String {
+    let c = tool(s, &FileMap::new(), name, args);
+    assert!(c.failed);
+    let Ok(ds) = get_array(&c.out, "", "diagnostics") else {
+        panic!();
+    };
+    let Some(d) = ds.first() else {
+        panic!();
+    };
+    let Ok(code) = get_str(d, "", "code") else {
+        panic!();
+    };
+    String::from(code)
+}
+
+fn text(j: &Json, name: &str) -> String {
+    let Ok(s) = get_str(j, "", name) else {
+        panic!();
+    };
+    String::from(s)
+}
+
+fn count(j: &Json, name: &str) -> u64 {
+    let Ok(n) = get_u64(j, "", name) else {
+        panic!();
+    };
+    n
+}
+
+/// The components of the one entity `entity_query` finds with `args`, written as JSON.
+fn only_match(s: &mut Server, args: &str) -> Vec<u8> {
+    let out = ok(s, "entity_query", args);
+    assert!(count(&out, "total") == 1);
+    let Ok(list) = get_array(&out, "", "entities") else {
+        panic!();
+    };
+    let Some(first) = list.first() else {
+        panic!();
+    };
+    let Ok(comps) = get_object(first, "", "components") else {
+        panic!();
+    };
+    json::write(comps)
+}
+
+#[test]
+fn spawn_query_set_and_remove_round_trip() {
+    let mut s = Server::new("test");
+    assert!(refused(&mut s, "entity_spawn", "{\"components\":{}}") == "MCP001");
+    let out = ok(&mut s, "scene_create", "{\"name\":\"trial\"}");
+    assert!(text(&out, "path") == "scenes/trial.scene");
+    assert!(text(&out, "scene") == "mimesis-scene 1\ncapacity entities 1024\n");
+    let rider = "{\"components\":{\"Transform\":{\"pos\":[1.5,0,-2]},\"Name\":{\"text\":\"rider\"}}}";
+    let out = ok(&mut s, "entity_spawn", rider);
+    assert!(text(&out, "entity") == "0:0");
+    // The GlobalTransform of a root follows its Transform.
+    let got = only_match(&mut s, "{\"with\":[\"Name\"],\"fields\":[\"Transform\",\"GlobalTransform\"]}");
+    let want = "{\"Transform\":{\"pos\":[1.5,0,-2],\"rot\":[0,0,0,1],\"scale\":1},\
+                \"GlobalTransform\":{\"pos\":[1.5,0,-2],\"rot\":[0,0,0,1],\"scale\":1}}";
+    assert!(got == want.as_bytes());
+    // Setting one field keeps the others; an angle is in degrees.
+    let set = "{\"entity\":\"0:0\",\"components\":{\"Transform\":{\"scale\":2},\"Camera\":{\"fov\":90}}}";
+    ok(&mut s, "entity_set", set);
+    let query = "{\"with\":[\"Camera\"],\"without\":[\"Bike\"],\"fields\":[\"Transform\",\"Camera\"]}";
+    let got = only_match(&mut s, query);
+    let want = "{\"Transform\":{\"pos\":[1.5,0,-2],\"rot\":[0,0,0,1],\"scale\":2},\
+                \"Camera\":{\"pos\":[0,0,0],\"target\":[0,0,0],\"fov\":90,\"near\":0.1,\"far\":900}}";
+    assert!(got == want.as_bytes());
+    // A refused component changes nothing, the good one beside it included.
+    let both = "{\"entity\":\"0:0\",\"components\":{\"Transform\":{\"scale\":3},\"Camera\":{\"fov\":500}}}";
+    assert!(refused(&mut s, "entity_set", both) == "SCN007");
+    let tilt = "{\"entity\":\"0:0\",\"components\":{\"Transform\":{\"tilt\":1}}}";
+    assert!(refused(&mut s, "entity_set", tilt) == "SCN010");
+    assert!(refused(&mut s, "entity_spawn", "{\"components\":{\"Hovercraft\":{}}}") == "SCN009");
+    assert!(refused(&mut s, "entity_spawn", "{\"components\":{\"Bike\":{}}}") == "SCN013");
+    assert!(refused(&mut s, "entity_query", "{\"with\":[\"Hovercraft\"]}") == "SCN009");
+    let got = only_match(&mut s, "{\"with\":[\"Transform\"],\"fields\":[\"Transform\"]}");
+    assert!(got == b"{\"Transform\":{\"pos\":[1.5,0,-2],\"rot\":[0,0,0,1],\"scale\":2}}");
+    // Removed, the entity is stale: setting it is refused, and removing it again removes nothing.
+    let out = ok(&mut s, "entity_remove", "{\"entity\":\"0:0\"}");
+    assert!(out.get("removed") == Some(&Json::Bool(true)));
+    assert!(count(&ok(&mut s, "entity_query", "{\"with\":[]}"), "total") == 0);
+    assert!(refused(&mut s, "entity_set", "{\"entity\":\"0:0\",\"components\":{}}") == "ECS005");
+    let out = ok(&mut s, "entity_remove", "{\"entity\":\"0:0\"}");
+    assert!(out.get("removed") == Some(&Json::Bool(false)));
+    assert!(refused(&mut s, "entity_remove", "{\"entity\":\"zero\"}") == "MCP001");
+    // The slot comes back with a new generation.
+    let out = ok(&mut s, "entity_spawn", "{\"components\":{\"Velocity\":{\"linear\":[0,0,1]}}}");
+    assert!(text(&out, "entity") == "0:1");
+    ok(&mut s, "entity_set", "{\"entity\":\"0:1\",\"components\":{\"Velocity\":{\"linear\":[0,0,2]}}}");
+    assert!(refused(&mut s, "entity_set", "{\"entity\":\"1:0\",\"components\":{}}") == "ECS005");
+}
+
+/// How many entities `entity_query` gives for `args`, and its total.
+fn sizes(s: &mut Server, args: &str) -> (usize, u64) {
+    let out = ok(s, "entity_query", args);
+    let Ok(list) = get_array(&out, "", "entities") else {
+        panic!();
+    };
+    (list.len(), count(&out, "total"))
+}
+
+#[test]
+fn entity_query_filters_and_limits() {
+    let mut s = Server::new("test");
+    ok(&mut s, "scene_create", "{\"name\":\"trial\"}");
+    for _ in 0..3 {
+        ok(&mut s, "entity_spawn", "{\"components\":{\"Transform\":{}}}");
+    }
+    ok(&mut s, "entity_set", "{\"entity\":\"1:0\",\"components\":{\"Camera\":{}}}");
+    assert!(sizes(&mut s, "{\"with\":[\"Transform\"]}") == (3, 3));
+    assert!(sizes(&mut s, "{\"with\":[\"Transform\"],\"without\":[\"Camera\"]}") == (2, 2));
+    assert!(sizes(&mut s, "{\"with\":[\"Transform\",\"Camera\"]}") == (1, 1));
+    // limit caps the list, never the total.
+    assert!(sizes(&mut s, "{\"with\":[\"Transform\"],\"limit\":2}") == (2, 3));
+    assert!(sizes(&mut s, "{\"with\":[],\"limit\":0}") == (0, 3));
+    assert!(refused(&mut s, "entity_query", "{\"with\":[],\"limit\":501}") == "MCP001");
+}
+
+#[test]
+fn scene_save_then_scene_load_gives_the_same_state_hash() {
+    let mut s = Server::new("test");
+    ok(&mut s, "scene_create", "{\"name\":\"trial\"}");
+    let first = "{\"components\":{\"Transform\":{\"pos\":[1,2,3]},\"Name\":{\"text\":\"a \\\"quote\\\"\"}}}";
+    let second = "{\"components\":{\"Camera\":{\"fov\":75.5,\"far\":120},\"Velocity\":{\"linear\":[0,0,-4]}}}";
+    ok(&mut s, "entity_spawn", first);
+    ok(&mut s, "entity_spawn", second);
+    let Some(p) = &s.project else {
+        panic!();
+    };
+    let before = app::state_hash(&p.world);
+    let saved = tool(&mut s, &FileMap::new(), "scene_save", "{\"path\":\"scenes/copy.scene\"}");
+    assert!(!saved.failed);
+    let Some((path, bytes)) = saved.write else {
+        panic!();
+    };
+    assert!(path == b"scenes/copy.scene" && text(&saved.out, "path") == "scenes/copy.scene");
+    assert!(count(&saved.out, "bytes") == bytes.len() as u64);
+    assert!(text(&saved.out, "sha256") == sha256::digest_hex(&bytes));
+    let mut files = FileMap::new();
+    files.insert(&path, &bytes);
+    let loaded = tool(&mut s, &files, "scene_load", "{\"path\":\"scenes/copy.scene\"}");
+    assert!(!loaded.failed);
+    assert!(text(&loaded.out, "state_hash") == format!("{before:#018x}"));
+    assert!(count(&loaded.out, "entities") == 2 && count(&loaded.out, "tick") == 0);
+    // Saving with no path writes where the scene came from.
+    let again = tool(&mut s, &FileMap::new(), "scene_save", "{}");
+    let Some((path, again_bytes)) = again.write else {
+        panic!();
+    };
+    assert!(path == b"scenes/copy.scene" && again_bytes == bytes);
+}
+
+#[test]
+fn scene_tools_refuse_paths_outside_the_game_directory_and_missing_files() {
+    let mut s = Server::new("test");
+    assert!(refused(&mut s, "scene_load", "{\"path\":\"../secret.scene\"}") == "MCP001");
+    assert!(refused(&mut s, "scene_load", "{\"path\":\"/etc/passwd\"}") == "MCP001");
+    assert!(refused(&mut s, "scene_load", "{\"path\":\"scenes//a.scene\"}") == "MCP001");
+    assert!(refused(&mut s, "scene_load", "{\"path\":\"scenes/none.scene\"}") == "MCP002");
+    assert!(refused(&mut s, "scene_create", "{\"name\":\"Bad Name\"}") == "MCP001");
+    assert!(refused(&mut s, "scene_create", "{\"name\":\"a\",\"preset\":\"gilt\"}") == "MCP001");
+    assert!(refused(&mut s, "scene_save", "{}") == "MCP001");
+    // A file that isn't a scene is refused with the scene reader's diagnostics.
+    let mut files = FileMap::new();
+    files.insert(b"scenes/bad.scene", b"mimesis-scene 1\n  Transform\n");
+    let c = tool(&mut s, &files, "scene_load", "{\"path\":\"scenes/bad.scene\"}");
+    assert!(c.failed && s.project.is_none());
+    assert!(inside("scenes/a.scene") && !inside("a\\b") && !inside("./a") && !inside(""));
+}

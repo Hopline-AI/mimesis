@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Schema hash: 0x650a79877e9ff69b
 
-//! Each component that scene files hold, read from a component line and written back in canonical form.
+//! Each component that scene files hold, read from a component line and written back in canonical form, and its line
+//! with every field at its default.
 
 use crate::{Attack, Camera, Car, Controls, Kind, MeshRenderer, Name, RaceProgress, Rider, Side, Transform, Velocity};
 use crate::text_field::*;
@@ -543,4 +544,93 @@ pub fn write_race_progress(x: &RaceProgress, out: &mut Vec<u8>) {
         put(&mut c.fields, b"wrong_way", RawValue::Int(x.wrong_way as i64));
     }
     write_line(out, &c);
+}
+
+/// The line of component `name` with every field at its default, if scene files hold it: the kind of value each field
+/// takes, and what a field left out of a line is.
+pub fn default_line(name: &[u8]) -> Option<CompLine> {
+    if name == b"Transform" {
+        let x = Transform::default();
+        let mut c = comp_line(b"Transform");
+        put(&mut c.fields, b"pos", RawValue::Vec3(x.pos.x, x.pos.y, x.pos.z));
+        put(&mut c.fields, b"rot", RawValue::Quat(x.rot.x, x.rot.y, x.rot.z, x.rot.w));
+        put(&mut c.fields, b"scale", RawValue::Decimal(x.scale));
+        return Some(c);
+    }
+    if name == b"Name" {
+        let x = Name::default();
+        let mut c = comp_line(b"Name");
+        put_str32(&mut c.fields, b"text", &x.text);
+        return Some(c);
+    }
+    if name == b"Velocity" {
+        let x = Velocity::default();
+        let mut c = comp_line(b"Velocity");
+        put(&mut c.fields, b"linear", RawValue::Vec3(x.linear.x, x.linear.y, x.linear.z));
+        return Some(c);
+    }
+    if name == b"MeshRenderer" {
+        let x = MeshRenderer::default();
+        let mut c = comp_line(b"MeshRenderer");
+        put_asset(&mut c.fields, b"mesh", x.mesh);
+        put(&mut c.fields, b"material", RawValue::Int(x.material as i64));
+        put(&mut c.fields, b"tint", RawValue::Int(x.tint as i64));
+        return Some(c);
+    }
+    if name == b"Camera" {
+        let x = Camera::default();
+        let mut c = comp_line(b"Camera");
+        put(&mut c.fields, b"pos", RawValue::Vec3(x.pos.x, x.pos.y, x.pos.z));
+        put(&mut c.fields, b"target", RawValue::Vec3(x.target.x, x.target.y, x.target.z));
+        put_angle(&mut c.fields, b"fov", x.fov);
+        put(&mut c.fields, b"near", RawValue::Decimal(x.near));
+        put(&mut c.fields, b"far", RawValue::Decimal(x.far));
+        return Some(c);
+    }
+    if name == b"Controls" {
+        let x = Controls::default();
+        let mut c = comp_line(b"Controls");
+        put(&mut c.fields, b"throttle", RawValue::Decimal(x.throttle));
+        put(&mut c.fields, b"brake", RawValue::Decimal(x.brake));
+        put(&mut c.fields, b"steer", RawValue::Decimal(x.steer));
+        put(&mut c.fields, b"attack", RawValue::EnumVal(match x.attack { Attack::None => b"None".to_vec(), Attack::Auto => b"Auto".to_vec(), Attack::Left => b"Left".to_vec(), Attack::Right => b"Right".to_vec() }));
+        return Some(c);
+    }
+    if name == b"Rider" {
+        let x = Rider::default();
+        let mut c = comp_line(b"Rider");
+        put(&mut c.fields, b"balance", RawValue::Int(x.balance as i64));
+        put(&mut c.fields, b"strike_t", RawValue::Int(x.strike_t as i64));
+        put(&mut c.fields, b"strike_side", RawValue::EnumVal(match x.strike_side { Side::Left => b"Left".to_vec(), Side::Right => b"Right".to_vec() }));
+        put(&mut c.fields, b"strike_kind", RawValue::EnumVal(match x.strike_kind { Kind::Punch => b"Punch".to_vec(), Kind::Kick => b"Kick".to_vec() }));
+        put(&mut c.fields, b"cooldown", RawValue::Int(x.cooldown as i64));
+        put(&mut c.fields, b"invuln", RawValue::Int(x.invuln as i64));
+        put(&mut c.fields, b"slick", RawValue::Int(x.slick as i64));
+        return Some(c);
+    }
+    if name == b"Car" {
+        let x = Car::default();
+        let mut c = comp_line(b"Car");
+        put(&mut c.fields, b"s", RawValue::Decimal(x.s));
+        put(&mut c.fields, b"d", RawValue::Decimal(x.d));
+        put(&mut c.fields, b"speed", RawValue::Decimal(x.speed));
+        put(&mut c.fields, b"lane", RawValue::Int(x.lane as i64));
+        put(&mut c.fields, b"dir", RawValue::Int(x.dir as i64));
+        put(&mut c.fields, b"kind", RawValue::Int(x.kind as i64));
+        put(&mut c.fields, b"brake_timer", RawValue::Int(x.brake_timer as i64));
+        return Some(c);
+    }
+    if name == b"RaceProgress" {
+        let x = RaceProgress::default();
+        let mut c = comp_line(b"RaceProgress");
+        put(&mut c.fields, b"lap", RawValue::Int(x.lap as i64));
+        put(&mut c.fields, b"next_cp", RawValue::Int(x.next_cp as i64));
+        put(&mut c.fields, b"lap_start", RawValue::Int(x.lap_start as i64));
+        put(&mut c.fields, b"best_lap", RawValue::Int(x.best_lap as i64));
+        put(&mut c.fields, b"last_lap", RawValue::Int(x.last_lap as i64));
+        put(&mut c.fields, b"finish_tick", RawValue::Int(x.finish_tick as i64));
+        put(&mut c.fields, b"wrong_way", RawValue::Int(x.wrong_way as i64));
+        return Some(c);
+    }
+    None
 }

@@ -29,6 +29,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="ecs002"></a>ECS002 | error | entity beyond the world's capacity |
 | <a id="ecs003"></a>ECS003 | error | entity capacity over 16,777,215 |
 | <a id="ecs004"></a>ECS004 | error | world too large to allocate |
+| <a id="ecs005"></a>ECS005 | error | entity not alive: despawned, or never spawned |
 | <a id="gam020"></a>GAM020 | error | race replay never finished |
 | <a id="gam021"></a>GAM021 | error | unknown track or tuning hash |
 | <a id="inp001"></a>INP001 | error | input map header is not mimesis-input 1 |
@@ -38,6 +39,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="inp005"></a>INP005 | error | more than 32 actions |
 | <a id="inp006"></a>INP006 | error | double_tap window out of range |
 | <a id="mcp001"></a>MCP001 | error | tool arguments don't fit its input schema |
+| <a id="mcp002"></a>MCP002 | error | a file the tool needs can't be read or written |
 | <a id="obj001"></a>OBJ001 | error | OBJ or MTL syntax error: a statement with the wrong number of values, or a value that isn't one |
 | <a id="obj002"></a>OBJ002 | error | an OBJ coordinate outside the world, 16384 m from the origin, or a number outside the fixed-point range |
 | <a id="obj003"></a>OBJ003 | error | an OBJ face index that is 0 or names a vertex, texture coordinate or normal not defined before it |
