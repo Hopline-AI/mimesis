@@ -1,0 +1,415 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Traffic and rider-vs-car contact, on 4 km straights with a lane each way and a 1,885 m circle.
+
+use crate::*;
+use components::{Bike, BikeMode, Car};
+use fixed::{Fx, Rng};
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+
+#[partial]
+fn track(text: &str) -> Track {
+    match parse(String::from(text).as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// A straight with `traffic` as its traffic statement, if any.
+#[partial]
+fn road(traffic: &str) -> Track {
+    let mut text = String::from("mimesis-track 1\ntrack \"Busy\"\nstart 0 0 0 heading 0\nsegment straight 2000\n");
+    text.push_str("segment straight 2000\n");
+    text.push_str(traffic);
+    track(&text)
+}
+
+/// A bike at `s` and `d` in `mode` at `speed`.
+#[partial]
+fn bike(s: i64, d: i64, speed: i64, mode: BikeMode) -> Bike {
+    assert!(0 <= s && s <= 6000 * M && -12 * M <= d && d <= 12 * M && 0 <= speed && speed <= 80 * M);
+    let b = Bike {
+        s: Fx { raw: s as i32 },
+        prev_s: Fx { raw: s as i32 },
+        d: Fx { raw: d as i32 },
+        speed: Fx { raw: speed as i32 },
+        mode,
+        ..Bike::default()
+    };
+    assert!(b.in_range());
+    b
+}
+
+/// A car at `s` in `lane` going `dir` at `speed`.
+#[partial]
+fn car(t: &Track, s: i64, lane: i8, dir: i8, speed: i64) -> Car {
+    assert!(0 <= s && s <= 6000 * M && 0 <= speed && speed <= 30 * M);
+    let (s, speed) = (Fx { raw: s as i32 }, Fx { raw: speed as i32 });
+    Car { s, d: t.lane_center(lane), speed, lane, dir, ..Car::default() }
+}
+
+/// The player, alone, riding on at `speed` from `s`; the traffic around it.
+#[derive(Clone, Copy)]
+struct Run {
+    player: Bike,
+    bikes: [Bike; MAX_RIDERS],
+    cars: [Car; TRAFFIC_CAP],
+    n: usize,
+    rng: Rng,
+}
+
+#[partial]
+fn run_from(s: i64, seed: u64) -> Run {
+    let player = bike(s, 0, 30 * M, BikeMode::Riding);
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    bikes[0] = player;
+    Run { player, bikes, cars: [Car::default(); TRAFFIC_CAP], n: 0, rng: Rng::from_seed(seed) }
+}
+
+/// One tick: the player rides `step` raw on, round the loop, then the traffic moves.
+#[partial]
+fn tick(t: &Track, r: &mut Run, step: i64) {
+    let length = t.length.raw as i64;
+    assert!(0 < length && 0 <= step && step <= 2 * M);
+    let s = r.player.s.raw as i64 + step;
+    let s = if t.looped { s % length } else { s };
+    assert!(s <= 6000 * M);
+    r.player = Bike { prev_s: r.player.s, s: Fx { raw: s as i32 }, ..r.player };
+    r.bikes[0] = r.player;
+    r.n = traffic(t, &mut r.cars, r.n, &r.player, &r.bikes, 1, &mut r.rng);
+}
+
+#[partial]
+fn same(a: &Car, b: &Car) -> bool {
+    a.s.raw == b.s.raw && a.d.raw == b.d.raw && a.speed.raw == b.speed.raw && a.lane == b.lane && a.dir == b.dir
+        && a.kind == b.kind && a.brake_timer == b.brake_timer
+}
+
+#[test]
+#[partial]
+fn identical_seeds_give_identical_traffic() {
+    let t = road("traffic density 2 oncoming 0.5\n");
+    let (mut a, mut b, mut c) = (run_from(100 * M, 5), run_from(100 * M, 5), run_from(100 * M, 6));
+    let mut differs = false;
+    let mut most: usize = 0;
+    for _ in 0..1800 {
+        tick(&t, &mut a, M / 2);
+        tick(&t, &mut b, M / 2);
+        tick(&t, &mut c, M / 2);
+        assert!(a.n == b.n && a.n <= TRAFFIC_CAP);
+        for k in 0..a.n {
+            assert!(same(&a.cars[k], &b.cars[k]));
+        }
+        differs = differs || a.n != c.n || (a.n > 0 && c.n > 0 && !same(&a.cars[0], &c.cars[0]));
+        most = if a.n > most { a.n } else { most };
+    }
+    assert!(differs && most > 5);
+}
+
+#[test]
+#[partial]
+fn density_0_or_no_traffic_spawns_nothing() {
+    for text in ["traffic density 0\n", ""] {
+        let t = road(text);
+        let mut r = run_from(100 * M, 5);
+        for _ in 0..1800 {
+            tick(&t, &mut r, M / 2);
+            assert!(r.n == 0);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn cars_come_in_at_the_far_end_of_the_window_in_lanes_at_their_speeds() {
+    for (share, oncoming) in [("0", false), ("1", true)] {
+        let mut text = String::from("traffic density 20 oncoming ");
+        text.push_str(share);
+        text.push_str("\n");
+        let t = road(&text);
+        let mut r = run_from(100 * M, 9);
+        let mut seen = 0;
+        for _ in 0..1800 {
+            let n = r.n;
+            tick(&t, &mut r, M / 2);
+            if r.n > n && seen < 1000 {
+                seen += 1;
+                // The newest car is last, 400 m ahead of the player, on its lane's centre.
+                assert!(r.n >= 1 && r.n <= TRAFFIC_CAP);
+                let c = r.cars[r.n - 1];
+                let gap = c.s.raw as i64 - r.player.s.raw as i64;
+                assert!(400 * M - M <= gap && gap <= 400 * M && c.d.raw == t.lane_center(c.lane).raw && c.kind <= 2);
+                if oncoming {
+                    assert!(c.dir == -1 && c.lane == -1 && 1179648 <= c.speed.raw && c.speed.raw < 1638400);
+                } else {
+                    assert!(c.dir == 1 && c.lane == 0 && 983040 <= c.speed.raw && c.speed.raw < 1441792);
+                }
+            }
+        }
+        // A car only comes in with 12 m clear in its lane, so about one every 30 m.
+        assert!(seen > 20);
+    }
+}
+
+#[test]
+#[partial]
+fn a_density_of_half_brings_a_car_per_200_m_per_lane() {
+    let t = track(
+        "mimesis-track 1\ntrack \"Oneway\"\nwidth 12\nlanes 3 0\nstart 0 0 0 heading 0\nsegment straight 2000\n\
+         segment straight 2000\ntraffic density 0.5\n",
+    );
+    let mut r = run_from(100 * M, 21);
+    // 1,100 m of road in three lanes: 16.5 cars expected. None leaves the window: they fall back at most 15 m/s,
+    // so they take over 36 s to cross its 550 m.
+    for _ in 0..2200 {
+        tick(&t, &mut r, M / 2);
+    }
+    assert!(9 <= r.n && r.n <= 25);
+}
+
+#[test]
+#[partial]
+fn the_pool_holds_at_most_48_cars() {
+    let t = road("traffic density 50\n");
+    let mut r = run_from(100 * M, 3);
+    let mut most: usize = 0;
+    for _ in 0..3000 {
+        tick(&t, &mut r, M / 2);
+        assert!(r.n <= TRAFFIC_CAP);
+        most = if r.n > most { r.n } else { most };
+    }
+    assert!(most == TRAFFIC_CAP);
+}
+
+#[test]
+#[partial]
+fn a_car_never_overlaps_the_car_ahead_in_its_lane() {
+    let t = road("traffic density 8 oncoming 0.5\n");
+    let mut r = run_from(100 * M, 11);
+    let mut x: i64 = 1;
+    let mut close = 0;
+    for n in 0..3000 {
+        tick(&t, &mut r, M / 2);
+        // Now and then a car is bumped and stands.
+        if n % 40 == 0 && r.n > 0 {
+            assert!(0 <= x && x < 2147483648);
+            x = (x * 1103515245 + 12345) % 2147483648;
+            let k = (x as usize) % r.n;
+            assert!(k < TRAFFIC_CAP);
+            r.cars[k] = Car { brake_timer: 60, ..r.cars[k] };
+        }
+        for i in 0..r.n {
+            for j in 0..r.n {
+                assert!(i < TRAFFIC_CAP && j < TRAFFIC_CAP);
+                let (a, b) = (r.cars[i], r.cars[j]);
+                if i != j && a.lane == b.lane {
+                    let gap = (a.s.raw as i64 - b.s.raw as i64).abs();
+                    // Cars are 4.4 m long.
+                    assert!(gap >= 288358);
+                    if gap < 34 * M && close < 100000 {
+                        close += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(close > 100);
+}
+
+#[test]
+#[partial]
+fn cars_outside_the_window_are_dropped_and_the_rest_keep_their_order() {
+    let t = road("");
+    let mut r = run_from(1000 * M, 1);
+    // 151 m and 149 m behind, 399 m and 401 m ahead, standing.
+    let at = [849, 851, 1399, 1401];
+    for k in 0..4 {
+        r.cars[k] = car(&t, at[k] * M, 0, 1, 0);
+    }
+    r.n = 4;
+    tick(&t, &mut r, 0);
+    assert!(r.n == 2 && r.cars[0].s.raw as i64 == 851 * M && r.cars[1].s.raw as i64 == 1399 * M);
+}
+
+#[test]
+#[partial]
+fn a_car_close_behind_a_slower_one_in_its_lane_matches_it() {
+    let t = road("");
+    let mut r = run_from(1000 * M, 1);
+    // 1.5 · 22 = 33 m: 25 m behind follows, 40 m behind doesn't, nor a car in the other lane.
+    r.cars[0] = car(&t, 1100 * M, 0, 1, 15 * M);
+    r.cars[1] = car(&t, 1075 * M, 0, 1, 22 * M);
+    r.cars[2] = car(&t, 1080 * M, -1, -1, 22 * M);
+    r.n = 3;
+    tick(&t, &mut r, 0);
+    assert!(r.cars[1].speed.raw as i64 == 15 * M && r.cars[2].speed.raw as i64 == 22 * M);
+    let mut r = run_from(1000 * M, 1);
+    r.cars[0] = car(&t, 1100 * M, 0, 1, 15 * M);
+    r.cars[1] = car(&t, 1060 * M, 0, 1, 22 * M);
+    r.n = 2;
+    tick(&t, &mut r, 0);
+    assert!(r.cars[1].speed.raw as i64 == 22 * M);
+    // At 4 m/s, 1.5 · 4 = 6 m, but a car follows within 8 m.
+    let mut r = run_from(1000 * M, 1);
+    r.cars[0] = car(&t, 1100 * M, 0, 1, 2 * M);
+    r.cars[1] = car(&t, 1092 * M + M / 2, 0, 1, 4 * M);
+    r.n = 2;
+    tick(&t, &mut r, 0);
+    assert!(r.cars[1].speed.raw as i64 == 2 * M);
+    // A car in another lane going the same way is no leader.
+    let wide = track(
+        "mimesis-track 1\ntrack \"Wide\"\nwidth 12\nlanes 2 1\nstart 0 0 0 heading 0\nsegment straight 1600\n",
+    );
+    let mut r = run_from(1000 * M, 1);
+    r.cars[0] = car(&wide, 1100 * M, 0, 1, 15 * M);
+    r.cars[1] = car(&wide, 1080 * M, 1, 1, 22 * M);
+    r.n = 2;
+    tick(&wide, &mut r, 0);
+    assert!(r.cars[1].speed.raw as i64 == 22 * M);
+    // Oncoming, ahead is the other way: the slower car at 1080 m leads the one at 1100 m.
+    let mut r = run_from(1000 * M, 1);
+    r.cars[0] = car(&t, 1080 * M, -1, -1, 18 * M);
+    r.cars[1] = car(&t, 1100 * M, -1, -1, 25 * M);
+    r.n = 2;
+    tick(&t, &mut r, 0);
+    assert!(r.cars[1].speed.raw as i64 == 18 * M && r.cars[0].speed.raw as i64 == 18 * M);
+    // Just bumped, the car ahead still shows 20 m/s for a tick, but the one behind stops 6 m short of it.
+    let mut r = run_from(1000 * M, 1);
+    r.cars[0] = Car { brake_timer: 60, ..car(&t, 1100 * M, 0, 1, 20 * M) };
+    r.cars[1] = car(&t, 1093 * M + 58982, 0, 1, 22 * M);
+    r.n = 2;
+    for _ in 0..30 {
+        tick(&t, &mut r, 0);
+    }
+    assert!(r.cars[1].s.raw as i64 == 1094 * M && r.cars[0].s.raw as i64 == 1100 * M);
+}
+
+#[test]
+#[partial]
+fn a_bumped_car_stands_for_60_ticks_then_cruises_on() {
+    let t = road("");
+    let mut r = run_from(1000 * M, 1);
+    r.cars[0] = Car { brake_timer: 60, ..car(&t, 1100 * M, 0, 1, 20 * M) };
+    r.n = 1;
+    for _ in 0..59 {
+        tick(&t, &mut r, 0);
+        assert!(r.cars[0].s.raw as i64 == 1100 * M && r.cars[0].speed.raw == 0);
+    }
+    tick(&t, &mut r, 0);
+    let c = r.cars[0];
+    assert!(c.brake_timer == 0 && 983040 <= c.speed.raw && c.speed.raw < 1441792 && c.s.raw as i64 > 1100 * M);
+}
+
+#[test]
+#[partial]
+fn traffic_crosses_the_line_on_a_loop() {
+    let t = track(
+        "mimesis-track 1
+track \"Circle\"
+start 0 0 0 heading 0
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+close auto
+traffic density 20
+",
+    );
+    let length = t.length.raw as i64;
+    let mut r = run_from(length - 100 * M, 4);
+    // A car 10 m past the line is 110 m ahead: kept.
+    r.cars[0] = car(&t, 10 * M, 0, 1, 0);
+    r.n = 1;
+    let mut seen = false;
+    for _ in 0..200 {
+        tick(&t, &mut r, M / 2);
+        for k in 1..r.n {
+            assert!(k < TRAFFIC_CAP);
+            let s = r.cars[k].s.raw as i64;
+            seen = seen || (290 * M < s && s < 310 * M);
+        }
+    }
+    assert!(r.n >= 1 && r.cars[0].s.raw as i64 == 10 * M && seen);
+}
+
+/// Rider 0 against car 0 for a tick: the rider and the car after.
+#[partial]
+fn meet(t: &Track, b: Bike, c: Car) -> (Bike, Car) {
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    bikes[0] = b;
+    let mut cars = [Car::default(); TRAFFIC_CAP];
+    cars[0] = c;
+    car_contacts(t, &mut bikes, 1, &mut cars, 1);
+    (bikes[0], cars[0])
+}
+
+#[test]
+#[partial]
+fn running_into_a_car_end_on_faster_than_8_m_s_crashes() {
+    let t = road("");
+    let ahead = car(&t, 103 * M, 0, 1, 20 * M);
+    // 3 m behind a car doing 20: at 30 it crashes, at 25 it drops to 19.
+    let (b, c) = meet(&t, bike(100 * M, ahead.d.raw as i64, 30 * M, BikeMode::Riding), ahead);
+    assert!(b.mode == BikeMode::Crashing && b.timer == 0 && c.brake_timer == 60 && c.s.raw == ahead.s.raw);
+    let (b, c) = meet(&t, bike(100 * M, ahead.d.raw as i64, 25 * M, BikeMode::Riding), ahead);
+    assert!(b.mode == BikeMode::Riding && b.speed.raw as i64 == 19 * M && c.brake_timer == 60);
+    // 8 m/s exactly is a bump; a hair over, a crash.
+    let (b, _) = meet(&t, bike(100 * M, ahead.d.raw as i64, 28 * M, BikeMode::Riding), ahead);
+    assert!(b.mode == BikeMode::Riding && b.speed.raw as i64 == 19 * M);
+    let over = bike(100 * M, ahead.d.raw as i64, 28 * M + 1, BikeMode::Riding);
+    assert!(meet(&t, over, ahead).0.mode == BikeMode::Crashing);
+    // Head on, oncoming at 20 against 5: 25 m/s closing.
+    let toward = car(&t, 103 * M, 0, -1, 20 * M);
+    assert!(meet(&t, bike(100 * M, toward.d.raw as i64, 5 * M, BikeMode::Riding), toward).0.mode == BikeMode::Crashing);
+    // A car catching the rider from behind: at 22 against 20, the rider goes on at 23; at 30 against 10, it crashes.
+    let behind = car(&t, 97 * M, 0, 1, 22 * M);
+    let (b, _) = meet(&t, bike(100 * M, behind.d.raw as i64, 20 * M, BikeMode::Riding), behind);
+    assert!(b.mode == BikeMode::Riding && b.speed.raw as i64 == 23 * M);
+    let fast = car(&t, 97 * M, 0, 1, 30 * M);
+    assert!(meet(&t, bike(100 * M, fast.d.raw as i64, 10 * M, BikeMode::Riding), fast).0.mode == BikeMode::Crashing);
+    // A standing car closes at the rider's whole speed: 8 m/s exactly is a bump to a stop... from behind, to 0.
+    let standing = Car { brake_timer: 30, ..ahead };
+    let (b, _) = meet(&t, bike(100 * M, ahead.d.raw as i64, 8 * M, BikeMode::Riding), standing);
+    assert!(b.mode == BikeMode::Riding && b.speed.raw == 0);
+}
+
+#[test]
+#[partial]
+fn a_side_contact_bumps_the_rider_away_and_stops_the_car() {
+    let t = road("");
+    let c = car(&t, 100 * M, 0, 1, 20 * M);
+    // Lane 0's centre is 2.25 m right.
+    let d: i64 = 147456;
+    assert!(c.d.raw as i64 == d);
+    for (side, away) in [(-M, -2 * M), (M, 2 * M)] {
+        assert!(-M <= side && side <= M);
+        let (b, after) = meet(&t, bike(100 * M, d + side, 20 * M, BikeMode::Riding), c);
+        assert!(b.mode == BikeMode::Riding && b.v_lat.raw as i64 == away && b.speed.raw as i64 == 20 * M);
+        assert!(after.brake_timer == 60 && after.d.raw == c.d.raw);
+    }
+    // 1.2 m across is clear.
+    let (b, after) = meet(&t, bike(100 * M, d + 78643, 20 * M, BikeMode::Riding), c);
+    assert!(b.v_lat.raw == 0 && after.brake_timer == 0);
+}
+
+#[test]
+#[partial]
+fn respawning_crashing_or_separating_riders_are_left_alone() {
+    let t = road("");
+    let c = car(&t, 103 * M, 0, 1, 20 * M);
+    for mode in [BikeMode::Respawning, BikeMode::Crashing, BikeMode::Grid] {
+        let (b, after) = meet(&t, bike(100 * M, c.d.raw as i64, 30 * M, mode), c);
+        assert!(b.mode == mode && b.speed.raw as i64 == 30 * M && after.brake_timer == 0);
+    }
+    // An oncoming car just past the rider is moving away.
+    let gone = car(&t, 97 * M, 0, -1, 20 * M);
+    let (b, after) = meet(&t, bike(100 * M, gone.d.raw as i64, 20 * M, BikeMode::Riding), gone);
+    assert!(b.mode == BikeMode::Riding && b.speed.raw as i64 == 20 * M && after.brake_timer == 0);
+}
