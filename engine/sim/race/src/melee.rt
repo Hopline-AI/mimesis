@@ -1,0 +1,319 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Melee (0006): punches and kicks between riders. A strike lasts 12 ticks and can land in ticks 4 to 7, then 30
+//! ticks of cooldown follow. Each tick runs in three phases: strikes move on and start; each striking rider picks at
+//! most one target from the state after that; then every hit lands at once, so mutual hits both land and the order
+//! riders are given in never matters.
+
+use crate::contact::{clamp, ridden};
+use crate::order::MAX_RIDERS;
+use components::{Attack, Bike, BikeMode, Kind, Rider, Side};
+use fixed::Fx;
+use track::Track;
+
+ghost { from Rattle.sim_bike.specs.Bike use BikeInRange };
+
+const M: i64 = 65536;
+const STRIKE_TICKS: u8 = 12;
+const FIRST_ACTIVE: u8 = 4;
+const LAST_ACTIVE: u8 = 7;
+const COOLDOWN: u8 = 30;
+/// Reach: 0.4 to 1.7 m across, to the strike's side, and at most 1.2 m along.
+const NEAR: i64 = 26214;
+const FAR: i64 = 111411;
+const ALONG: i64 = 78643;
+/// A target more than 0.2 m ahead, past the attacker's shoulder, is punched; otherwise kicked.
+const SHOULDER: i64 = 13107;
+const PUNCH: u32 = 14;
+const KICK: u32 = 20;
+/// A kick's knockback, 3 m/s, and its wobble.
+const KNOCK: i64 = 196608;
+const KICK_WOBBLE: u16 = 20;
+/// Balance comes back 1 point every 20 ticks.
+const REGEN_TICKS: u64 = 20;
+
+/// A strike landing: the positions of the attacker and the target among the riders, and how it landed.
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub attacker: u8,
+    pub target: u8,
+    pub kind: Kind,
+}
+
+/// Whether a bike in `mode` can strike: riding, drifting or wobbling.
+#[total]
+fn can_strike(mode: BikeMode) -> bool {
+    match mode {
+        BikeMode::Riding | BikeMode::Drifting | BikeMode::Wobble => true,
+        _ => false,
+    }
+}
+
+/// How far `to` is along the track from `from`, signed, the short way round on a loop.
+#[total]
+fn along(track: &Track, from: Fx, to: Fx) -> i64
+    ensures { (pos 0 -ℤ pos 393216000 ≤ℤ result) × (result ≤ℤ pos 393216000) }
+{
+    clamp(track.wrap_delta(from, to).raw as i64, -6000 * M, 6000 * M)
+}
+
+/// Where `target` is from `attacker`, along and across towards `side`, if it is in reach there.
+#[total]
+fn reach(track: &Track, attacker: &Bike, target: &Bike, side: Side) -> Option<(i64, i64)> {
+    let ahead = along(track, attacker.s, target.s);
+    let across = clamp(target.d.raw as i64, -12 * M, 12 * M) - clamp(attacker.d.raw as i64, -12 * M, 12 * M);
+    let across = match side {
+        Side::Left => -across,
+        Side::Right => across,
+    };
+    if NEAR <= across && across <= FAR && -ALONG <= ahead && ahead <= ALONG { Some((ahead, across)) } else { None }
+}
+
+/// Whether rider `t` can be struck: ridden and not invulnerable.
+#[total]
+fn open(bikes: &[Bike; MAX_RIDERS], riders: &[Rider; MAX_RIDERS], t: usize) -> bool {
+    t < MAX_RIDERS && ridden(bikes[t].mode) && riders[t].invuln == 0
+}
+
+/// Rider `a`'s target on `side` among the first `n`, and how far ahead it is: the nearest along the track, then
+/// the lower entity index.
+#[total]
+fn pick(
+    track: &Track,
+    bikes: &[Bike; MAX_RIDERS],
+    riders: &[Rider; MAX_RIDERS],
+    ids: &[u32; MAX_RIDERS],
+    n: usize,
+    a: usize,
+    side: Side,
+) -> Option<(usize, i64)> {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    if a >= MAX_RIDERS {
+        return None;
+    }
+    let mut best: Option<(usize, i64)> = None;
+    for t in 0..n {
+        if t != a && open(bikes, riders, t) {
+            if let Some((ahead, _)) = reach(track, &bikes[a], &bikes[t], side) {
+                let gap = clamp(ahead, -ALONG, ALONG);
+                let gap = if gap < 0 { -gap } else { gap };
+                let nearer = match best {
+                    None => true,
+                    Some((b, was)) => {
+                        let was = clamp(was, -ALONG, ALONG);
+                        let gap_was = if was < 0 { -was } else { was };
+                        b < MAX_RIDERS && (gap < gap_was || (gap == gap_was && ids[t] < ids[b]))
+                    }
+                };
+                if nearer {
+                    best = Some((t, ahead));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The squared distance of a rival in reach, `ahead` along and `across`, in raw units.
+#[total]
+fn square(ahead: i64, across: i64) -> i64 {
+    let (ahead, across) = (clamp(ahead, -ALONG, ALONG), clamp(across, 0, FAR));
+    ahead * ahead + across * across
+}
+
+/// The side an `Auto` strike by rider `a` goes to: towards the nearest rival in reach on either side, right on a
+/// tie; with nobody in reach, the side the bike leans towards, right when upright.
+#[total]
+fn auto_side(track: &Track, bikes: &[Bike; MAX_RIDERS], riders: &[Rider; MAX_RIDERS], n: usize, a: usize) -> Side {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    if a >= MAX_RIDERS {
+        return Side::Right;
+    }
+    // The nearest on each side, as squared distance in raw units; -1 for nobody.
+    let mut left: i64 = -1;
+    let mut right: i64 = -1;
+    for t in 0..n {
+        if t != a && open(bikes, riders, t) {
+            if let Some((ahead, across)) = reach(track, &bikes[a], &bikes[t], Side::Left) {
+                let far = square(ahead, across);
+                if left < 0 || far < left {
+                    left = far;
+                }
+            }
+            if let Some((ahead, across)) = reach(track, &bikes[a], &bikes[t], Side::Right) {
+                let far = square(ahead, across);
+                if right < 0 || far < right {
+                    right = far;
+                }
+            }
+        }
+    }
+    if right >= 0 && (left < 0 || right <= left) {
+        Side::Right
+    } else if left >= 0 {
+        Side::Left
+    } else if bikes[a].lean.raw < 0 {
+        Side::Left
+    } else {
+        Side::Right
+    }
+}
+
+/// A punch if the target is more than 0.2 m ahead, else a kick.
+#[total]
+fn kind(ahead: i64) -> Kind {
+    if ahead > SHOULDER { Kind::Punch } else { Kind::Kick }
+}
+
+/// Phase 1 for one rider: balance comes back on every 20th tick, a strike moves on a tick and ends in the cooldown,
+/// or the cooldown runs down.
+#[total]
+fn tick_on(r: Rider, tick: u64) -> Rider {
+    let balance = if tick % REGEN_TICKS == 0 && r.balance < 100 { r.balance + 1 } else { r.balance };
+    let balance = if balance > 100 { 100 } else { balance };
+    if r.strike_t > 0 {
+        if r.strike_t >= STRIKE_TICKS {
+            Rider { balance, strike_t: 0, cooldown: COOLDOWN, ..r }
+        } else {
+            Rider { balance, strike_t: r.strike_t + 1, ..r }
+        }
+    } else {
+        Rider { balance, cooldown: if r.cooldown > 0 { r.cooldown - 1 } else { 0 }, ..r }
+    }
+}
+
+/// Phase 2 for rider `a`, `r`: in a strike's active ticks, if it can strike, the one target it hits.
+#[total]
+fn select(
+    track: &Track,
+    bikes: &[Bike; MAX_RIDERS],
+    riders: &[Rider; MAX_RIDERS],
+    ids: &[u32; MAX_RIDERS],
+    n: usize,
+    a: usize,
+    r: Rider,
+) -> Option<Hit>
+    ensures { (h : _) → result ≡ Some h → (4 ≤ r.strike_t) × (r.strike_t ≤ 7) }
+{
+    if a >= MAX_RIDERS {
+        return None;
+    }
+    if r.strike_t < FIRST_ACTIVE || r.strike_t > LAST_ACTIVE || !can_strike(bikes[a].mode) || r.invuln > 0 {
+        return None;
+    }
+    match pick(track, bikes, riders, ids, n, a, r.strike_side) {
+        Some((t, ahead)) if t < MAX_RIDERS => Some(Hit { attacker: a as u8, target: t as u8, kind: kind(ahead) }),
+        _ => None,
+    }
+}
+
+/// An attacker whose strike has landed: it leaves the active ticks, so a strike lands at most once.
+#[total]
+fn landed(r: Rider, kind: Kind) -> Rider
+    ensures { result.strike_t ≡ 8 }
+{
+    Rider { strike_t: LAST_ACTIVE + 1, strike_kind: kind, ..r }
+}
+
+/// A target's hits this tick landing together: `loss` balance, `knock` raw m/s added to `v_lat`, and 20 ticks of
+/// `Wobble` if kicked. At balance 0 it crashes.
+#[total]
+pub fn struck(b: Bike, r: Rider, loss: u32, knock: i64, kicked: bool) -> (Bike, Rider)
+    requires { BikeInRange b }
+    ensures { BikeInRange result.0 }
+{
+    let balance = if loss >= r.balance as u32 { 0 } else { r.balance - loss as u8 };
+    let v_lat = clamp(b.v_lat.raw as i64 + clamp(knock, -16 * M, 16 * M), -16 * M, 16 * M);
+    let b = Bike { v_lat: Fx { raw: v_lat as i32 }, ..b };
+    let r = Rider { balance, ..r };
+    if balance == 0 {
+        return (Bike { mode: BikeMode::Crashing, timer: 0, ..b }, r);
+    }
+    if !kicked || !ridden(b.mode) {
+        return (b, r);
+    }
+    let timer = match b.mode {
+        BikeMode::Wobble => {
+            if b.timer > KICK_WOBBLE { b.timer } else { KICK_WOBBLE }
+        }
+        _ => KICK_WOBBLE,
+    };
+    (Bike { mode: BikeMode::Wobble, timer, ..b }, r)
+}
+
+/// One tick of melee for the first `n` riders, with entity indices `ids` and their `attack` controls, on race tick
+/// `tick`. Returns the hits, by attacker. A bike out of range, which `bike_step` never leaves, takes no hit.
+#[total]
+pub fn melee(
+    track: &Track,
+    bikes: &mut [Bike; MAX_RIDERS],
+    riders: &mut [Rider; MAX_RIDERS],
+    attack: &[Attack; MAX_RIDERS],
+    ids: &[u32; MAX_RIDERS],
+    n: usize,
+    tick: u64,
+) -> [Option<Hit>; MAX_RIDERS] {
+    let n = if n < MAX_RIDERS { n } else { MAX_RIDERS };
+    // Phase 1: strikes move on, and start where asked for, aimed from the start-of-tick state.
+    let mut next = *riders;
+    for a in 0..n {
+        let r = tick_on(riders[a], tick);
+        let wants = match attack[a] {
+            Attack::None => false,
+            _ => true,
+        };
+        next[a] = if wants && r.strike_t == 0 && r.cooldown == 0 && r.invuln == 0 && can_strike(bikes[a].mode) {
+            let side = match attack[a] {
+                Attack::Left => Side::Left,
+                Attack::Right => Side::Right,
+                _ => auto_side(track, bikes, riders, n, a),
+            };
+            let guess = match pick(track, bikes, riders, ids, n, a, side) {
+                Some((_, ahead)) => kind(ahead),
+                None => Kind::Punch,
+            };
+            Rider { strike_t: 1, strike_side: side, strike_kind: guess, ..r }
+        } else {
+            r
+        };
+    }
+    *riders = next;
+    // Phase 2: each striking rider picks its target.
+    let mut hits: [Option<Hit>; MAX_RIDERS] = [None; MAX_RIDERS];
+    for a in 0..n {
+        hits[a] = select(track, bikes, riders, ids, n, a, riders[a]);
+    }
+    // Phase 3: each target's hits are summed, then land together.
+    let mut loss = [0u32; MAX_RIDERS];
+    let mut knock = [0i64; MAX_RIDERS];
+    let mut kicked = [false; MAX_RIDERS];
+    for a in 0..n {
+        if let Some(h) = hits[a] {
+            let t = h.target as usize;
+            if t < MAX_RIDERS {
+                let away = match riders[a].strike_side {
+                    Side::Left => -KNOCK,
+                    Side::Right => KNOCK,
+                };
+                match h.kind {
+                    Kind::Punch => loss[t] = if loss[t] < 1000 { loss[t] + PUNCH } else { loss[t] },
+                    Kind::Kick => {
+                        loss[t] = if loss[t] < 1000 { loss[t] + KICK } else { loss[t] };
+                        knock[t] = clamp(clamp(knock[t], -32 * M, 32 * M) + away, -32 * M, 32 * M);
+                        kicked[t] = true;
+                    }
+                }
+                riders[a] = landed(riders[a], h.kind);
+            }
+        }
+    }
+    for t in 0..n {
+        if loss[t] > 0 && bikes[t].in_range() {
+            let (b, r) = struck(bikes[t], riders[t], loss[t], knock[t], kicked[t]);
+            bikes[t] = b;
+            riders[t] = r;
+        }
+    }
+    hits
+}
