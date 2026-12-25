@@ -1,0 +1,154 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use gpu_cmd::format::{FrameUniforms, Spot, OP_PALETTE_SET, OP_POST};
+use gpu_cmd::{Registry, Writer};
+use std::vec::Vec;
+
+#[partial]
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    let mut n: u32 = 0;
+    for k in 0..4 {
+        match b.get(at.wrapping_add(3 - k)) {
+            Some(x) => n = n << 8 | *x as u32,
+            None => panic!(),
+        }
+    }
+    n
+}
+
+/// Word `k` of the record at `at`: 0 is the opcode and flags, 1 the size, then the fields.
+#[partial]
+fn word(b: &[u8], at: usize, k: usize) -> u32 {
+    u32_at(b, at.saturating_add(k.saturating_mul(4)))
+}
+
+/// Where each record with opcode `op` starts, walking the frame's records after its 16-byte header.
+#[partial]
+fn records(b: &[u8], op: u16) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut at: usize = 16;
+    while at.saturating_add(8) <= b.len() {
+        if u32_at(b, at) & 0xFFFF == op as u32 {
+            found.push(at);
+        }
+        let size = u32_at(b, at.saturating_add(4)) as usize;
+        if size == 0 {
+            panic!();
+        }
+        at = at.saturating_add(size);
+    }
+    found
+}
+
+#[partial]
+fn uniforms() -> FrameUniforms {
+    let spot = Spot { pos: [0.0; 3], range: 0.0, dir: [0.0; 3], cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+    FrameUniforms {
+        view_proj: [0.0; 16],
+        inv_view_proj: [0.0; 16],
+        camera_pos: [0.0; 3],
+        time_s: 0.0,
+        ambient: [0.0; 3],
+        sun_dir: [0.0; 3],
+        sun_color: [0.0; 3],
+        fog_color: [0.0; 3],
+        fog_on: false,
+        fog_start: 0.0,
+        fog_end: 0.0,
+        spot_count: 0,
+        spots: [spot; 4],
+    }
+}
+
+/// One whole frame with nothing drawn, from `reg`; gives its bytes and the registry for the next.
+#[partial]
+fn frame(retro: &mut Retro, reg: Registry) -> (Vec<u8>, Registry) {
+    let mut w = Writer::begin(Vec::new(), reg);
+    assert!(retro.palette(&mut w).is_ok());
+    assert!(w.frame_uniforms(&uniforms()).is_ok() && w.pass_begin(0, 0, 3).is_ok() && w.pass_begin(1, 0, 0).is_ok());
+    assert!(retro.post(&mut w).is_ok() && w.end().is_ok() && w.is_complete());
+    w.finish()
+}
+
+#[test]
+#[partial]
+fn the_defaults_send_the_palette_once_and_post_dither_96_with_flags_3() {
+    let mut retro = Retro::new(RetroParams::new());
+    let (first, reg) = frame(&mut retro, Registry::new());
+    let palettes = records(&first, OP_PALETTE_SET);
+    assert!(palettes.len() == 1);
+    // 32 colours: count, then the default palette's first and last.
+    let at = palettes[0];
+    assert!(word(&first, at, 1) == 8 + 4 + 32 * 4 && word(&first, at, 2) == 32);
+    assert!(word(&first, at, 3) == 0xFF17_0D0B && word(&first, at, 34) == 0xFF3B_3BC2);
+    let (second, _) = frame(&mut retro, reg);
+    assert!(records(&second, OP_PALETTE_SET).is_empty());
+    for b in [&first, &second] {
+        let posts = records(b, OP_POST);
+        assert!(posts.len() == 1 && word(b, posts[0], 2) == 96 && word(b, posts[0], 3) == 3);
+    }
+}
+
+#[test]
+#[partial]
+fn a_reload_sends_the_palette_again_and_the_size_only_if_it_changed() {
+    let mut retro = Retro::new(RetroParams::new());
+    assert!(retro.internal_size() == Some((480, 270)) && retro.internal_size().is_none());
+    let (_, reg) = frame(&mut retro, Registry::new());
+    let mut same = RetroParams::new();
+    same.palette = Vec::new();
+    same.palette.push(0xFF00_0000);
+    same.palette.push(0xFFFF_FFFF);
+    retro.reload(same);
+    assert!(retro.internal_size().is_none());
+    let (b, reg) = frame(&mut retro, reg);
+    let palettes = records(&b, OP_PALETTE_SET);
+    assert!(palettes.len() == 1 && word(&b, palettes[0], 2) == 2 && word(&b, palettes[0], 4) == 0xFFFF_FFFF);
+    let mut bigger = RetroParams::new();
+    bigger.internal_w = 640;
+    bigger.internal_h = 360;
+    bigger.dither = 40;
+    bigger.quantise = false;
+    retro.reload(bigger);
+    assert!(retro.internal_size() == Some((640, 360)) && retro.internal_size().is_none());
+    let (b, _) = frame(&mut retro, reg);
+    assert!(records(&b, OP_PALETTE_SET).len() == 1 && retro.params().internal_w == 640);
+    // POST follows the new preset: dither 40, dither bit only.
+    let posts = records(&b, OP_POST);
+    assert!(posts.len() == 1 && word(&b, posts[0], 2) == 40 && word(&b, posts[0], 3) == 2);
+}
+
+#[test]
+#[partial]
+fn a_palette_that_was_not_written_is_tried_again() {
+    let mut retro = Retro::new(RetroParams::new());
+    // Too late in the frame: the writer refuses it, and it stays pending.
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    assert!(w.frame_uniforms(&uniforms()).is_ok() && retro.palette(&mut w).is_err());
+    let (b, _) = frame(&mut retro, Registry::new());
+    assert!(records(&b, OP_PALETTE_SET).len() == 1);
+    // An empty palette is refused too.
+    let mut empty = RetroParams::new();
+    empty.palette = Vec::new();
+    retro.reload(empty);
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    assert!(retro.palette(&mut w).is_err());
+}
+
+#[test]
+#[partial]
+fn post_flags_follow_quantise_and_dither() {
+    let mut p = RetroParams::new();
+    assert!(p.post_flags() == 3);
+    p.dither = 0;
+    assert!(p.post_flags() == 1);
+    p.quantise = false;
+    assert!(p.post_flags() == 0);
+    p.dither = 1;
+    assert!(p.post_flags() == 2);
+    // The default palette's colours are the spec's, in 0xAABBGGRR: #0b0d17, #5e3b12, #c23b3b.
+    assert!(DEFAULT_PALETTE[0] == 0xFF17_0D0B && DEFAULT_PALETTE[16] == 0xFF12_3B5E);
+    assert!(DEFAULT_PALETTE[31] == 0xFF3B_3BC2);
+}

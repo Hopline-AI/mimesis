@@ -1,7 +1,8 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# The renderer (specs/0007-render-audio.md): the world turned into gpu_cmd records. So far the camera.
+# The renderer (specs/0007-render-audio.md): the world turned into gpu_cmd records. So far the camera and
+# the retro pipeline's parameters.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
@@ -11,6 +12,7 @@ rattle_library(
     deps = [
         "//engine/components",
         "//engine/fixed",
+        "//engine/gpu_cmd",
         "//engine/lanes",
         "@rattle//library/std",
     ],
