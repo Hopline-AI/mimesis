@@ -6,7 +6,7 @@
 //! so it fits an `i64`, and every clamp is to a bound the inputs already imply. `dt` is 1/60 s: a rate per second
 //! becomes a change per tick by dividing by 60.
 
-use components::{Bike, BikeTuning, Controls};
+use components::{Bike, BikeMode, BikeTuning, Controls};
 use fixed::{Angle, Fx, Fxw};
 use track::Track;
 
@@ -22,6 +22,12 @@ const MAX_HALF_WIDTH: i64 = 720896;
 const HZ: i64 = 60;
 /// BAM per radian, times 1,000: 65536 / 2π = 10430.378.
 const BAM_PER_RAD_X1000: i64 = 10430378;
+/// A drift's yaw gain, ×1.3, raw.
+const DRIFT_YAW: i64 = 85197;
+/// The slip under which a drift settles: 4°, in BAM.
+const SETTLED: i64 = 728;
+/// Ticks of settled slip that end a drift.
+const SETTLE_TICKS: u16 = 10;
 
 #[total]
 fn clamp(v: i64, lo: i64, hi: i64) -> i64
@@ -56,6 +62,15 @@ fn turn(bam: i64) -> Angle {
     Angle { bam: bam.rem_euclid(65536) as u16 }
 }
 
+/// `a` as a signed number of BAM, the short way round: in `-32768..32768`.
+#[total]
+fn signed(a: Angle) -> i64
+    ensures { ((pos 0 -ℤ pos 32768) ≤ℤ result) × (result <ℤ pos 32768) }
+{
+    let bam = a.bam as i64;
+    if bam >= 32768 { bam - 65536 } else { bam }
+}
+
 /// Phase 1, longitudinal: 0006's `a = throttle · A_MAX · (1 − speed/v_cap)² − brake · BRAKE − DRAG · speed²`, where
 /// `v_cap` is `V_MAX`, or `V_MAX · OFFROAD_VMAX` off the road. Above `v_cap` the bike slows towards it at `BRAKE/2`,
 /// and the rider's brake adds to that. The speed stays in `0..=V_MAX`.
@@ -85,18 +100,54 @@ pub fn longitudinal(speed: Fx, off_road: bool, c: &Controls, t: &BikeTuning) -> 
 }
 
 /// Phase 2, lean and yaw: `lean` moves towards `steer` by at most `LEAN_RATE · dt`, and the heading turns at
-/// `TURN_K · lean / (1 + speed/20)` rad/s, + to the right, rounded to the nearest BAM each tick.
+/// `gain · TURN_K · lean / (1 + speed/20)` rad/s, + to the right, rounded to the nearest BAM each tick. `gain` is 1
+/// (raw 65536), or 1.3 in a drift.
 #[total]
-pub fn lean_yaw(lean: Fx, heading: Angle, steer: Fx, speed: Fx, t: &BikeTuning) -> (Fx, Angle)
+pub fn lean_yaw(lean: Fx, heading: Angle, steer: Fx, speed: Fx, gain: i64, t: &BikeTuning) -> (Fx, Angle)
     ensures { ((pos 0 -ℤ pos 65536) ≤ℤ result.0.raw) × (result.0.raw ≤ℤ pos 65536) }
 {
     let rate = clamp(t.lean_rate.raw as i64, M / 2, 20 * M) / HZ;
     let was = clamp(lean.raw as i64, -M, M);
     let lean = clamp(clamp(clamp(steer.raw as i64, -M, M), was - rate, was + rate), -M, M);
-    let pull = clamp(clamp(t.turn_k.raw as i64, 6554, 4 * M) * lean / M, -4 * M, 4 * M);
-    let yaw = clamp(pull * M / (M + clamp(speed.raw as i64, 0, 80 * M) / 20), -4 * M, 4 * M);
+    let pull = clamp(clamp(t.turn_k.raw as i64, 6554, 4 * M) * lean / M * clamp(gain, 0, 2 * M) / M, -8 * M, 8 * M);
+    let yaw = clamp(pull * M / (M + clamp(speed.raw as i64, 0, 80 * M) / 20), -8 * M, 8 * M);
     let bam = div_round(yaw * BAM_PER_RAD_X1000, 1000 * HZ * M);
     (Fx { raw: lean as i32 }, heading.add(turn(bam)))
+}
+
+/// Phase 3, grip and drift. The course moves towards the heading by `GRIP_RATE` of the slip between them each
+/// tick. Riding, braking harder than 0.5 while steering harder than 0.5 above 20 m/s starts a drift: the course
+/// follows at only `DRIFT_RATE`, the slip costs `0.5 · slip` (in radians) m/s a tick, and once those inputs are let
+/// go `timer` counts the ticks the slip has stayed under 4°; the tenth ends the drift.
+#[total]
+pub fn grip_drift(b: Bike, c: &Controls, t: &BikeTuning) -> Bike
+    requires { BikeInRange b }
+    ensures { BikeInRange result }
+{
+    let hard = c.brake.raw as i64 > M / 2 && (c.steer.raw as i64 > M / 2 || (c.steer.raw as i64) < -M / 2);
+    let drifting = match b.mode {
+        BikeMode::Drifting => true,
+        BikeMode::Riding => hard && b.speed.raw as i64 > 20 * M,
+        _ => false,
+    };
+    let rate = if drifting { t.drift_rate.raw } else { t.grip_rate.raw };
+    let slip = signed(b.heading.sub(b.course));
+    let course = b.course.add(turn(div_round(slip * clamp(rate as i64, 655, M), M)));
+    if !drifting {
+        return Bike { course, ..b };
+    }
+    // 0.5 · slip · 2π / 65536 m/s: π raw units a BAM.
+    let loss = (if slip < 0 { -slip } else { slip }) * 314159 / 100000;
+    let speed = clamp(b.speed.raw as i64 - loss, 0, 80 * M);
+    let left = signed(b.heading.sub(course));
+    let was = match b.mode {
+        BikeMode::Drifting => b.timer,
+        _ => 0,
+    };
+    // Held drift inputs keep the drift going however small the slip; once they are let go, it settles.
+    let calm = if !hard && left < SETTLED && left > -SETTLED && was < SETTLE_TICKS { was + 1 } else { 0 };
+    let (mode, timer) = if calm >= SETTLE_TICKS { (BikeMode::Riding, 0) } else { (BikeMode::Drifting, calm) };
+    Bike { course, speed: Fx { raw: speed as i32 }, mode, timer, ..b }
 }
 
 /// Phase 5, track-space kinematics, on a road of curvature `kappa` at `s`: `ds = speed · cos(course) · dt / (1 −
@@ -144,8 +195,8 @@ pub fn kinematics(b: Bike, kappa: Fx, track: &Track) -> Bike
     }
 }
 
-/// One tick of the motorcycle on `track`: 0006's phases in order. Grip and drift (#105), the wheelie (#106), and
-/// the off-road and rail constraints (#104) slot in between them; until then the course is left as it is.
+/// One tick of the motorcycle on `track`: 0006's phases in order. The wheelie (#106) and the off-road and rail
+/// constraints (#104) slot in between them.
 #[total]
 pub fn bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike
     requires { BikeInRange b × TuningInRange t.now }
@@ -155,6 +206,11 @@ pub fn bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike
     let half_width = clamp(road.half_width.raw as i64, 0, MAX_HALF_WIDTH);
     let off_road = b.d.raw as i64 > half_width || (b.d.raw as i64) < -half_width;
     let speed = longitudinal(b.speed, off_road, &c, t);
-    let (lean, heading) = lean_yaw(b.lean, b.heading, c.steer, speed, t);
-    kinematics(Bike { speed, lean, heading, ..b }, road.curvature, track)
+    let gain = match b.mode {
+        BikeMode::Drifting => DRIFT_YAW,
+        _ => M,
+    };
+    let (lean, heading) = lean_yaw(b.lean, b.heading, c.steer, speed, gain, t);
+    let b = grip_drift(Bike { speed, lean, heading, ..b }, &c, t);
+    kinematics(b, road.curvature, track)
 }

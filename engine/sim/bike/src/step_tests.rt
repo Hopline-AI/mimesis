@@ -6,6 +6,7 @@
 
 use crate::*;
 use components::{Attack, Bike, BikeMode, BikeTuning, Controls};
+use std::vec::Vec;
 use fixed::{Angle, Fx};
 use track::{Track, build, parse};
 
@@ -214,7 +215,8 @@ close auto
         let turned = (next.heading.bam as i64 - b.heading.bam as i64 + 32768).rem_euclid(65536) - 32768;
         // Outwards, so left in a right turn, by κ·ds rounded to the nearest BAM.
         assert!(turned < 0 && (turned * 1000 + exact).abs() <= 500);
-        assert!(next.d.raw == 0 && next.dist.raw > b.dist.raw);
+        // The course follows the heading outwards, and so does the bike.
+        assert!(next.d.raw <= b.d.raw && next.dist.raw > b.dist.raw);
         b = next;
     }
     // 60 ticks at 40 m/s is 40 m: 40/300 rad, 1,390.7 BAM, to within 2 %.
@@ -271,4 +273,95 @@ close auto
     b = step(b, &c, &t, &looped);
     // One tick at 60 m/s is 1 m: half a metre to the line, half a metre past it.
     assert!(b.s.raw as i64 >= 0 && (b.s.raw as i64) < M && b.dist.raw == M * M);
+}
+
+#[test]
+#[partial]
+fn riding_grip_pulls_the_course_a_quarter_of_the_slip_towards_the_heading() {
+    let track = straight();
+    let t = no_drag();
+    let b = Bike { heading: Angle { bam: 1000 }, ..riding(0, 0, 20 * M) };
+    let b = step(b, &controls(0, 0, 0), &t, &track);
+    assert!(b.heading.bam == 1000 && b.course.bam == 250);
+    let b = Bike { heading: Angle { bam: 64536 }, ..riding(0, 0, 20 * M) };
+    let b = step(b, &controls(0, 0, 0), &t, &track);
+    assert!(b.course.bam as i64 == 65536 - 250);
+}
+
+#[test]
+#[partial]
+fn braking_and_steering_hard_above_20_m_s_starts_a_drift() {
+    let track = straight();
+    let t = no_drag();
+    let at = |speed: i64, brake: i64, steer: i64, mode: BikeMode| {
+        step(Bike { mode, ..riding(0, 0, speed) }, &controls(0, brake, steer), &t, &track).mode
+    };
+    assert!(at(30 * M, 39322, M, BikeMode::Riding) == BikeMode::Drifting);
+    assert!(at(30 * M, 39322, -39322, BikeMode::Riding) == BikeMode::Drifting);
+    // Each condition is strict: brake 0.5, steer 0.5, or 20 m/s (braking takes it under) is not enough.
+    assert!(at(30 * M, M / 2, M, BikeMode::Riding) == BikeMode::Riding);
+    assert!(at(30 * M, M, M / 2, BikeMode::Riding) == BikeMode::Riding);
+    assert!(at(20 * M, M, M, BikeMode::Riding) == BikeMode::Riding);
+    // Only a riding bike starts one.
+    assert!(at(30 * M, M, M, BikeMode::Wobble) == BikeMode::Wobble);
+}
+
+#[test]
+#[partial]
+fn a_drift_follows_at_drift_rate_and_loses_half_its_slip_in_speed() {
+    let t = no_drag();
+    let b = Bike { heading: Angle { bam: 2000 }, mode: BikeMode::Drifting, ..riding(0, 0, 30 * M) };
+    assert!(b.in_range());
+    let b = grip_drift(b, &controls(0, 0, 0), &t);
+    // DRIFT_RATE 0.06 of 2,000 BAM is 120; 0.5 · 2,000 BAM = 0.0959 rad, 6,283 raw.
+    assert!(b.course.bam == 120 && b.speed.raw as i64 == 30 * M - 6283 && b.mode == BikeMode::Drifting);
+    // The yaw gain is 1.3: at 20 m/s and full lean, 121.7 BAM a tick becomes 158.2.
+    let (full, ahead, twenty) = (Fx { raw: 65536 }, Angle { bam: 0 }, Fx { raw: 1310720 });
+    let (_, riding) = lean_yaw(full, ahead, full, twenty, M, &t);
+    let (_, drifting) = lean_yaw(full, ahead, full, twenty, 85197, &t);
+    assert!(riding.bam == 122 && drifting.bam == 158);
+}
+
+/// 40 ticks of `brake` with full right steer from 30 m/s, then half throttle and no steer for 80: the bike's state
+/// after each tick.
+#[partial]
+fn hairpin(brake: i64) -> Vec<Bike> {
+    let track = straight();
+    let t = BikeTuning::default();
+    let mut b = riding(0, 0, 30 * M);
+    let mut out = Vec::new();
+    for tick in 0..120 {
+        let c = if tick < 40 { controls(0, brake, M) } else { controls(M / 2, 0, 0) };
+        b = step(b, &c, &t, &track);
+        out.push(b);
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn a_scripted_hairpin_drifts_until_ten_ticks_after_its_slip_settles_and_turns_tighter() {
+    let drift = hairpin(39322);
+    let mut calm = 0;
+    let mut ended = 0;
+    for (tick, b) in drift.iter().enumerate() {
+        let slip = (b.heading.bam as i64 - b.course.bam as i64 + 32768).rem_euclid(65536) - 32768;
+        // The drift starts on the first tick and lasts while the inputs are held; let go, it settles once the
+        // slip has stayed under 4° (728 BAM) for 10 ticks.
+        let settled = tick >= 40 && -728 < slip && slip < 728;
+        calm = if !settled { 0 } else if calm < 10 { calm + 1 } else { calm };
+        if ended == 0 && calm < 10 {
+            assert!(b.mode == BikeMode::Drifting);
+        } else if ended == 0 {
+            assert!(b.mode == BikeMode::Riding);
+            ended = tick;
+        }
+    }
+    assert!(60 < ended && ended < 90);
+    // Braking at 0.5 does not drift. The drift turns the bike further in less road.
+    let grip = hairpin(M / 2);
+    assert!(grip.iter().all(|b| b.mode == BikeMode::Riding));
+    assert!(drift.len() == 120 && grip.len() == 120);
+    let (d, g) = (drift[119], grip[119]);
+    assert!(d.course.bam as i64 * 10 > g.course.bam as i64 * 12 && d.s.raw < g.s.raw);
 }
