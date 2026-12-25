@@ -342,6 +342,24 @@ pub(crate) fn resolve(dir: &[u8], rel: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The prefab files that the scene or prefab `text` at `path` names, resolved as `load` resolves them, in order. A
+/// tool that reads files itself, such as the CLI, reads these for `load`, and theirs in turn. A path that leaves the
+/// game directory, and a file that doesn't parse, give none: `load` reports them.
+pub fn prefabs(path: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let Ok(doc) = read(text) else {
+        return out;
+    };
+    for e in doc.entities.iter() {
+        if let Some(p) = &e.prefab {
+            if let Some(target) = resolve(dir_of(path), p.as_slice()) {
+                out.push(target);
+            }
+        }
+    }
+    out
+}
+
 fn utf8(bytes: &[u8]) -> String {
     match String::from_utf8(bytes.to_vec()) {
         Ok(s) => s,

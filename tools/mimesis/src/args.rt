@@ -160,12 +160,12 @@ pub enum ArgError {
 
 /// Whether `a` is written as a flag: a dash and something more. A lone `-` is an argument (standard output).
 #[total]
-fn is_flag(a: &[u8]) -> bool {
+pub(crate) fn is_flag(a: &[u8]) -> bool {
     a.len() > 1 && a[0] == b'-'
 }
 
 #[total]
-fn find(flags: &[Flag], a: &[u8]) -> Option<Flag> {
+pub(crate) fn find(flags: &[Flag], a: &[u8]) -> Option<Flag> {
     let mut k: usize = 0;
     while k < flags.len() {
         if flags[k].name.as_bytes() == a {

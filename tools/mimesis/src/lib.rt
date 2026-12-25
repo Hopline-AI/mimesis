@@ -3,14 +3,18 @@
 
 //! The `mimesis` command line as a library (specs/0010-agent-interface.md, "CLI"). A game's binary calls `run_cli`
 //! with its `Game` and `GameInfo`, and //tools/mimesis:mimesis calls it with `NoGame` for the commands that need no
-//! game. `mcp` serves the MCP server (tools/mcp); every other command is a stub for now, which reports CLI003.
+//! game. `mcp` serves the MCP server (tools/mcp) and `replay` plays replays (cmd_replay); every other command is a
+//! stub for now, which reports CLI003.
 //!
 //! Exit status: 0 ok, 1 an error diagnostic, 2 a usage error (CLI001, CLI002), 3 an internal fault (CLI900).
 
 pub mod args;
 mod cmd_mcp;
+mod cmd_replay;
 
 pub use args::{distance, owner, parse, ArgError, Command, Flag, Parsed, COMMANDS, GLOBAL};
+pub use cmd_replay::HASH_STRIDE;
+pub use scene::FileMap;
 
 use agent_diag::Entry;
 use app::{Actions, Game};
@@ -30,6 +34,8 @@ enum Code {
     UnknownFlag,
     /// CLI003
     NotYet,
+    /// CLI004
+    Unreadable,
     /// CLI900
     Fault,
 }
@@ -74,10 +80,11 @@ pub struct Outcome {
 }
 
 /// Runs the command line `argv` (without the program's name), writes what it prints, and gives the exit status.
-/// Only this writing is unconfined; `run` does the rest.
+/// Only reading the files the command needs and writing what it prints are unconfined; `run` does the rest.
 #[unconfined]
 pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
-    let o = run(game, info, argv);
+    let files = cmd_replay::preload(argv);
+    let o = run(game, info, argv, &files);
     if o.serve && cmd_mcp::serve() {
         return OK;
     }
@@ -86,9 +93,8 @@ pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
     o.status
 }
 
-/// What `run_cli` does, with its output kept rather than written.
-pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> Outcome {
-    let _ = game;
+/// What `run_cli` does, with the files it reads given in `files` and its output kept rather than written.
+pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileMap) -> Outcome {
     let mut o = Outcome { status: OK, out: Vec::new(), err: Vec::new(), serve: false };
     let binary = if info.name.is_empty() { "mimesis" } else { info.name };
     // Diagnostics are JSON when asked for anywhere on the line, even if it doesn't parse.
@@ -123,6 +129,10 @@ pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> Outcome {
         let fix = format!("check that the client keeps both pipes open, then start `{binary} mcp` again");
         report(&mut o, p.json, Code::Fault, 0, message, fix);
         o.status = FAULT;
+        return o;
+    }
+    if c == Command::Replay {
+        cmd_replay::replay(&mut o, game, &p, argv, files, binary);
         return o;
     }
     let message = format!("`{binary} {}` is not implemented yet", c.name());
@@ -200,13 +210,14 @@ fn explain(e: ArgError, argv: &[&[u8]], binary: &str) -> (Code, u32, String, Str
     }
 }
 
-/// Adds an error diagnostic to `o.err`: a JSON line with `json`, else one line and its fix.
+/// Adds one of the CLI's own error diagnostics to `o.err`.
 #[total]
 fn report(o: &mut Outcome, json: bool, c: Code, col: u32, message: String, fix: String) {
     let code = match c {
         Code::Usage => *b"CLI001",
         Code::UnknownFlag => *b"CLI002",
         Code::NotYet => *b"CLI003",
+        Code::Unreadable => *b"CLI004",
         Code::Fault => *b"CLI900",
     };
     let d = Diagnostic {
@@ -219,10 +230,29 @@ fn report(o: &mut Outcome, json: bool, c: Code, col: u32, message: String, fix: 
         fix,
         edits: Vec::new(),
     };
+    emit(o, json, d);
+}
+
+/// Adds `d` to `o.err`: a JSON line with `json`, else a line with its file and line if it has them, and its fix.
+#[total]
+fn emit(o: &mut Outcome, json: bool, d: Diagnostic) {
     if json {
         agent_diag::write_json(&Entry { diag: d, tick: None, entity: None, seq: 0 }, &mut o.err);
     } else {
-        o.err.extend_from_slice(b"error ");
+        if !d.file.is_empty() {
+            o.err.extend_from_slice(d.file.as_bytes());
+            if d.line > 0 {
+                o.err.push(b':');
+                o.err.extend_from_slice(d.line.to_string().as_bytes());
+            }
+            o.err.extend_from_slice(b": ");
+        }
+        let word: &[u8] = match d.severity {
+            Severity::Error => b"error ",
+            Severity::Warning => b"warning ",
+            Severity::Info => b"info ",
+        };
+        o.err.extend_from_slice(word);
         o.err.extend_from_slice(&d.code);
         o.err.extend_from_slice(b": ");
         o.err.extend_from_slice(d.message.as_bytes());
@@ -261,5 +291,7 @@ fn commands(s: &mut String, game: bool) {
     s.push('\n');
 }
 
+#[cfg(test)]
+mod replay_tests;
 #[cfg(test)]
 mod tests;

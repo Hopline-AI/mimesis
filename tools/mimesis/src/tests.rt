@@ -101,7 +101,7 @@ fn distance_counts_byte_edits_over_the_first_32_bytes() {
 }
 
 fn outcome(words: &[&'static str]) -> Outcome {
-    run(&mut NoGame {}, &NO_GAME, &line(words))
+    run(&mut NoGame {}, &NO_GAME, &line(words), &FileMap::new())
 }
 
 fn has_text(bytes: &[u8], text: &str) -> bool {
@@ -147,12 +147,12 @@ fn json_diagnostics_are_one_line_each() {
 #[test]
 fn a_game_binary_runs_the_game_commands() {
     let info = GameInfo { name: "gilt_coast", input_map: "games/gilt_coast/input.actions", presets: &["gilt"] };
-    let o = run(&mut NoGame {}, &info, &line(&["headless", "games/gilt_coast", "--ticks", "60"]));
+    let o = run(&mut NoGame {}, &info, &line(&["headless", "games/gilt_coast", "--ticks", "60"]), &FileMap::new());
     assert!(o.status == ERROR && has_text(&o.err, "`gilt_coast headless` is not implemented yet"));
-    let o = run(&mut NoGame {}, &info, &line(&["--help"]));
+    let o = run(&mut NoGame {}, &info, &line(&["--help"]), &FileMap::new());
     assert!(has_text(&o.out, "usage: gilt_coast"));
     // `mcp` is served by run_cli; run holds only the CLI900 to print if a stream fails.
-    let o = run(&mut NoGame {}, &info, &line(&["mcp", "--json"]));
+    let o = run(&mut NoGame {}, &info, &line(&["mcp", "--json"]), &FileMap::new());
     assert!(o.serve && o.status == FAULT && o.out.is_empty() && has_text(&o.err, "\"code\":\"CLI900\""));
     let o = outcome(&["mcp"]);
     assert!(!o.serve && o.status == USAGE && has_text(&o.err, "CLI001"));

@@ -19,7 +19,7 @@ mod snapshot;
 
 pub use scene_doc::{Capacity, CompLine, EntityDoc, Field, NAME_MAX, RawValue, SceneDoc, read, write};
 pub use hierarchy::{Hierarchy, MAX_DEPTH, SceneErr, Tree, compose, despawn_recursive, propagate, set_parent};
-pub use load::{ENTITY_CAP_MAX, FileMap, Files, PREFAB_DEPTH, load};
+pub use load::{ENTITY_CAP_MAX, FileMap, Files, PREFAB_DEPTH, load, prefabs};
 pub use save::save;
 pub use snapshot::{Head, SnapErr, decode, diagnostic, encode, get_head, put_head};
 

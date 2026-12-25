@@ -23,6 +23,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="cli001"></a>CLI001 | error | usage error |
 | <a id="cli002"></a>CLI002 | error | unknown flag |
 | <a id="cli003"></a>CLI003 | error | command not implemented yet |
+| <a id="cli004"></a>CLI004 | error | a file the command needs can't be read |
 | <a id="cli900"></a>CLI900 | error | internal fault |
 | <a id="ecs001"></a>ECS001 | error | component set full |
 | <a id="ecs002"></a>ECS002 | error | entity beyond the world's capacity |
@@ -75,6 +76,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="rpl004"></a>RPL004 | error | a file the replay pins has changed since it was recorded |
 | <a id="rpl005"></a>RPL005 | error | replay from another schema |
 | <a id="rpl006"></a>RPL006 | warning | replay recorded by another engine build |
+| <a id="rpl007"></a>RPL007 | error | state hash differs from the replay's h line |
 | <a id="sch001"></a>SCH001 | error | a schema file doesn't start with the line mimesis-schema 1 |
 | <a id="sch002"></a>SCH002 | error | schema syntax error |
 | <a id="sch003"></a>SCH003 | error | a schema name defined twice, or one the generated code uses |

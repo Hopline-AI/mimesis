@@ -8,6 +8,15 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+# The golden replay and its scene, for tools/mimesis/tests/cli.sh.
+exports_files(
+    [
+        "testdata/golden.replay",
+        "testdata/golden.scene",
+    ],
+    visibility = ["//tools/mimesis:__pkg__"],
+)
+
 rattle_library(
     name = "app",
     visibility = ["//visibility:public"],

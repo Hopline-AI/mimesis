@@ -13,8 +13,11 @@ rattle_library(
     visibility = ["//visibility:public"],
     deps = [
         "//engine/app",
+        "//engine/components",
         "//engine/diag",
         "//engine/ecs",
+        "//engine/fixed",
+        "//engine/scene",
         "//engine/world",
         "//tools/agent_diag",
         "//tools/mcp",
@@ -33,12 +36,22 @@ rattle_test(
     crate = ":mimesis_cli",
 )
 
-# Usage errors and exit codes of the binary, for every command.
+# Usage errors and exit codes of the binary, for every command, and `replay` with the golden game's binary.
 sh_test(
     name = "cli",
     size = "small",
     srcs = ["tests/cli.sh"],
-    data = ["//tools/mimesis/main:mimesis"],
+    args = [
+        "$(rootpath //tools/mimesis/main:mimesis)",
+        "$(rootpath //engine/app/tests/golden)",
+        "$(rootpath //engine/app:testdata/golden.replay)",
+    ],
+    data = [
+        "//engine/app:testdata/golden.replay",
+        "//engine/app:testdata/golden.scene",
+        "//engine/app/tests/golden",
+        "//tools/mimesis/main:mimesis",
+    ],
 )
 
 test_suite(
