@@ -20,6 +20,8 @@ pub use progress::{progress, race_clock, ranking, triggers};
 pub use traffic::{car_contacts, traffic};
 
 #[cfg(test)]
+mod ai_tests;
+#[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
 mod melee_tests;

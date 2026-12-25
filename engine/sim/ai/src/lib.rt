@@ -1,8 +1,13 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Rivals (specs/0006-sim-physics.md, "Rivals (sim_ai)"). So far the plan they follow, computed once each time the
-//! track loads: at every sample, the racing line to steer for and the speed to hold.
+//! Rivals (specs/0006-sim-physics.md, "Rivals (sim_ai)"): the plan they follow, computed once each time the track
+//! loads (at every sample, the racing line to steer for and the speed to hold), and the controller that drives each
+//! rival by it every tick.
+
+mod drive;
+
+pub use drive::{CARS, K_STEER, RIDERS, RUBBER_HI, RUBBER_LO, drive, rubber};
 
 use fixed::{Fx, isqrt_u64};
 use std::vec::Vec;
@@ -11,7 +16,7 @@ use track::Track;
 /// How far towards the inside of a corner the line moves, per 1/m of curvature and metre of half width.
 pub const K_LINE: i64 = 25;
 /// The lateral acceleration rivals corner at, in m/s².
-pub const A_LAT: i64 = 12;
+pub const A_LAT: i64 = 10;
 /// The deceleration rivals brake at before a corner, in m/s².
 pub const BRAKE_AI: i64 = 10;
 /// The gap the line keeps from the edge of the road: 1.2 m, raw.
@@ -33,7 +38,7 @@ pub struct Plan {
 }
 
 #[total]
-fn clamp(v: i64, lo: i64, hi: i64) -> i64
+pub(crate) fn clamp(v: i64, lo: i64, hi: i64) -> i64
     requires { lo ≤ℤ hi }
     ensures { (lo ≤ℤ result) × (result ≤ℤ hi) }
 {
@@ -159,5 +164,7 @@ pub fn plan(t: &Track, v_max: Fx) -> Plan
     Plan { line, speed: target }
 }
 
+#[cfg(test)]
+mod drive_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,392 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The rival controller on a 2 km straight with a lane each way and on a ring of radius 300 m.
+
+use crate::*;
+use components::{AiDriver, Attack, Bike, BikeMode, BikeTuning, Car, Controls, Rider};
+use fixed::{Angle, Fx, Fxw, Rng};
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+
+#[partial]
+fn track_of(text: &str) -> Track {
+    match parse(String::from(text).as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// A straight 9 m wide with `lanes`, its plan's line on the centre at 62 m/s.
+#[partial]
+fn road(lanes: &str) -> Track {
+    let mut text = String::from("mimesis-track 1\ntrack \"Road\"\nwidth 9 shoulder 1.5\n");
+    text.push_str(lanes);
+    text.push_str("start 0 0 0 heading 0\nsegment straight 2000\n");
+    track_of(&text)
+}
+
+/// The world a rival drives in: everyone's bikes and riders, the cars, and the rival's driver.
+#[derive(Clone, Copy)]
+struct World {
+    bikes: [Bike; RIDERS],
+    riders: [Rider; RIDERS],
+    n: usize,
+    cars: [Car; CARS],
+    cars_n: usize,
+    ai: AiDriver,
+}
+
+/// A bike at `s` and `d` riding at `speed`.
+#[partial]
+fn bike(s: i64, d: i64, speed: i64) -> Bike {
+    assert!(0 <= s && s <= 6000 * M && -12 * M <= d && d <= 12 * M && 0 <= speed && speed <= 80 * M);
+    let (s, d, speed) = (Fx { raw: s as i32 }, Fx { raw: d as i32 }, Fx { raw: speed as i32 });
+    Bike { s, prev_s: s, d, speed, mode: BikeMode::Riding, ..Bike::default() }
+}
+
+/// A car at `s` m and `d`, raw, at `speed` m/s, going `dir`: 1 with the track, −1 against it.
+#[partial]
+fn car(s: i64, d: i64, speed: i64, dir: i8) -> Car {
+    assert!(0 <= s && s <= 6000 && -12 * M <= d && d <= 12 * M && 0 <= speed && speed <= 30);
+    let (s, d, speed) = (Fx { raw: (s * M) as i32 }, Fx { raw: d as i32 }, Fx { raw: (speed * M) as i32 });
+    Car { s, d, speed, dir, ..Car::default() }
+}
+
+/// Rival 1 at `s`, `d` and `speed`, the player level with it far off to the side, nobody else and no cars.
+#[partial]
+fn world(s: i64, d: i64, speed: i64) -> World {
+    let mut bikes = [Bike::default(); RIDERS];
+    bikes[0] = bike(s, -12 * M, 0);
+    bikes[1] = bike(s, d, speed);
+    let ai = AiDriver { skill: Fx { raw: 65536 }, rng: Rng::from_seed(3), ..AiDriver::default() };
+    World { bikes, riders: [Rider::default(); RIDERS], n: 2, cars: [Car::default(); CARS], cars_n: 0, ai }
+}
+
+/// Rival 1's controls in `w` on `t`.
+#[partial]
+fn controls(t: &Track, w: &mut World) -> Controls {
+    let p = plan(t, Fx { raw: 4063232 });
+    drive(&p, t, 1, 0, &w.bikes, &w.riders, w.n, &w.cars, w.cars_n, &BikeTuning::default(), &mut w.ai)
+}
+
+#[test]
+#[partial]
+fn the_rubber_band_is_1_less_the_lead_over_500_m_within_6_percent() {
+    let at = |lead: i64| -> i32 {
+        let player = Bike { dist: Fxw { raw: 1000 * M * M }, ..Bike::default() };
+        let me = Bike { dist: Fxw { raw: 1000 * M * M + lead * M }, ..Bike::default() };
+        rubber(&me, &player).raw
+    };
+    assert!(at(0) == 65536 && at(15 * M) == 63570 && at(-15 * M) == 67502);
+    assert!(at(30 * M) == 61604 && at(250 * M) == 61604 && at(-30 * M) == 69468 && at(-900 * M) == 69468);
+    assert!(RUBBER_LO == 61604 && RUBBER_HI == 69468);
+}
+
+#[test]
+#[partial]
+fn it_steers_for_its_line_ahead() {
+    let t = road("lanes 1 1\n");
+    // On the line and along it, no steer; 2 m left of it at 20 m/s, L = 20 m: atan(2 / 20) = 0.0997 rad, × 5.
+    let mut w = world(500 * M, 0, 20 * M);
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    let mut w = world(500 * M, -2 * M, 20 * M);
+    let steer = controls(&t, &mut w).steer.raw as i64;
+    assert!(32300 < steer && steer < 33000);
+    let mut w = world(500 * M, 2 * M, 20 * M);
+    assert!(controls(&t, &mut w).steer.raw as i64 == -steer);
+    // Its course 0.1 rad right of the line: steer 0.5 left. Far off, full lock.
+    let mut w = world(500 * M, 0, 20 * M);
+    w.bikes[1] = Bike { course: Angle { bam: 1043 }, ..w.bikes[1] };
+    let steer = controls(&t, &mut w).steer.raw as i64;
+    assert!(-33000 < steer && steer < -32300);
+    let mut w = world(500 * M, -3 * M, 2 * M);
+    assert!(controls(&t, &mut w).steer.raw as i64 == M);
+    // Its line_bias moves the line, as far as 1.2 m inside the edge of the road.
+    let mut w = world(500 * M, M, 20 * M);
+    w.ai = AiDriver { line_bias: Fx { raw: 65536 }, ..w.ai };
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    let mut w = world(500 * M, 216269, 20 * M);
+    w.ai = AiDriver { line_bias: Fx { raw: 393216 }, ..w.ai };
+    assert!(controls(&t, &mut w).steer.raw == 0);
+}
+
+#[test]
+#[partial]
+fn in_a_curve_it_leans_as_the_curve_asks() {
+    let t = track_of(
+        "mimesis-track 1\ntrack \"Ring\"\nstart 0 0 0 heading 0\nsegment curve right radius 300 angle 90\n\
+         segment curve right radius 300 angle 90\nsegment curve right radius 300 angle 90\n\
+         segment curve right radius 300 angle 90\nclose auto\n",
+    );
+    // On the ring's line, 0.375 m right: 30 m/s round 300 m is 0.1 rad/s, times 1 + 30 / 20, over TURN_K 1.4.
+    let mut w = world(500 * M, 24576, 30 * M);
+    let steer = controls(&t, &mut w).steer.raw as i64;
+    assert!(11400 < steer && steer < 11900);
+    // At 22 m/s 5 m before a 30 m hairpin it already leans full into it: half a lock for the line, the rest for the
+    // curve a quarter of a second on.
+    let t = track_of(
+        "mimesis-track 1\ntrack \"Bend\"\nstart 0 0 0 heading 0\nsegment straight 100\n\
+         segment curve right radius 30 angle 90\nsegment straight 1400\n",
+    );
+    let mut w = world(95 * M, 0, 22 * M);
+    assert!(controls(&t, &mut w).steer.raw as i64 == M);
+}
+
+#[test]
+#[partial]
+fn it_throttles_under_its_target_speed_and_brakes_over_it() {
+    let t = road("lanes 1 1\n");
+    // The plan's 62 m/s, at full skill with the player level.
+    let gas = |speed: i64, skill: i32| -> (i32, i32) {
+        let mut w = world(500 * M, 0, speed);
+        w.ai = AiDriver { skill: Fx { raw: skill }, ..w.ai };
+        let c = controls(&t, &mut w);
+        (c.throttle.raw, c.brake.raw)
+    };
+    assert!(gas(61 * M, 65536) == (65536, 0) && gas(61 * M + M / 2 - 1, 65536) == (65536, 0));
+    assert!(gas(61 * M + M / 2, 65536) == (0, 0) && gas(64 * M, 65536) == (0, 0));
+    assert!(gas(64 * M + 1, 65536) == (0, 65536));
+    // At 0.9 skill, 55.8 m/s.
+    assert!(gas(55 * M, 58982) == (65536, 0) && gas(58 * M, 58982) == (0, 65536));
+    // Under 12 m/s, half throttle: never a wheelie.
+    assert!(gas(12 * M - 1, 65536) == (32768, 0) && gas(12 * M, 65536) == (65536, 0));
+    // Braking above 20 m/s with the bars past half lock, half brake: never a drift.
+    let mut w = world(500 * M, -4 * M, 40 * M);
+    w.ai = AiDriver { skill: Fx { raw: 32768 }, ..w.ai };
+    let c = controls(&t, &mut w);
+    assert!(c.steer.raw > 32768 && c.brake.raw == 32768);
+    let mut w = world(500 * M, 0, 40 * M);
+    w.ai = AiDriver { skill: Fx { raw: 32768 }, ..w.ai };
+    assert!(controls(&t, &mut w).brake.raw == 65536);
+}
+
+#[test]
+#[partial]
+fn the_band_scales_the_target_speed() {
+    let t = road("lanes 1 1\n");
+    // 30 m ahead of the player, 0.94 of 62 = 58.3 m/s.
+    let mut w = world(500 * M, 0, 59 * M);
+    w.bikes[1] = Bike { dist: Fxw { raw: 30 * M * M }, ..w.bikes[1] };
+    assert!(controls(&t, &mut w).throttle.raw == 0);
+    let mut w = world(500 * M, 0, 57 * M);
+    w.bikes[1] = Bike { dist: Fxw { raw: 30 * M * M }, ..w.bikes[1] };
+    assert!(controls(&t, &mut w).throttle.raw == 65536);
+}
+
+#[test]
+#[partial]
+fn it_moves_off_its_line_for_a_car_or_a_slower_rider_in_the_way() {
+    let t = road("lanes 1 1\n");
+    // In lane 0 at 30 m/s, a car at 10 m/s 20 m ahead in it: off to the centre, the nearest free line.
+    let mut w = world(500 * M, 147456, 30 * M);
+    w.ai = AiDriver { line_bias: Fx { raw: 147456 }, ..w.ai };
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    w.cars[0] = car(520, 147456, 10, 1);
+    w.cars_n = 1;
+    let c = controls(&t, &mut w);
+    assert!(c.steer.raw < -6554 && c.brake.raw == 0);
+    // A faster rider there instead is no obstacle; a slower one is.
+    let mut w = world(500 * M, 147456, 30 * M);
+    w.ai = AiDriver { line_bias: Fx { raw: 147456 }, ..w.ai };
+    w.bikes[2] = bike(520 * M, 147456, 31 * M);
+    w.n = 3;
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    w.bikes[2] = bike(520 * M, 147456, 30 * M);
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    w.bikes[2] = bike(520 * M, 147456, 29 * M);
+    assert!(controls(&t, &mut w).steer.raw < -6554);
+    // An oncoming car 70 m off in its lane is 1.3 s away at 55 m/s closing: in the way. Past 80 m it isn't yet.
+    let mut w = world(500 * M, 0, 30 * M);
+    w.cars[0] = car(570, 0, 25, -1);
+    w.cars_n = 1;
+    assert!(controls(&t, &mut w).steer.raw != 0);
+    w.cars[0] = Car { s: Fx { raw: (580 * M) as i32 }, ..w.cars[0] };
+    assert!(controls(&t, &mut w).steer.raw != 0);
+    w.cars[0] = Car { s: Fx { raw: (581 * M) as i32 }, ..w.cars[0] };
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    // Level with it or behind it, or 1.6 m or more off its path, nothing is; 1.5 m off, it is.
+    w.cars[0] = Car { s: Fx { raw: (500 * M) as i32 }, ..w.cars[0] };
+    let c = controls(&t, &mut w);
+    assert!(c.steer.raw == 0 && c.brake.raw == 0);
+    w.cars[0] = Car { s: Fx { raw: (490 * M) as i32 }, ..w.cars[0] };
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    w.cars[0] = car(520, 104858, 0, 1);
+    assert!(controls(&t, &mut w).steer.raw == 0);
+    w.cars[0] = Car { d: Fx { raw: 98304 }, ..w.cars[0] };
+    assert!(controls(&t, &mut w).steer.raw != 0);
+}
+
+#[test]
+#[partial]
+fn it_takes_the_nearest_free_line_and_the_right_one_on_a_tie() {
+    let t = road("lanes 1 1\n");
+    // Between the lanes, a car standing ahead on its line: both lanes are 2.25 m off, so the right one.
+    let mut w = world(500 * M, 0, 20 * M);
+    w.cars[0] = car(520, 0, 0, 1);
+    w.cars_n = 1;
+    assert!(controls(&t, &mut w).steer.raw > 6554);
+    // With a rider blocking the right lane too, the left.
+    w.bikes[2] = bike(525 * M, 147456, 5 * M);
+    w.n = 3;
+    assert!(controls(&t, &mut w).steer.raw < -6554);
+}
+
+#[test]
+#[partial]
+fn with_nowhere_to_go_it_holds_the_speed_of_what_is_in_the_way() {
+    // One lane: a rider at 15 m/s 20 m ahead on the line; it brakes to follow, on its line.
+    let t = road("lanes 1 0\n");
+    let mut w = world(500 * M, 0, 30 * M);
+    w.bikes[2] = bike(520 * M, 0, 15 * M);
+    w.n = 3;
+    let c = controls(&t, &mut w);
+    assert!(c.brake.raw == 65536 && c.throttle.raw == 0 && c.steer.raw == 0);
+    // At 16 m/s it coasts; at 14 it throttles, to 15.
+    w.bikes[1] = bike(500 * M, 0, 16 * M);
+    assert!(controls(&t, &mut w).throttle.raw == 0);
+    w.bikes[1] = bike(500 * M, 0, 14 * M);
+    w.bikes[2] = bike(520 * M, 0, 15 * M - 1);
+    assert!(controls(&t, &mut w).throttle.raw == 65536);
+    // Of two riders in the way it holds the slower's speed.
+    w.bikes[1] = bike(500 * M, 0, 16 * M);
+    w.bikes[2] = bike(520 * M, 0, 15 * M);
+    w.bikes[3] = bike(525 * M, 0, 10 * M);
+    w.n = 4;
+    assert!(controls(&t, &mut w).brake.raw == 65536);
+    // A car standing in the way: it brakes to a stop.
+    let mut w = world(500 * M, 0, 20 * M);
+    w.cars[0] = car(520, 0, 0, 1);
+    w.cars_n = 1;
+    assert!(controls(&t, &mut w).brake.raw == 65536);
+}
+
+#[test]
+#[partial]
+fn it_judges_the_way_along_the_path_it_will_take() {
+    let t = road("lanes 1 1\n");
+    // In the left lane for the right one, a car at 5 m/s 5 m ahead: it can't swerve past that in 5 m, so it brakes.
+    let mut w = world(500 * M, -147456, 20 * M);
+    w.ai = AiDriver { line_bias: Fx { raw: 147456 }, ..w.ai };
+    w.cars[0] = car(505, -147456, 5, 1);
+    w.cars_n = 1;
+    assert!(controls(&t, &mut w).brake.raw == 65536);
+    // Behind a car at 10 m/s, with one coming in the other lane, it rides between them without braking.
+    let mut w = world(500 * M, 147456, 30 * M);
+    w.ai = AiDriver { line_bias: Fx { raw: 147456 }, ..w.ai };
+    w.cars[0] = car(520, 147456, 10, 1);
+    w.cars[1] = car(560, -147456, 25, -1);
+    w.cars_n = 2;
+    let c = controls(&t, &mut w);
+    assert!(c.steer.raw < -6554 && c.brake.raw == 0);
+}
+
+#[test]
+#[partial]
+fn blocked_everywhere_it_stays_behind_the_fastest_thing_in_its_way() {
+    // In the right lane behind a rider at 20 m/s, another at 15 between the lanes and a car coming in the left.
+    let t = road("lanes 1 1\n");
+    let mut w = world(500 * M, 147456, 30 * M);
+    w.ai = AiDriver { line_bias: Fx { raw: 147456 }, ..w.ai };
+    w.bikes[2] = bike(520 * M, 147456, 20 * M);
+    w.bikes[3] = bike(520 * M, 0, 15 * M);
+    w.n = 4;
+    w.cars[0] = car(520, -147456, 25, -1);
+    w.cars_n = 1;
+    let c = controls(&t, &mut w);
+    assert!(c.steer.raw == 0 && c.brake.raw == 65536);
+    // At 21 m/s it coasts behind it.
+    w.bikes[1] = bike(500 * M, 147456, 21 * M);
+    let c = controls(&t, &mut w);
+    assert!(c.steer.raw == 0 && c.brake.raw == 0 && c.throttle.raw == 0);
+}
+
+#[test]
+#[partial]
+fn leaving_a_corner_it_keeps_to_the_corner_s_speed_until_it_is_out() {
+    let t = track_of(
+        "mimesis-track 1\ntrack \"Bend\"\nstart 0 0 0 heading 0\nsegment straight 100\n\
+         segment curve right radius 30 angle 90\nsegment straight 1400\n",
+    );
+    let p = plan(&t, Fx { raw: 4063232 });
+    // 10 m before the corner's end its plan is far faster 40 m on.
+    assert!(p.speed.len() > 177);
+    let (here, on) = (p.speed[137].raw as i64, p.speed[177].raw as i64);
+    assert!(on > here + 2 * M && here > 10 * M);
+    let mut w = world(137 * M, 0, here);
+    let c = drive(&p, &t, 1, 0, &w.bikes, &w.riders, w.n, &w.cars, 0, &BikeTuning::default(), &mut w.ai);
+    assert!(c.throttle.raw == 0 && c.brake.raw == 0);
+    let mut w = world(137 * M, 0, here - M);
+    let c = drive(&p, &t, 1, 0, &w.bikes, &w.riders, w.n, &w.cars, 0, &BikeTuning::default(), &mut w.ai);
+    assert!(c.throttle.raw == 65536);
+}
+
+/// How many of 4,000 ticks rival 1 strikes, beside rider 2 at `across`, with `balance`, `aggression` and `mode`.
+#[partial]
+fn strikes(across: i64, balance: u8, aggression: i32, mode: BikeMode) -> u32 {
+    let t = road("lanes 1 1\n");
+    let mut w = world(500 * M, 0, 20 * M);
+    w.bikes[1] = Bike { mode, ..w.bikes[1] };
+    w.bikes[2] = bike(500 * M + 39322, across, 20 * M);
+    w.n = 3;
+    w.riders[1] = Rider { balance, ..w.riders[1] };
+    w.ai = AiDriver { aggression: Fx { raw: aggression }, ..w.ai };
+    let p = plan(&t, Fx { raw: 4063232 });
+    let tuning = BikeTuning::default();
+    let mut out = 0;
+    for _ in 0..4000 {
+        let c = drive(&p, &t, 1, 0, &w.bikes, &w.riders, w.n, &w.cars, w.cars_n, &tuning, &mut w.ai);
+        if c.attack == Attack::Auto && out < 4000 {
+            out += 1;
+        }
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn beside_a_rider_it_strikes_at_odds_of_aggression_over_40() {
+    // 100 expected of 4,000 at full aggression, 50 at half.
+    let full = strikes(M, 100, 65536, BikeMode::Riding);
+    let half = strikes(M, 100, 32768, BikeMode::Riding);
+    assert!(70 <= full && full <= 130 && 30 <= half && half <= 70);
+    // Reach is 0.4 to 1.7 m across, either side.
+    assert!(strikes(26214, 100, 65536, BikeMode::Riding) > 0 && strikes(26213, 100, 65536, BikeMode::Riding) == 0);
+    assert!(strikes(-111411, 100, 65536, BikeMode::Riding) > 0 && strikes(111412, 100, 65536, BikeMode::Riding) == 0);
+    // Never at 30 balance or under, nor with no aggression, nor unable to strike.
+    assert!(strikes(M, 31, 65536, BikeMode::Riding) > 0 && strikes(M, 30, 65536, BikeMode::Riding) == 0);
+    assert!(strikes(M, 100, 0, BikeMode::Riding) == 0 && strikes(M, 100, 65536, BikeMode::Wheelie) == 0);
+    assert!(strikes(M, 100, 65536, BikeMode::Wobble) > 0);
+}
+
+#[test]
+#[partial]
+fn it_strikes_only_when_ready_and_draws_from_its_rng_only_then() {
+    let t = road("lanes 1 1\n");
+    let mut w = world(500 * M, 0, 20 * M);
+    w.bikes[2] = bike(500 * M, M, 20 * M);
+    w.n = 3;
+    w.ai = AiDriver { aggression: Fx { raw: 65536 }, ..w.ai };
+    // Cooling down or mid-strike, never; and its Rng is left as it was.
+    for (cooldown, strike_t) in [(1u8, 0u8), (0, 5)] {
+        let mut v = w;
+        v.riders[1] = Rider { cooldown, strike_t, ..v.riders[1] };
+        let before = v.ai.rng;
+        let p = plan(&t, Fx { raw: 4063232 });
+        for _ in 0..400 {
+            let c = drive(&p, &t, 1, 0, &v.bikes, &v.riders, 3, &v.cars, 0, &BikeTuning::default(), &mut v.ai);
+            assert!(c.attack == Attack::None);
+        }
+        let (mut a, mut b) = (before, v.ai.rng);
+        assert!(a.next_u32() == b.next_u32());
+    }
+    // A rival past the riders given drives nothing.
+    let p = plan(&t, Fx { raw: 4063232 });
+    let c = drive(&p, &t, 3, 0, &w.bikes, &w.riders, 3, &w.cars, 0, &BikeTuning::default(), &mut w.ai);
+    assert!(c.throttle.raw == 0 && c.brake.raw == 0 && c.steer.raw == 0 && c.attack == Attack::None);
+}

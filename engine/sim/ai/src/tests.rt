@@ -92,9 +92,9 @@ fn coast_loop_keeps_the_margin_brakes_in_time_and_slows_for_the_hairpin() {
     let fast = Fx { raw: FAST };
     let p = plan(&t, fast);
     check(&t, &p, fast);
-    // At the hairpin's apex the line is inside the right turn and the speed is about sqrt(12 * 32) = 19.6 m/s; on
+    // At the hairpin's apex the line is inside the right turn and the speed is about sqrt(10 * 32) = 17.9 m/s; on
     // the harbour straight it is the centreline at full speed.
-    assert!(get(&p.line, 600) > 3 * M && get(&p.speed, 600) < 21 * M);
+    assert!(get(&p.line, 600) > 3 * M && get(&p.speed, 600) < 19 * M);
     assert!(get(&p.line, 955) == 0 && get(&p.speed, 955) == FAST as i64);
     // Braking for the hairpin starts before it: entering at 556 m is already slower than the straight.
     assert!(get(&p.speed, 556) < get(&p.speed, 450));
@@ -113,7 +113,7 @@ fn a_lower_v_max_caps_every_speed() {
 
 #[test]
 #[partial]
-fn a_circle_of_300_m_is_driven_at_sqrt_3600_m_s_on_a_steady_line() {
+fn a_circle_of_300_m_is_driven_at_sqrt_3000_m_s_on_a_steady_line() {
     let t = track_of(
         "mimesis-track 1
 track \"Circle\"
@@ -128,12 +128,12 @@ close auto
     let fast = Fx { raw: FAST };
     let p = plan(&t, fast);
     check(&t, &p, fast);
-    // 25 * 4.5 / 300 = 0.375 m to the right, and sqrt(12 * 300) = 60 m/s, each within 1 %.
+    // 25 * 4.5 / 300 = 0.375 m to the right, and sqrt(10 * 300) = 54.8 m/s, each within 1 %.
     for i in 0..t.samples.len() {
         let d = get(&p.line, i);
         assert!(24330 <= d && d <= 24822);
         let v = get(&p.speed, i);
-        assert!(59 * M + 26214 <= v && v <= 60 * M + 39322);
+        assert!(54 * M + 14716 <= v && v <= 55 * M + 20970);
     }
 }
 
@@ -156,10 +156,10 @@ segment straight 100
     let n = t.samples.len();
     assert!(n > 1500);
     // A left turn of 47 m: averaged over 81 m its curvature is 47/81 of 1/30, so at its middle the line is about
-    // 25 * 4.5 * 0.0193 = 2.2 m left and the speed about sqrt(12 / 0.0193) = 24.9 m/s.
+    // 25 * 4.5 * 0.0193 = 2.2 m left and the speed about sqrt(10 / 0.0193) = 22.7 m/s.
     let d = get(&p.line, 1424);
     let v = get(&p.speed, 1424);
-    assert!(-2 * M - 19661 < d && d < -2 * M && 24 * M < v && v < 25 * M + 32768);
+    assert!(-2 * M - 19661 < d && d < -2 * M && 22 * M + 32768 < v && v < 23 * M);
     assert!(get(&p.speed, 0) == FAST as i64 && get(&p.speed, n - 1) == FAST as i64);
     assert!(get(&p.speed, 1390) < get(&p.speed, 1300));
     // A straight has no line and no braking.
@@ -195,6 +195,6 @@ checkpoint at 1000
     check(&t, &p, fast);
     let n = t.samples.len();
     assert!(n > 1500);
-    // At sample 0, 21 of the 81 m averaged are the corner's: sqrt(12 * 81 * 30 / 21) = 37.3 m/s.
-    assert!(get(&p.speed, n - 1) < 38 * M && get(&p.speed, n - 300) == FAST as i64);
+    // At sample 0, 21 of the 81 m averaged are the corner's: sqrt(10 * 81 * 30 / 21) = 34.0 m/s.
+    assert!(get(&p.speed, n - 1) < 35 * M && get(&p.speed, n - 300) == FAST as i64);
 }
