@@ -1,0 +1,200 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use fixed::Fx;
+use track::{Track, build, parse};
+
+/// engine/track/testdata/coast_loop.track. The lighthouse hairpin is a right curve of radius 32 from s = 556 m to
+/// 645 m; the harbour straight runs from 645 m to 1265 m. Every test track is 1,500 m to 6,000 m long (TRK013).
+const COAST: &str = "mimesis-track 1
+track \"Harbour Loop\"
+seed 7
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 300
+segment curve right radius 90 angle 60 bank 4
+segment hill rise 8 length 120
+segment curve left radius 60 angle 40
+segment curve right radius 32 angle 160          # lighthouse hairpin
+segment straight 620                             # harbour straight
+segment curve right radius 70 angle 100 bank 5
+segment straight 116
+segment curve right radius 50 angle 80
+segment hill rise -8 length 161
+close auto
+feature cliffs side left from 0 to 550
+feature lighthouse at 600 side left
+feature sea side right from 646 to 1265
+feature lamps every 40 side right
+feature tunnel from 1390 to 1500
+traffic density 0.6
+checkpoint at 600
+checkpoint at 1200
+";
+
+const M: i64 = 65536;
+/// 0013's default `v_max`, 62 m/s, raw.
+const FAST: i32 = 4063232;
+
+#[partial]
+fn track_of(text: &str) -> Track {
+    match parse(text.as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+fn get(v: &Vec<Fx>, i: usize) -> i64 {
+    match v.get(i) {
+        Some(x) => x.raw as i64,
+        None => panic!(),
+    }
+}
+
+/// Every sample's line keeps `MARGIN` from the road's edges and bends by at most 1 cm per metre per metre (the
+/// 9-tap smoothing spreads each change of slope over 9 samples), every speed is in 0..=`v_max`, and every sample's
+/// speed can brake at `BRAKE_AI` into the next one's over the metre between them.
+#[partial]
+fn check(t: &Track, p: &Plan, v_max: Fx) {
+    let n = t.samples.len();
+    assert!(p.line.len() == n && p.speed.len() == n);
+    for i in 0..n {
+        let room = match t.samples.get(i) {
+            Some(x) => x.half_width.raw as i64 - MARGIN,
+            None => panic!(),
+        };
+        let d = get(&p.line, i);
+        assert!(-room <= d && d <= room);
+        let v = get(&p.speed, i);
+        assert!(0 <= v && v <= v_max.raw as i64);
+        if 0 < i && i + 1 < n {
+            let bent = get(&p.line, i + 1).saturating_sub(2 * d).saturating_add(get(&p.line, i - 1));
+            assert!(-655 <= bent && bent <= 655);
+        }
+        if i + 1 < n || t.looped {
+            let next = get(&p.speed, (i + 1) % n);
+            assert!(v.saturating_mul(v) <= next.saturating_mul(next).saturating_add((2 * BRAKE_AI) << 32));
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn coast_loop_keeps_the_margin_brakes_in_time_and_slows_for_the_hairpin() {
+    let t = track_of(COAST);
+    let fast = Fx { raw: FAST };
+    let p = plan(&t, fast);
+    check(&t, &p, fast);
+    // At the hairpin's apex the line is inside the right turn and the speed is about sqrt(12 * 32) = 19.6 m/s; on
+    // the harbour straight it is the centreline at full speed.
+    assert!(get(&p.line, 600) > 3 * M && get(&p.speed, 600) < 21 * M);
+    assert!(get(&p.line, 955) == 0 && get(&p.speed, 955) == FAST as i64);
+    // Braking for the hairpin starts before it: entering at 556 m is already slower than the straight.
+    assert!(get(&p.speed, 556) < get(&p.speed, 450));
+    assert!(get(&p.speed, 600) < get(&p.speed, 955));
+}
+
+#[test]
+#[partial]
+fn a_lower_v_max_caps_every_speed() {
+    let t = track_of(COAST);
+    let slow = Fx { raw: 20 * 65536 };
+    let p = plan(&t, slow);
+    check(&t, &p, slow);
+    assert!(get(&p.speed, 955) == slow.raw as i64);
+}
+
+#[test]
+#[partial]
+fn a_circle_of_300_m_is_driven_at_sqrt_3600_m_s_on_a_steady_line() {
+    let t = track_of(
+        "mimesis-track 1
+track \"Circle\"
+start 0 0 0 heading 0
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+close auto
+",
+    );
+    let fast = Fx { raw: FAST };
+    let p = plan(&t, fast);
+    check(&t, &p, fast);
+    // 25 * 4.5 / 300 = 0.375 m to the right, and sqrt(12 * 300) = 60 m/s, each within 1 %.
+    for i in 0..t.samples.len() {
+        let d = get(&p.line, i);
+        assert!(24330 <= d && d <= 24822);
+        let v = get(&p.speed, i);
+        assert!(59 * M + 26214 <= v && v <= 60 * M + 39322);
+    }
+}
+
+#[test]
+#[partial]
+fn an_open_track_brakes_before_its_last_corner_and_holds_its_ends() {
+    let t = track_of(
+        "mimesis-track 1
+track \"Sprint\"
+start 0 0 0 heading 0
+segment straight 1400
+segment curve left radius 30 angle 90
+segment straight 100
+",
+    );
+    assert!(!t.looped);
+    let fast = Fx { raw: FAST };
+    let p = plan(&t, fast);
+    check(&t, &p, fast);
+    let n = t.samples.len();
+    assert!(n > 1500);
+    // A left turn of 47 m: averaged over 81 m its curvature is 47/81 of 1/30, so at its middle the line is about
+    // 25 * 4.5 * 0.0193 = 2.2 m left and the speed about sqrt(12 / 0.0193) = 24.9 m/s.
+    let d = get(&p.line, 1424);
+    let v = get(&p.speed, 1424);
+    assert!(-2 * M - 19661 < d && d < -2 * M && 24 * M < v && v < 25 * M + 32768);
+    assert!(get(&p.speed, 0) == FAST as i64 && get(&p.speed, n - 1) == FAST as i64);
+    assert!(get(&p.speed, 1390) < get(&p.speed, 1300));
+    // A straight has no line and no braking.
+    let line = track_of("mimesis-track 1\ntrack \"Line\"\nstart 0 0 0 heading 0\nsegment straight 1600\n");
+    let q = plan(&line, fast);
+    for i in 0..line.samples.len() {
+        assert!(get(&q.line, i) == 0 && get(&q.speed, i) == FAST as i64);
+    }
+}
+
+#[test]
+#[partial]
+fn a_loop_that_starts_before_a_corner_brakes_for_it_at_the_end_of_the_lap() {
+    // 20 m before the corner the averaged curvature rises faster than braking allows, so the end of the lap has to
+    // be lowered for the start of the next.
+    let t = track_of(
+        "mimesis-track 1
+track \"Oval\"
+start 0 0 0 heading 0
+segment straight 20
+segment curve right radius 30 angle 180
+segment straight 700
+segment curve right radius 30 angle 180
+segment straight 400
+close auto
+checkpoint at 500
+checkpoint at 1000
+",
+    );
+    assert!(t.looped);
+    let fast = Fx { raw: FAST };
+    let p = plan(&t, fast);
+    check(&t, &p, fast);
+    let n = t.samples.len();
+    assert!(n > 1500);
+    // At sample 0, 21 of the 81 m averaged are the corner's: sqrt(12 * 81 * 30 / 21) = 37.3 m/s.
+    assert!(get(&p.speed, n - 1) < 38 * M && get(&p.speed, n - 300) == FAST as i64);
+}
