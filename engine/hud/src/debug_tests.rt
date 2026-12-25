@@ -1,0 +1,188 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use components::GlobalTransform;
+use fixed::{Fx, Vec3};
+use fixed_geom::Quat;
+use gpu_cmd::format::{FrameUniforms, LineItem, Spot, LINE_CAP};
+use gpu_cmd::{Registry, Writer};
+use std::vec::Vec;
+
+/// `n` whole units.
+fn whole(n: i32) -> Fx {
+    Fx { raw: n.saturating_mul(65536) }
+}
+
+/// `(x, y, z)` in whole units.
+fn v(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: whole(x), y: whole(y), z: whole(z) }
+}
+
+/// Whether `l` runs from `a` to `b`, as floats.
+#[partial]
+fn runs(l: &LineItem, a: [f32; 3], b: [f32; 3]) -> bool {
+    l.a == a && l.b == b
+}
+
+/// Byte `at` of `b`, then the little-endian `u32` there.
+#[partial]
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    let mut n: u32 = 0;
+    for k in 0..4 {
+        match b.get(at.wrapping_add(3 - k)) {
+            Some(x) => n = n << 8 | *x as u32,
+            None => panic!(),
+        }
+    }
+    n
+}
+
+#[partial]
+fn uniforms() -> FrameUniforms {
+    let spot = Spot { pos: [0.0; 3], range: 0.0, dir: [0.0; 3], cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+    FrameUniforms {
+        view_proj: [0.0; 16],
+        inv_view_proj: [0.0; 16],
+        camera_pos: [0.0; 3],
+        time_s: 0.0,
+        ambient: [0.0; 3],
+        sun_dir: [0.0; 3],
+        sun_color: [0.0; 3],
+        fog_color: [0.0; 3],
+        fog_on: false,
+        fog_start: 0.0,
+        fog_end: 0.0,
+        spot_count: 0,
+        spots: [spot; 4],
+    }
+}
+
+#[test]
+#[partial]
+fn an_aabb_is_its_12_edges() {
+    let mut d = Debug::new(true);
+    d.aabb(Space::World, v(-1, 0, 2), v(3, 5, 4), 0xFF12_3456);
+    let lines = d.lines(Space::World);
+    assert!(lines.len() == 12 && d.len() == 12 && d.lines(Space::Screen).is_empty());
+    // Each edge is as long as the box along one axis, and stays on its faces.
+    let (mut along_x, mut along_y, mut along_z) = (0u32, 0u32, 0u32);
+    for l in lines {
+        assert!(l.color == 0xFF12_3456);
+        let same = [l.a[0] == l.b[0], l.a[1] == l.b[1], l.a[2] == l.b[2]];
+        if !same[0] && same[1] && same[2] && l.a[0] == -1.0 && l.b[0] == 3.0 {
+            along_x = along_x.saturating_add(1);
+        }
+        if same[0] && !same[1] && same[2] && l.a[1] == 0.0 && l.b[1] == 5.0 {
+            along_y = along_y.saturating_add(1);
+        }
+        if same[0] && same[1] && !same[2] && l.a[2] == 2.0 && l.b[2] == 4.0 {
+            along_z = along_z.saturating_add(1);
+        }
+        for k in 0..3 {
+            for p in [l.a[k], l.b[k]] {
+                let ends = [[-1.0, 3.0], [0.0, 5.0], [2.0, 4.0]][k];
+                assert!(p == ends[0] || p == ends[1]);
+            }
+        }
+    }
+    assert!(along_x == 4 && along_y == 4 && along_z == 4);
+    // And no edge is drawn twice, so the 12 are all of them.
+    for (i, l) in lines.iter().enumerate() {
+        for m in lines.iter().skip(i.saturating_add(1)) {
+            assert!(!runs(m, l.a, l.b));
+        }
+    }
+    assert!(runs(&lines[0], [-1.0, 0.0, 2.0], [3.0, 0.0, 2.0]));
+}
+
+#[test]
+#[partial]
+fn the_8193rd_line_is_dropped_with_one_rnd011_warning() {
+    let mut d = Debug::new(true);
+    let (a, b) = (v(0, 0, 0), v(1, 1, 1));
+    // The limit is shared: world and screen lines count together.
+    for _ in 0..8000 {
+        d.line(Space::World, a, b, RED);
+    }
+    for _ in 0..192 {
+        d.line(Space::Screen, a, b, GREEN);
+    }
+    assert!(d.len() == LINE_CAP as usize && d.dropped == 0 && d.warning().is_none());
+    d.line(Space::World, a, b, BLUE);
+    assert!(d.len() == 8192 && d.dropped == 1);
+    let Some(w) = d.warning() else {
+        panic!();
+    };
+    assert!(&w.code == b"RND011" && w.severity == diag::Severity::Warning);
+    assert!(w.message.as_bytes().starts_with(b"1 debug lines were dropped"));
+    // More lines are dropped too, and still make one warning.
+    d.aabb(Space::Screen, a, b, BLUE);
+    assert!(d.len() == 8192 && d.dropped == 13 && d.lines(Space::World).len() == 8000);
+    let Some(w) = d.warning() else {
+        panic!();
+    };
+    assert!(w.message.as_bytes().starts_with(b"13 debug lines"));
+    // The next frame starts empty.
+    d.clear();
+    assert!(d.len() == 0 && d.dropped == 0 && d.warning().is_none() && d.on);
+}
+
+#[test]
+#[partial]
+fn nothing_is_kept_with_the_debug_flag_off() {
+    let mut d = Debug::new(false);
+    d.line(Space::World, v(0, 0, 0), v(1, 0, 0), RED);
+    d.aabb(Space::Screen, v(0, 0, 0), v(1, 1, 0), RED);
+    assert!(d.len() == 0 && d.dropped == 0);
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    assert!(d.emit(&mut w, Space::World).is_ok());
+    let (b, _) = w.finish();
+    assert!(b.len() == Writer::begin(Vec::new(), Registry::new()).finish().0.len());
+}
+
+#[test]
+#[partial]
+fn cross_and_axes_are_three_lines_each() {
+    let mut d = Debug::new(true);
+    d.cross(Space::Screen, v(10, 20, 0), Fx { raw: 3 * 65536 }, 0xFFFF_FFFF);
+    let s = d.lines(Space::Screen);
+    assert!(s.len() == 3);
+    assert!(runs(&s[0], [7.0, 20.0, 0.0], [13.0, 20.0, 0.0]) && runs(&s[1], [10.0, 17.0, 0.0], [10.0, 23.0, 0.0]));
+    assert!(runs(&s[2], [10.0, 20.0, -3.0], [10.0, 20.0, 3.0]));
+    // Half a turn about y sends x and z the other way and leaves y; each axis is as long as the scale.
+    let half_turn = Quat { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO, w: Fx::ZERO };
+    d.axes(Space::World, &GlobalTransform { pos: v(1, 2, 3), rot: half_turn, scale: Fx { raw: 2 * 65536 } });
+    let w = d.lines(Space::World);
+    assert!(w.len() == 3 && w[0].color == RED && w[1].color == GREEN && w[2].color == BLUE);
+    assert!(runs(&w[0], [1.0, 2.0, 3.0], [-1.0, 2.0, 3.0]) && runs(&w[1], [1.0, 2.0, 3.0], [1.0, 4.0, 3.0]));
+    assert!(runs(&w[2], [1.0, 2.0, 3.0], [1.0, 2.0, 1.0]));
+}
+
+#[test]
+#[partial]
+fn emit_writes_each_space_as_one_draw_lines_record_in_its_pass() {
+    let mut d = Debug::new(true);
+    d.aabb(Space::World, v(0, 0, 0), v(1, 1, 1), RED);
+    d.line(Space::Screen, v(2, 3, 0), v(4, 5, 0), GREEN);
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    assert!(w.frame_uniforms(&uniforms()).is_ok() && w.pass_begin(0, 0, 3).is_ok());
+    let start = w.finish().0.len();
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    assert!(w.frame_uniforms(&uniforms()).is_ok() && w.pass_begin(0, 0, 3).is_ok());
+    // Screen lines belong to the overlay pass, so the scene pass refuses them.
+    assert!(d.emit(&mut w, Space::Screen).is_err());
+    assert!(d.emit(&mut w, Space::World).is_ok());
+    assert!(w.pass_begin(1, 0, 0).is_ok() && d.emit(&mut w, Space::Screen).is_ok());
+    assert!(w.post(0, 0).is_ok() && w.end().is_ok() && w.is_complete());
+    let (b, _) = w.finish();
+    // DRAW_LINES: opcode 0x23, size, space 0, 12 lines of 7 words.
+    assert!(u32_at(&b, start) & 0xFFFF == 0x23 && u32_at(&b, start + 4) == 8 + 8 + 12 * 28);
+    assert!(u32_at(&b, start + 8) == 0 && u32_at(&b, start + 12) == 12);
+    assert!(u32_at(&b, start + 16) == 0 && u32_at(&b, start + 40) == RED);
+    // Then PASS_BEGIN 1 (20 bytes) and the screen line: space 1, one line from (2, 3) to (4, 5).
+    let at = start + 16 + 12 * 28 + 20;
+    assert!(u32_at(&b, at) & 0xFFFF == 0x23 && u32_at(&b, at + 8) == 1 && u32_at(&b, at + 12) == 1);
+    assert!(u32_at(&b, at + 16) == 2.0f32.to_bits() && u32_at(&b, at + 28) == 4.0f32.to_bits());
+    assert!(u32_at(&b, at + 40) == GREEN);
+}
