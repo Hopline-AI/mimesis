@@ -9,7 +9,7 @@ mod step;
 mod tuning;
 
 pub use constrain::{offroad, rails};
-pub use step::{bike_step, grip_drift, kinematics, lean_yaw, longitudinal};
+pub use step::{bike_step, grip_drift, kinematics, lean_yaw, longitudinal, wheelie};
 pub use tuning::{read_tuning, write_tuning, HEADER, KEYS};
 
 #[cfg(test)]
