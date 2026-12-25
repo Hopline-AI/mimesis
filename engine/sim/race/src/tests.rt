@@ -1,0 +1,360 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The neighbour order and rider-vs-rider contact, on a 5 km straight and a 1,885 m circle.
+
+use crate::*;
+use components::{Bike, BikeMode};
+use fixed::{Angle, Fx};
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+const MODES: [BikeMode; 6] = [
+    BikeMode::Riding,
+    BikeMode::Drifting,
+    BikeMode::Wheelie,
+    BikeMode::Wobble,
+    BikeMode::Crashing,
+    BikeMode::Respawning,
+];
+
+#[partial]
+fn track(text: &str) -> Track {
+    match parse(String::from(text).as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+fn straight() -> Track {
+    track(
+        "mimesis-track 1
+track \"Straight\"
+start 0 0 0 heading 0
+segment straight 2000
+segment straight 2000
+segment straight 1000
+",
+    )
+}
+
+#[partial]
+fn circle() -> Track {
+    track(
+        "mimesis-track 1
+track \"Circle\"
+start 0 0 0 heading 0
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+segment curve right radius 300 angle 90
+close auto
+",
+    )
+}
+
+/// A bike at `s`, `d`, with lateral velocity `v_lat` and `speed`, riding straight along the road.
+#[partial]
+fn bike(s: i64, d: i64, v_lat: i64, speed: i64) -> Bike {
+    assert!(0 <= s && s <= 6000 * M && -12 * M <= d && d <= 12 * M);
+    assert!(-16 * M <= v_lat && v_lat <= 16 * M && 0 <= speed && speed <= 80 * M);
+    let b = Bike {
+        s: Fx { raw: s as i32 },
+        prev_s: Fx { raw: s as i32 },
+        d: Fx { raw: d as i32 },
+        v_lat: Fx { raw: v_lat as i32 },
+        speed: Fx { raw: speed as i32 },
+        mode: BikeMode::Riding,
+        ..Bike::default()
+    };
+    assert!(b.in_range());
+    b
+}
+
+/// The contact pushes on `bikes`, with entity indices `ids` and nobody invulnerable.
+#[partial]
+fn touch(t: &Track, bikes: &[Bike; MAX_RIDERS], ids: &[u32; MAX_RIDERS], n: usize) -> [Push; MAX_RIDERS] {
+    contacts(t, bikes, ids, &[0; MAX_RIDERS], n)
+}
+
+#[partial]
+fn same(p: Push, q: Push) -> bool {
+    p.d == q.d && p.v_lat == q.v_lat && p.slow == q.slow && p.wobble == q.wobble
+}
+
+#[partial]
+fn still(p: Push) -> bool {
+    same(p, Push { d: 0, v_lat: 0, slow: 0, wobble: false })
+}
+
+/// Two bikes, the rest of the array unused.
+#[partial]
+fn two(a: Bike, b: Bike) -> [Bike; MAX_RIDERS] {
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    bikes[0] = a;
+    bikes[1] = b;
+    bikes
+}
+
+const IDS: [u32; MAX_RIDERS] = [4, 9, 1, 6, 3, 8, 2, 7];
+
+/// The next of a fixed pseudo-random sequence, below 2³¹.
+#[partial]
+fn next(seed: &mut i64) -> i64 {
+    let s = *seed;
+    assert!(0 <= s && s < 2147483648);
+    *seed = (s * 1103515245 + 12345) % 2147483648;
+    *seed
+}
+
+/// A cluster of `MAX_RIDERS` bikes within 4 m along and 2.4 m across, each `d` different, in mode `MODES[k]` for
+/// the given `modes[k]`.
+#[partial]
+fn cluster(seed: &mut i64, modes: bool) -> [Bike; MAX_RIDERS] {
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    for k in 0..MAX_RIDERS {
+        let s = 100 * M + next(seed) % (4 * M);
+        // Distinct across the road: 0.3 m bands with jitter inside.
+        let d = -(6 * M / 5) + (k as i64) * 19661 + next(seed) % 19000;
+        let v_lat = next(seed) % (8 * M) - 4 * M;
+        let speed = 10 * M + next(seed) % (30 * M);
+        let course = (next(seed) % 2001) as i64 - 1000;
+        let pick = next(seed) % 6;
+        assert!(0 <= pick && pick < 6);
+        let mode = if modes { MODES[pick as usize] } else { BikeMode::Riding };
+        let course = Angle { bam: (if course < 0 { course + 65536 } else { course }) as u16 };
+        let b = Bike { course, heading: course, mode, ..bike(s, d, v_lat, speed) };
+        assert!(b.in_range());
+        bikes[k] = b;
+    }
+    bikes
+}
+
+#[test]
+#[partial]
+fn the_order_is_by_s_then_entity_index() {
+    let mut places = [Place { s: Fx { raw: 0 }, index: 0 }; MAX_BODIES];
+    let at = [(5, 9), (3, 2), (5, 4), (1, 7)];
+    for k in 0..4 {
+        let (s, index) = at[k];
+        places[k] = Place { s: Fx { raw: s * M as i32 }, index };
+    }
+    let order = sort(&places, 4);
+    assert!(order[0] == 3 && order[1] == 1 && order[2] == 2 && order[3] == 0);
+    // A full pool, given in reverse order.
+    for k in 0..MAX_BODIES {
+        places[k] = Place { s: Fx { raw: (MAX_BODIES - k) as i32 }, index: k as u32 };
+    }
+    let order = sort(&places, MAX_BODIES);
+    for k in 0..MAX_BODIES {
+        assert!(order[k] as usize == MAX_BODIES - 1 - k);
+    }
+}
+
+#[test]
+#[partial]
+fn overlapping_riders_separate_by_half_the_overlap_each() {
+    let t = straight();
+    // Level and 0.2 m apart: 0.45 − 0.2 = 0.25 m of overlap, 0.125 m each.
+    let p = touch(&t, &two(bike(100 * M, -6554, 0, 20 * M), bike(100 * M, 6554, 0, 20 * M)), &IDS, 2);
+    assert!(p[0].d == -8191 && p[1].d == 8191 && p[0].v_lat == 0 && p[1].v_lat == 0);
+    assert!(p[0].slow == 0 && p[1].slow == 0 && !p[0].wobble && !p[1].wobble);
+    // 0.45 m apart they only just touch.
+    let p = touch(&t, &two(bike(100 * M, 0, 0, 20 * M), bike(100 * M, 29491, 0, 20 * M)), &IDS, 2);
+    assert!(still(p[0]) && still(p[1]));
+    // Nose to tail, 2.0 m apart the capsules' round ends just touch; 1.99 m apart in line they overlap.
+    let p = touch(&t, &two(bike(100 * M, 0, 0, 20 * M), bike(100 * M + 131072, 0, 0, 20 * M)), &IDS, 2);
+    assert!(still(p[0]) && still(p[1]));
+    let p = touch(&t, &two(bike(100 * M, 0, 0, 20 * M), bike(100 * M + 130417, 0, 0, 20 * M)), &IDS, 2);
+    assert!(p[0].d != 0 && p[0].d as i64 == -(p[1].d as i64));
+    // Level across the road, the lower entity index goes left, whichever is behind: here the one ahead, id 4.
+    let ids = [9, 4, 0, 0, 0, 0, 0, 0];
+    let p = touch(&t, &two(bike(100 * M, 0, 0, 20 * M), bike(100 * M + M, 0, 0, 20 * M)), &ids, 2);
+    assert!(p[0].d == 14745 && p[1].d == -14745);
+    // A rider between two others is pushed by both: here evenly, so it stays put. Id 1, first in order, is the
+    // one in the middle.
+    let mut bikes = [Bike::default(); MAX_RIDERS];
+    bikes[0] = bike(100 * M, -19661, 2 * M, 20 * M);
+    bikes[1] = bike(100 * M, 19661, -2 * M, 20 * M);
+    bikes[2] = bike(100 * M, 0, 0, 20 * M);
+    let p = touch(&t, &bikes, &IDS, 3);
+    assert!(p[0].d == -4915 && p[1].d == 4915 && p[2].d == 0);
+    assert!(p[0].v_lat == -91750 && p[1].v_lat == 91750 && p[2].v_lat == 0);
+}
+
+#[test]
+#[partial]
+fn closing_riders_exchange_lateral_velocity_at_restitution_0_4_and_wobble_above_3_m_s() {
+    let t = straight();
+    // 2 m/s each, closing at 4: each changes by 0.7 · 4 = 2.8 m/s, leaving ∓0.8.
+    let bikes = two(bike(100 * M, -6554, 2 * M, 20 * M), bike(100 * M, 6554, -2 * M, 20 * M));
+    let p = touch(&t, &bikes, &IDS, 2);
+    assert!(p[0].v_lat == -183500 && p[1].v_lat == 183500 && p[0].wobble && p[1].wobble);
+    assert!(bikes[0].in_range() && bikes[1].in_range());
+    let (a, b) = (apply(bikes[0], p[0]), apply(bikes[1], p[1]));
+    assert!(a.v_lat.raw == -52428 && b.v_lat.raw == 52428);
+    assert!(a.mode == BikeMode::Wobble && a.timer == 30 && b.mode == BikeMode::Wobble && b.timer == 30);
+    assert!(a.d.raw == -6554 - 8191 && b.d.raw == 6554 + 8191 && a.speed.raw as i64 == 20 * M);
+    // Exactly 3 m/s is not above it; just over is.
+    let p = touch(&t, &two(bike(100 * M, -6554, 98304, 20 * M), bike(100 * M, 6554, -98304, 20 * M)), &IDS, 2);
+    assert!(!p[0].wobble && !p[1].wobble && p[0].v_lat == -137625);
+    let p = touch(&t, &two(bike(100 * M, -6554, 98305, 20 * M), bike(100 * M, 6554, -98305, 20 * M)), &IDS, 2);
+    assert!(p[0].wobble && p[1].wobble);
+    // Moving apart, or together at the same lateral speed, nothing is exchanged.
+    let p = touch(&t, &two(bike(100 * M, -6554, -2 * M, 20 * M), bike(100 * M, 6554, 2 * M, 20 * M)), &IDS, 2);
+    assert!(p[0].v_lat == 0 && p[1].v_lat == 0 && !p[0].wobble && p[0].d == -8191);
+    let p = touch(&t, &two(bike(100 * M, -6554, 3 * M, 20 * M), bike(100 * M, 6554, 3 * M, 20 * M)), &IDS, 2);
+    assert!(p[0].v_lat == 0 && p[1].v_lat == 0);
+    // A longer wobble is kept.
+    let long = Bike { mode: BikeMode::Wobble, timer: 45, ..bikes[0] };
+    assert!(long.in_range());
+    let w = apply(long, Push { d: 0, v_lat: 0, slow: 0, wobble: true });
+    assert!(w.mode == BikeMode::Wobble && w.timer == 45);
+}
+
+#[test]
+#[partial]
+fn a_rider_behind_loses_up_to_4_m_s_and_the_one_ahead_keeps_its_speed() {
+    let t = straight();
+    // 1.8 m apart along and 0.1 m across, the round ends overlap.
+    let front = bike(100 * M + 117965, 6554, 0, 20 * M);
+    for case in 0..3 {
+        let (speed, lost) = if case == 0 { (30 * M, 4 * M) } else if case == 1 { (22 * M, 2 * M) } else { (18 * M, 0) };
+        let p = touch(&t, &two(bike(100 * M, 0, 0, speed), front), &IDS, 2);
+        assert!(p[0].slow as i64 == lost && p[1].slow == 0 && p[0].d == -8983 && p[1].d == 8983);
+        let back = bike(100 * M, 0, 0, speed);
+        assert!(back.in_range());
+        assert!(apply(back, p[0]).speed.raw as i64 == speed - lost);
+    }
+    // Alongside, the faster one loses nothing.
+    let p = touch(&t, &two(bike(100 * M, 0, 0, 30 * M), bike(100 * M + M, 6554, 0, 20 * M)), &IDS, 2);
+    assert!(p[0].slow == 0 && p[1].slow == 0 && p[0].d != 0);
+}
+
+#[test]
+#[partial]
+fn contact_is_found_across_the_line_on_a_loop_only() {
+    let loop_ = circle();
+    assert!(loop_.looped);
+    let end = loop_.length.raw as i64 - M / 2;
+    let bikes = two(bike(end, 0, 0, 20 * M), bike(M / 2, 6554, 0, 20 * M));
+    let p = touch(&loop_, &bikes, &IDS, 2);
+    // 1 m apart across the line, 0.1 m across the road.
+    assert!(p[0].d == -11468 && p[1].d == 11468);
+    // Given the other way round, the same.
+    let swapped = two(bikes[1], bikes[0]);
+    let ids = [IDS[1], IDS[0], 0, 0, 0, 0, 0, 0];
+    let q = touch(&loop_, &swapped, &ids, 2);
+    assert!(same(q[0], p[1]) && same(q[1], p[0]));
+    // On an open road the two ends are the length of the road apart.
+    let open = straight();
+    let end = open.length.raw as i64 - M / 2;
+    let p = touch(&open, &two(bike(end, 0, 0, 20 * M), bike(M / 2, 6554, 0, 20 * M)), &IDS, 2);
+    assert!(still(p[0]) && still(p[1]));
+}
+
+#[test]
+#[partial]
+fn riders_on_the_grid_crashing_respawning_or_invulnerable_are_left_alone() {
+    let t = straight();
+    let (a, b) = (bike(100 * M, -6554, 2 * M, 20 * M), bike(100 * M, 6554, -2 * M, 20 * M));
+    for mode in [BikeMode::Grid, BikeMode::Crashing, BikeMode::Respawning] {
+        let p = touch(&t, &two(Bike { mode, ..a }, b), &IDS, 2);
+        assert!(still(p[0]) && still(p[1]));
+    }
+    let p = contacts(&t, &two(a, b), &IDS, &[0, 60, 0, 0, 0, 0, 0, 0], 2);
+    assert!(still(p[0]) && still(p[1]));
+    // Bikes past `n` are not looked at.
+    let p = touch(&t, &two(a, b), &IDS, 1);
+    assert!(still(p[0]) && still(p[1]));
+}
+
+#[test]
+#[partial]
+fn mirrored_side_contacts_give_mirrored_results() {
+    let t = straight();
+    let mut seed: i64 = 7;
+    let mut touched = 0;
+    for _ in 0..100 {
+        let bikes = cluster(&mut seed, false);
+        let mut mirror = bikes;
+        for k in 0..MAX_RIDERS {
+            let b = bikes[k];
+            let course = Angle { bam: (65536 - b.course.bam as i64).rem_euclid(65536) as u16 };
+            let (d, v_lat) = (-(b.d.raw as i64), -(b.v_lat.raw as i64));
+            assert!(-12 * M <= d && d <= 12 * M && -16 * M <= v_lat && v_lat <= 16 * M);
+            let m = Bike { d: Fx { raw: d as i32 }, v_lat: Fx { raw: v_lat as i32 }, course, heading: course, ..b };
+            assert!(m.in_range());
+            mirror[k] = m;
+        }
+        let (p, q) = (touch(&t, &bikes, &IDS, MAX_RIDERS), touch(&t, &mirror, &IDS, MAX_RIDERS));
+        for k in 0..MAX_RIDERS {
+            assert!(q[k].d as i64 == -(p[k].d as i64) && q[k].v_lat as i64 == -(p[k].v_lat as i64));
+            assert!(q[k].slow == p[k].slow);
+            assert!(q[k].wobble == p[k].wobble);
+            if !still(p[k]) && touched < 100000 {
+                touched += 1;
+            }
+        }
+    }
+    assert!(touched > 200);
+}
+
+#[test]
+#[partial]
+fn the_result_does_not_depend_on_the_order_riders_are_given_in() {
+    let t = straight();
+    let mut seed: i64 = 11;
+    for _ in 0..50 {
+        let bikes = cluster(&mut seed, true);
+        let p = touch(&t, &bikes, &IDS, MAX_RIDERS);
+        // Each rotation, then the reverse.
+        for turn in 1..(MAX_RIDERS + 1) {
+            let mut shuffled = bikes;
+            let mut ids = IDS;
+            for k in 0..MAX_RIDERS {
+                let from = if turn == MAX_RIDERS { MAX_RIDERS - 1 - k } else { (k + turn) % MAX_RIDERS };
+                shuffled[k] = bikes[from];
+                ids[k] = IDS[from];
+            }
+            let q = touch(&t, &shuffled, &ids, MAX_RIDERS);
+            for k in 0..MAX_RIDERS {
+                let from = if turn == MAX_RIDERS { MAX_RIDERS - 1 - k } else { (k + turn) % MAX_RIDERS };
+                assert!(same(q[k], p[from]));
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn no_contact_ever_crashes_a_rider() {
+    let t = straight();
+    let mut seed: i64 = 23;
+    let mut wobbled = 0;
+    for _ in 0..200 {
+        let bikes = cluster(&mut seed, true);
+        let p = touch(&t, &bikes, &IDS, MAX_RIDERS);
+        for k in 0..MAX_RIDERS {
+            let b = bikes[k];
+            assert!(b.in_range());
+            let after = apply(b, p[k]);
+            assert!(after.in_range());
+            let crashing = after.mode == BikeMode::Crashing;
+            let was = b.mode == BikeMode::Crashing;
+            assert!(crashing == was);
+            if was || b.mode == BikeMode::Respawning {
+                assert!(still(p[k]) && after.mode == b.mode);
+            }
+            if p[k].wobble && wobbled < 100000 {
+                wobbled += 1;
+            }
+        }
+    }
+    assert!(wobbled > 50);
+}
