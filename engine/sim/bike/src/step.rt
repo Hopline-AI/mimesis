@@ -28,6 +28,11 @@ const BAM_PER_RAD_X1000: i64 = 10430378;
 const DRIFT_YAW: i64 = 85197;
 /// A wobbling bike's steering, ×0.6, raw.
 const WOBBLE_YAW: i64 = 39322;
+/// Steering in a wheelie, ×0.3, raw.
+const WHEELIE_YAW: i64 = 19661;
+/// Ticks of held throttle from below 12 m/s that lift the front wheel, and the most a wheelie lasts.
+const LIFT_TICKS: u16 = 30;
+const WHEELIE_TICKS: u16 = 90;
 /// The slip under which a drift settles: 4°, in BAM.
 const SETTLED: i64 = 728;
 /// Ticks of settled slip that end a drift.
@@ -76,10 +81,10 @@ pub(crate) fn signed(a: Angle) -> i64
 }
 
 /// Phase 1, longitudinal: 0006's `a = throttle · A_MAX · (1 − speed/v_cap)² − brake · BRAKE − DRAG · speed²`, where
-/// `v_cap` is `V_MAX`, or `V_MAX · OFFROAD_VMAX` off the road. Above `v_cap` the bike slows towards it at `BRAKE/2`,
-/// and the rider's brake adds to that. The speed stays in `0..=V_MAX`.
+/// `v_cap` is `V_MAX`, or `V_MAX · OFFROAD_VMAX` off the road, and `A_MAX` is 10 % more in a wheelie. Above `v_cap`
+/// the bike slows towards it at `BRAKE/2`, and the rider's brake adds to that. The speed stays in `0..=V_MAX`.
 #[total]
-pub fn longitudinal(speed: Fx, off_road: bool, c: &Controls, t: &BikeTuning) -> Fx
+pub fn longitudinal(speed: Fx, off_road: bool, wheelie: bool, c: &Controls, t: &BikeTuning) -> Fx
     ensures { (pos 0 ≤ℤ result.raw) × (result.raw ≤ℤ pos 5242880) }
 {
     let v_max = clamp(t.v_max.raw as i64, 20 * M, 80 * M);
@@ -95,8 +100,10 @@ pub fn longitudinal(speed: Fx, off_road: bool, c: &Controls, t: &BikeTuning) -> 
         (if towards < v_cap { v_cap } else { towards }) - brake / HZ
     } else {
         let gap = M - clamp(v * M / v_cap, 0, M);
-        let push = clamp(clamp(c.throttle.raw as i64, 0, M) * clamp(t.a_max.raw as i64, M, 30 * M) / M, 0, 30 * M);
-        let thrust = clamp(push * clamp(gap * gap / M, 0, M) / M, 0, 30 * M);
+        let a_max = clamp(t.a_max.raw as i64, M, 30 * M);
+        let a_max = if wheelie { a_max * 11 / 10 } else { a_max };
+        let push = clamp(clamp(c.throttle.raw as i64, 0, M) * a_max / M, 0, 33 * M);
+        let thrust = clamp(push * clamp(gap * gap / M, 0, M) / M, 0, 33 * M);
         let drag = clamp(clamp(t.drag.raw as i64, 0, 655) * clamp(v * v / M, 0, 6400 * M) / M, 0, 64 * M);
         v + (thrust - clamp(brake, 0, 40 * M) - drag) / HZ
     };
@@ -105,7 +112,7 @@ pub fn longitudinal(speed: Fx, off_road: bool, c: &Controls, t: &BikeTuning) -> 
 
 /// Phase 2, lean and yaw: `lean` moves towards `steer` by at most `LEAN_RATE · dt`, and the heading turns at
 /// `gain · TURN_K · lean / (1 + speed/20)` rad/s, + to the right, rounded to the nearest BAM each tick. `gain` is 1
-/// (raw 65536), 1.3 in a drift or 0.6 wobbling.
+/// (raw 65536), 1.3 in a drift, 0.6 wobbling or 0.3 in a wheelie.
 #[total]
 pub fn lean_yaw(lean: Fx, heading: Angle, steer: Fx, speed: Fx, gain: i64, t: &BikeTuning) -> (Fx, Angle)
     ensures { ((pos 0 -ℤ pos 65536) ≤ℤ result.0.raw) × (result.0.raw ≤ℤ pos 65536) }
@@ -154,6 +161,40 @@ pub fn grip_drift(b: Bike, c: &Controls, t: &BikeTuning) -> Bike
     Bike { course, speed: Fx { raw: speed as i32 }, mode, timer, ..b }
 }
 
+/// Phase 4, the wheelie: holding the throttle (above 0.5) from below 12 m/s for 30 ticks lifts the front wheel, for
+/// up to 90 ticks or until the brake is touched. Riding, `timer` counts the ticks the throttle has been held since
+/// the speed was under 12 m/s; in a wheelie, the ticks it has lasted.
+#[total]
+pub fn wheelie(b: Bike, c: &Controls) -> Bike
+    requires { BikeInRange b }
+    ensures { BikeInRange result }
+{
+    let held = c.throttle.raw as i64 > M / 2;
+    match b.mode {
+        BikeMode::Riding => {
+            let count = if held && (b.timer > 0 || (b.speed.raw as i64) < 12 * M) {
+                if b.timer < LIFT_TICKS { b.timer + 1 } else { LIFT_TICKS }
+            } else {
+                0
+            };
+            if count >= LIFT_TICKS {
+                Bike { mode: BikeMode::Wheelie, timer: 0, ..b }
+            } else {
+                Bike { timer: count, ..b }
+            }
+        }
+        BikeMode::Wheelie => {
+            let lasted = if b.timer < WHEELIE_TICKS { b.timer + 1 } else { WHEELIE_TICKS };
+            if c.brake.raw > 0 || lasted >= WHEELIE_TICKS {
+                Bike { mode: BikeMode::Riding, timer: 0, ..b }
+            } else {
+                Bike { timer: lasted, ..b }
+            }
+        }
+        _ => b,
+    }
+}
+
 /// Phase 5, track-space kinematics, on a road of curvature `kappa` at `s`: `ds = speed · cos(course) · dt / (1 −
 /// κ·d)` along the track, the heading turned back by `κ · ds` as the road turns under the bike, `d` moved by
 /// `(speed · sin(course) + v_lat) · dt`, then `v_lat` decayed ×0.9. `s` wraps round a loop and stops at the ends of
@@ -200,7 +241,7 @@ pub fn kinematics(b: Bike, kappa: Fx, track: &Track) -> Bike
 }
 
 /// One tick of the motorcycle on `track`: 0006's phases in order, the constraints on the road where the bike ends
-/// up. The wheelie (#106) slots in after grip and drift.
+/// up. A wheelie's lift and a drift's or wobble's steering take effect from the tick after the mode changes.
 #[total]
 pub fn bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike
     requires { BikeInRange b × TuningInRange t.now }
@@ -209,14 +250,19 @@ pub fn bike_step(b: Bike, c: Controls, t: &BikeTuning, track: &Track) -> Bike
     let road = track.sample_at(b.s);
     let half_width = clamp(road.half_width.raw as i64, 0, MAX_HALF_WIDTH);
     let off_road = b.d.raw as i64 > half_width || (b.d.raw as i64) < -half_width;
-    let speed = longitudinal(b.speed, off_road, &c, t);
+    let lifted = match b.mode {
+        BikeMode::Wheelie => true,
+        _ => false,
+    };
+    let speed = longitudinal(b.speed, off_road, lifted, &c, t);
     let gain = match b.mode {
         BikeMode::Drifting => DRIFT_YAW,
         BikeMode::Wobble => WOBBLE_YAW,
+        BikeMode::Wheelie => WHEELIE_YAW,
         _ => M,
     };
     let (lean, heading) = lean_yaw(b.lean, b.heading, c.steer, speed, gain, t);
-    let b = grip_drift(Bike { speed, lean, heading, ..b }, &c, t);
+    let b = wheelie(grip_drift(Bike { speed, lean, heading, ..b }, &c, t), &c);
     let b = kinematics(b, road.curvature, track);
     let here = track.sample_at(b.s);
     rails(offroad(b, here.half_width), &here)

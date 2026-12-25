@@ -89,7 +89,8 @@ fn full_throttle_reaches_90_percent_of_v_max_when_the_closed_form_does() {
     let track = straight();
     let t = no_drag();
     let c = controls(M, 0, 0);
-    // 1/(1 − 0.9) = 1 + A·t/V, so t = 9·V/A = 9 · 62 / 9 = 62 s: 3,720 ticks.
+    // 1/(1 − 0.9) = 1 + A·t/V, so t = 9·V/A = 9 · 62 / 9 = 62 s: 3,720 ticks. The launch's wheelie (10 % more
+    // A_MAX for 1.5 s) gains it a few ticks, well inside the 5 %.
     let mut b = riding(0, 0, 0);
     let mut reached = 0;
     for tick in 1..5000 {
@@ -365,4 +366,72 @@ fn a_scripted_hairpin_drifts_until_ten_ticks_after_its_slip_settles_and_turns_ti
     assert!(drift.len() == 80 && grip.len() == 80);
     let (d, g) = (drift[79], grip[79]);
     assert!(d.course.bam as i64 * 10 > g.course.bam as i64 * 12 && d.s.raw < g.s.raw);
+}
+
+/// Full throttle from rest, with `brake_at` the tick the brake is touched (0 for never), on the straight: the bike
+/// after each tick.
+#[partial]
+fn launch(brake_at: i64, ticks: i64) -> Vec<Bike> {
+    let track = straight();
+    let t = no_drag();
+    assert!(0 <= ticks && ticks <= 1000);
+    let mut b = riding(0, 0, 0);
+    let mut out = Vec::new();
+    for i in 0..ticks {
+        let c = if i + 1 == brake_at { controls(M, M / 10, 0) } else { controls(M, 0, 0) };
+        b = step(b, &c, &t, &track);
+        out.push(b);
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn a_launch_lifts_the_front_wheel_at_tick_30_for_90_ticks() {
+    let run = launch(0, 200);
+    for (i, b) in run.iter().enumerate() {
+        // Ticks 30 to 119 (i from 29) are the wheelie's 90; the speed is far above 12 m/s after it, so no second.
+        assert!((b.mode == BikeMode::Wheelie) == (29 <= i && i < 119));
+    }
+    // Touching the brake ends it at once.
+    let braked = launch(50, 60);
+    assert!(braked.len() == 60);
+    assert!(braked[48].mode == BikeMode::Wheelie && braked[49].mode == BikeMode::Riding);
+    assert!(braked[59].mode == BikeMode::Riding);
+}
+
+#[test]
+#[partial]
+fn only_throttle_held_from_below_12_m_s_lifts_it() {
+    let track = straight();
+    let t = no_drag();
+    // From 13 m/s, never.
+    let mut b = riding(0, 0, 13 * M);
+    for _ in 0..100 {
+        b = step(b, &controls(M, 0, 0), &t, &track);
+        assert!(b.mode == BikeMode::Riding);
+    }
+    // Half throttle is not held; letting go starts the count again.
+    let mut b = riding(0, 0, 0);
+    for tick in 1..52 {
+        let c = if tick == 21 { controls(M / 2, 0, 0) } else { controls(M, 0, 0) };
+        b = step(b, &c, &t, &track);
+        assert!((b.mode == BikeMode::Wheelie) == (tick == 51));
+    }
+}
+
+#[test]
+#[partial]
+fn a_wheelie_pulls_ten_percent_harder_and_steers_at_three_tenths() {
+    let track = straight();
+    let t = no_drag();
+    let full = controls(M, 0, 0);
+    let gained = |mode: BikeMode| {
+        step(Bike { mode, ..riding(0, 0, 10 * M) }, &full, &t, &track).speed.raw as i64 - 10 * M
+    };
+    // 9 · (1 − 10/62)² / 60 m/s is 6,915 raw, and 10 % more 7,606.
+    assert!(gained(BikeMode::Riding) == 6915 && gained(BikeMode::Wheelie) == 7606);
+    // Full lean at 20 m/s turns 121.7 BAM a tick riding; in a wheelie 0.3 of that, 36.5, rounds to 37.
+    let lean = Bike { lean: Fx { raw: 65536 }, mode: BikeMode::Wheelie, ..riding(0, 0, 20 * M) };
+    assert!(step(lean, &controls(0, 0, M), &t, &track).heading.bam == 37);
 }
