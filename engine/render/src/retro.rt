@@ -1,0 +1,95 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The retro pipeline's parameters (specs/0007-render-audio.md, "Retro pipeline parameters"): internal resolution,
+//! palette, dither and quantise, and when each reaches the executor.
+
+use gpu_cmd::{Fault, Writer};
+use std::vec::Vec;
+
+/// The default preset's 32 colours (specs/0011-quality-guardrails.md, "The default palette"), as `0xAABBGGRR`.
+pub const DEFAULT_PALETTE: [u32; 32] = [
+    0xFF17_0D0B, 0xFF2E_1A14, 0xFF42_271E, 0xFF57_362B, 0xFF6E_4A3D, 0xFF8A_6256,
+    0xFF33_2A0F, 0xFF52_4516, 0xFF6B_6022, 0xFF80_7F3A, 0xFF0E_131C, 0xFF15_1F2E,
+    0xFF21_314A, 0xFF2E_4A6B, 0xFF43_6A8C, 0xFF5C_8AA8, 0xFF12_3B5E, 0xFF17_5A8A,
+    0xFF1F_80B8, 0xFF36_A5D9, 0xFF5E_C7F0, 0xFFA0_E3FA, 0xFF17_2A7A, 0xFF1C_40A8,
+    0xFF2A_64D2, 0xFF45_8FEE, 0xFF40_3A3A, 0xFF5C_5555, 0xFF90_8A8A, 0xFFB4_C3C9,
+    0xFFE2_EFF4, 0xFF3B_3BC2,
+];
+
+/// Filled from the style preset (specs/0011-quality-guardrails.md).
+#[derive(Drop)]
+pub struct RetroParams {
+    pub internal_w: u16,
+    pub internal_h: u16,
+    pub palette: Vec<u32>,
+    pub dither: u8,
+    pub quantise: bool,
+}
+
+impl RetroParams {
+    /// 480×270 (×4 = 1920×1080), dither 96, quantise on, and the default palette.
+    pub fn new() -> RetroParams {
+        let mut palette = Vec::new();
+        palette.extend_from_slice(&DEFAULT_PALETTE);
+        RetroParams { internal_w: 480, internal_h: 270, palette, dither: 96, quantise: true }
+    }
+
+    /// POST's flags: bit 0 palette quantise, bit 1 dither, set for any dither above 0.
+    pub fn post_flags(&self) -> u32 {
+        let quantise = if self.quantise { 1 } else { 0 };
+        let dither = if self.dither > 0 { 2 } else { 0 };
+        quantise | dither
+    }
+}
+
+/// A `RetroParams` and what of it the executor has been sent.
+#[derive(Drop)]
+pub struct Retro {
+    params: RetroParams,
+    palette_sent: bool,
+    size_sent: Option<(u16, u16)>,
+}
+
+impl Retro {
+    pub fn new(params: RetroParams) -> Retro {
+        Retro { params, palette_sent: false, size_sent: None }
+    }
+
+    pub fn params(&self) -> &RetroParams {
+        &self.params
+    }
+
+    /// A preset reload: the palette goes out again with the next frame, and the internal size if it changed. Also
+    /// the way to send the palette again after a frame that carried it was never submitted.
+    pub fn reload(&mut self, params: RetroParams) {
+        self.params = params;
+        self.palette_sent = false;
+    }
+
+    /// The internal size for `plat_gpu_set_internal_size` when it differs from the last one given out, which it
+    /// then becomes; otherwise nothing.
+    pub fn internal_size(&mut self) -> Option<(u32, u32)> {
+        let size = (self.params.internal_w, self.params.internal_h);
+        if self.size_sent == Some(size) {
+            return None;
+        }
+        self.size_sent = Some(size);
+        Some((size.0 as u32, size.1 as u32))
+    }
+
+    /// The frame's PALETTE_SET, among its resource records, until one has been written.
+    pub fn palette(&mut self, w: &mut Writer) -> Result<(), Fault> {
+        if self.palette_sent {
+            return Ok(());
+        }
+        w.palette_set(&self.params.palette)?;
+        self.palette_sent = true;
+        Ok(())
+    }
+
+    /// The frame's POST.
+    pub fn post(&self, w: &mut Writer) -> Result<(), Fault> {
+        w.post(self.params.dither as u32, self.params.post_flags())
+    }
+}
