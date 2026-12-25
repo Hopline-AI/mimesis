@@ -1,0 +1,353 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Crashes and respawns, on a 4 km straight with a lane each way and a 1.6 km road with three lanes 4 m apart.
+
+use crate::*;
+use components::{Bike, BikeMode, Car, Rider};
+use fixed::{Angle, Fx, Rng};
+use std::string::String;
+use track::{Track, build, parse};
+
+const M: i64 = 65536;
+const IDS: [u32; MAX_RIDERS] = [4, 9, 1, 6, 3, 8, 2, 7];
+
+#[partial]
+fn track(text: &str) -> Track {
+    match parse(String::from(text).as_bytes()) {
+        Ok(d) => match build(&d) {
+            Ok(t) => t,
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+/// 9 m wide with a 1.5 m shoulder and a lane each way, centred 2.25 m out.
+#[partial]
+fn straight() -> Track {
+    track("mimesis-track 1\ntrack \"Straight\"\nstart 0 0 0 heading 0\nsegment straight 2000\nsegment straight 2000\n")
+}
+
+/// 12 m wide with lanes centred at −4, 0 and 4 m.
+#[partial]
+fn wide() -> Track {
+    track("mimesis-track 1\ntrack \"Wide\"\nwidth 12\nlanes 2 1\nstart 0 0 0 heading 0\nsegment straight 1600\n")
+}
+
+/// A bike at `s` and `d` in `mode`, at `speed` with lateral velocity `v_lat`.
+#[partial]
+fn bike(s: i64, d: i64, speed: i64, v_lat: i64, mode: BikeMode) -> Bike {
+    assert!(0 <= s && s <= 6000 * M && -12 * M <= d && d <= 12 * M);
+    assert!(0 <= speed && speed <= 80 * M && -16 * M <= v_lat && v_lat <= 16 * M);
+    let b = Bike {
+        s: Fx { raw: s as i32 },
+        prev_s: Fx { raw: s as i32 },
+        d: Fx { raw: d as i32 },
+        speed: Fx { raw: speed as i32 },
+        v_lat: Fx { raw: v_lat as i32 },
+        heading: Angle { bam: 3000 },
+        course: Angle { bam: 3000 },
+        lean: Fx { raw: 30000 },
+        mode,
+        ..Bike::default()
+    };
+    assert!(b.in_range());
+    b
+}
+
+#[partial]
+fn car(s: i64, d: i64) -> Car {
+    assert!(0 <= s && s <= 6000 * M && -12 * M <= d && d <= 12 * M);
+    Car { s: Fx { raw: s as i32 }, d: Fx { raw: d as i32 }, ..Car::default() }
+}
+
+/// Riders and cars, the rest of the arrays unused.
+#[derive(Clone, Copy)]
+struct Scene {
+    bikes: [Bike; MAX_RIDERS],
+    riders: [Rider; MAX_RIDERS],
+    n: usize,
+    cars: [Car; TRAFFIC_CAP],
+    cars_n: usize,
+}
+
+#[partial]
+fn scene(bikes: &[Bike], cars: &[Car]) -> Scene {
+    assert!(bikes.len() <= MAX_RIDERS && cars.len() <= TRAFFIC_CAP);
+    let mut s = Scene {
+        bikes: [Bike::default(); MAX_RIDERS],
+        riders: [Rider::default(); MAX_RIDERS],
+        n: bikes.len(),
+        cars: [Car::default(); TRAFFIC_CAP],
+        cars_n: cars.len(),
+    };
+    for k in 0..bikes.len() {
+        s.bikes[k] = bikes[k];
+    }
+    for k in 0..cars.len() {
+        s.cars[k] = cars[k];
+    }
+    s
+}
+
+#[partial]
+fn tick(t: &Track, s: &mut Scene, rng: &mut Rng) -> [Option<u32>; MAX_RIDERS] {
+    crashes(t, &mut s.bikes, &mut s.riders, &IDS, s.n, &s.cars, s.cars_n, rng)
+}
+
+/// Where rider 0, crashed standing at 100 m and `d`, respawns in `s`.
+#[partial]
+fn respawn(t: &Track, s: &mut Scene, d: i64) -> i64 {
+    s.bikes[0] = bike(100 * M, d, 0, 0, BikeMode::Crashing);
+    let mut rng = Rng::from_seed(1);
+    for _ in 0..90 {
+        tick(t, s, &mut rng);
+    }
+    assert!(s.bikes[0].mode == BikeMode::Respawning && s.bikes[0].s.raw as i64 == 100 * M);
+    s.bikes[0].d.raw as i64
+}
+
+#[test]
+#[partial]
+fn a_crash_slides_for_90_ticks_then_rides_on_respawning_for_60() {
+    let t = straight();
+    let mut s = scene(&[bike(100 * M, 0, 30 * M, 6 * M, BikeMode::Crashing)], &[]);
+    s.riders[0] = Rider { balance: 0, strike_t: 5, cooldown: 3, ..s.riders[0] };
+    let mut rng = Rng::from_seed(1);
+    let mut was = s.bikes[0];
+    for n in 1..151 {
+        tick(&t, &mut s, &mut rng);
+        let (b, r) = (s.bikes[0], s.riders[0]);
+        if n < 90 {
+            // 12 m/s²: 0.2 m/s a tick; sliding along the road at that speed, and across with v_lat.
+            assert!(b.mode == BikeMode::Crashing && b.timer as i64 == n);
+            assert!(b.speed.raw as i64 == 30 * M - n * 13107 && b.s.raw > was.s.raw && b.d.raw >= was.d.raw);
+            assert!(b.heading.bam == 3000);
+        } else if n < 150 {
+            assert!(b.mode == BikeMode::Respawning && r.invuln as i64 == 60 - (n - 90));
+        } else {
+            assert!(b.mode == BikeMode::Riding && r.invuln == 0 && b.timer == 0);
+        }
+        if n == 89 {
+            // v_lat decays by a tenth a tick, so 6 m/s slides it 1 m across in all.
+            assert!(62000 < b.d.raw && b.d.raw < 65536);
+        }
+        if n == 90 {
+            // Standing where its last slide left it, on the centreline, upright, with full balance.
+            assert!(b.s.raw > was.s.raw && b.d.raw == 0 && b.speed.raw == 0 && b.v_lat.raw == 0 && b.lean.raw == 0);
+            assert!(b.heading.bam == 0 && b.course.bam == 0 && r.balance == 100 && r.strike_t == 0 && r.cooldown == 0);
+        }
+        was = s.bikes[0];
+    }
+}
+
+#[test]
+#[partial]
+fn the_rails_hold_a_sliding_bike() {
+    let t = straight();
+    // 16 m/s right from 5 m slides 2.7 m, past the guardrail at 6 m.
+    let mut s = scene(&[bike(100 * M, 5 * M, 20 * M, 16 * M, BikeMode::Crashing)], &[]);
+    let mut rng = Rng::from_seed(1);
+    for _ in 0..60 {
+        tick(&t, &mut s, &mut rng);
+        assert!(s.bikes[0].d.raw as i64 <= 6 * M);
+    }
+    assert!(s.bikes[0].d.raw as i64 == 6 * M && s.bikes[0].mode == BikeMode::Crashing);
+}
+
+#[test]
+#[partial]
+fn every_crash_rides_again_within_151_ticks() {
+    let t = straight();
+    let mut x: i64 = 99;
+    for _ in 0..200 {
+        let mut pick = |n: i64| {
+            assert!(0 <= x && x < 2147483648 && n > 0);
+            x = (x * 1103515245 + 12345) % 2147483648;
+            x % n
+        };
+        let (s, d) = (100 * M + pick(1000 * M), pick(12 * M) - 6 * M);
+        let b = bike(s, d, pick(80 * M), pick(32 * M) - 16 * M, BikeMode::Crashing);
+        let mut s = scene(&[b], &[]);
+        let mut rng = Rng::from_seed(5);
+        let mut back = 0;
+        for n in 1..152 {
+            tick(&t, &mut s, &mut rng);
+            assert!(s.bikes[0].in_range() && s.riders[0].in_range());
+            if back == 0 && s.bikes[0].mode == BikeMode::Riding {
+                back = n;
+            }
+        }
+        assert!(back == 150);
+    }
+}
+
+#[test]
+#[partial]
+fn a_respawn_takes_the_first_spot_with_nobody_within_6_m_nearest_first() {
+    let t = wide();
+    // Nobody about: the centreline, whichever side it crashed on.
+    for d in [-3 * M, 0, 3 * M] {
+        assert!(respawn(&t, &mut scene(&[Bike::default()], &[]), d) == 0);
+    }
+    // A rider 4.5 m ahead on the centreline: the lanes 4 m out are 6.02 m from it. The nearer one, right on a tie.
+    for (d, at) in [(-3 * M, -4 * M), (3 * M, 4 * M), (0, 4 * M)] {
+        let ahead = bike(100 * M + 294912, 0, 20 * M, 0, BikeMode::Riding);
+        assert!(respawn(&t, &mut scene(&[Bike::default(), ahead], &[]), d) == at);
+        // A car there does the same.
+        assert!(respawn(&t, &mut scene(&[Bike::default()], &[car(100 * M + 294912, 0)]), d) == at);
+    }
+    // 5.5 m is within 6 m.
+    let ahead = bike(100 * M + 360448, 0, 20 * M, 0, BikeMode::Riding);
+    assert!(respawn(&t, &mut scene(&[Bike::default(), ahead], &[]), 0) == 4 * M);
+    // A rider 1 m ahead on the centreline leaves no spot 6 m clear. The lanes have the most room, 4.1 m, and the
+    // nearer comes first.
+    let crowd = [Bike::default(), bike(100 * M + M, 0, 20 * M, 0, BikeMode::Riding)];
+    assert!(respawn(&t, &mut scene(&crowd, &[]), -3 * M) == -4 * M);
+    // Riding away, it is not in the way of its own respawn.
+    assert!(respawn(&t, &mut scene(&[Bike::default()], &[]), 0) == 0);
+}
+
+#[test]
+#[partial]
+fn riders_respawning_together_keep_apart() {
+    let t = wide();
+    let mut s = scene(&[bike(100 * M, 0, 0, 0, BikeMode::Crashing), bike(100 * M, 0, 0, 0, BikeMode::Crashing)], &[]);
+    let mut rng = Rng::from_seed(1);
+    for _ in 0..90 {
+        tick(&t, &mut s, &mut rng);
+    }
+    // Id 4 respawns first. Id 9 is still lying on the centreline, so the lanes have the most room: the right, on a
+    // tie. Id 9 then has 8 m to id 4 from the left lane.
+    assert!(s.bikes[0].d.raw as i64 == 4 * M && s.bikes[1].d.raw as i64 == -4 * M);
+}
+
+/// How far `(s, d)` is from `me`, along and across, each within 200 m, and whether it is 6 m or more.
+#[partial]
+fn gap(s: Fx, d: Fx, me: Bike) -> (i64, i64, bool) {
+    let (ds, dd) = (s.raw as i64 - me.s.raw as i64, d.raw as i64 - me.d.raw as i64);
+    assert!(-200 * M <= ds && ds <= 200 * M && -200 * M <= dd && dd <= 200 * M);
+    (ds, dd, ds * ds + dd * dd >= 36 * M * M)
+}
+
+#[test]
+#[partial]
+fn a_respawn_never_overlaps_a_rider_or_car() {
+    let t = straight();
+    let mut x: i64 = 3;
+    let mut clear = 0;
+    let mut held = 0;
+    for _ in 0..300 {
+        let mut pick = |n: i64| {
+            assert!(0 <= x && x < 2147483648 && n > 0);
+            x = (x * 1103515245 + 12345) % 2147483648;
+            x % n
+        };
+        let mut bikes = [Bike::default(); MAX_RIDERS];
+        bikes[0] = bike(500 * M, pick(8 * M) - 4 * M, 0, 0, BikeMode::Crashing);
+        for k in 1..MAX_RIDERS {
+            bikes[k] = bike(475 * M + pick(50 * M), pick(9 * M) - (9 * M) / 2, 20 * M, 0, BikeMode::Riding);
+        }
+        let mut cars = [Car::default(); 12];
+        for k in 0..12 {
+            let lane = if pick(2) == 0 { 147456 } else { -147456 };
+            cars[k] = car(420 * M + pick(160 * M), lane);
+        }
+        let mut s = scene(&bikes, &cars);
+        let mut rng = Rng::from_seed(1);
+        for _ in 0..90 {
+            tick(&t, &mut s, &mut rng);
+        }
+        let me = s.bikes[0];
+        // Nothing else moves here, so a respawn held for a crowd stays held.
+        if me.mode == BikeMode::Crashing {
+            assert!(me.timer == 90 && held < 1000);
+            held += 1;
+            continue;
+        }
+        assert!(me.mode == BikeMode::Respawning);
+        let mut room = true;
+        for k in 1..MAX_RIDERS {
+            let (ds, dd, far) = gap(s.bikes[k].s, s.bikes[k].d, me);
+            // Capsules 0.45 m wide and 2.0 m long.
+            assert!(!(-29491 < dd && dd < 29491 && -131072 < ds && ds < 131072));
+            room = room && far;
+        }
+        for k in 0..12 {
+            let (ds, dd, far) = gap(cars[k].s, cars[k].d, me);
+            // A capsule against a car 1.9 m wide and 4.4 m long.
+            assert!(!(-77005 < dd && dd < 77005 && -209715 < ds && ds < 209715));
+            room = room && far;
+        }
+        if room && clear < 1000 {
+            clear += 1;
+        }
+    }
+    assert!(clear > 30 && held < 30);
+}
+
+#[test]
+#[partial]
+fn a_respawn_waits_while_every_spot_would_overlap_someone() {
+    let t = straight();
+    // Cars in both lanes and a rider on the centreline, level with the crash.
+    let cars = [car(100 * M, 147456), car(100 * M + M, -147456)];
+    let riders = [bike(100 * M, M, 0, 0, BikeMode::Crashing), bike(100 * M + M, 0, 0, 0, BikeMode::Riding)];
+    let mut s = scene(&riders, &cars);
+    let mut rng = Rng::from_seed(1);
+    for _ in 0..120 {
+        tick(&t, &mut s, &mut rng);
+    }
+    assert!(s.bikes[0].mode == BikeMode::Crashing && s.bikes[0].timer == 90);
+    // With the rider gone ahead, the centreline is the spot with the most room.
+    s.bikes[1] = bike(110 * M, 0, 20 * M, 0, BikeMode::Riding);
+    tick(&t, &mut s, &mut rng);
+    assert!(s.bikes[0].mode == BikeMode::Respawning && s.bikes[0].d.raw == 0);
+}
+
+#[test]
+#[partial]
+fn each_crash_draws_one_tumble_seed_in_entity_order_from_the_race_rng() {
+    let t = straight();
+    for seed in [7u64, 8] {
+        // Ids 4 and 1 crash on the same tick; id 9 rides on.
+        let crashed = bike(100 * M, 0, 20 * M, 0, BikeMode::Crashing);
+        let mut s = scene(&[crashed, bike(300 * M, 0, 20 * M, 0, BikeMode::Riding), crashed], &[]);
+        let mut rng = Rng::from_seed(seed);
+        let mut expect = Rng::from_seed(seed);
+        let (first, second) = (expect.next_u32(), expect.next_u32());
+        let seeds = tick(&t, &mut s, &mut rng);
+        assert!(seeds[2] == Some(first) && seeds[0] == Some(second) && seeds[1].is_none());
+        // None after.
+        for _ in 0..200 {
+            let seeds = tick(&t, &mut s, &mut rng);
+            assert!(seeds[0].is_none() && seeds[1].is_none() && seeds[2].is_none());
+        }
+        // Given the other way round, the same seeds for the same riders.
+        let mut s = scene(&[crashed, bike(300 * M, 0, 20 * M, 0, BikeMode::Riding), crashed], &[]);
+        let ids = [1, 9, 4, 0, 0, 0, 0, 0];
+        let mut rng = Rng::from_seed(seed);
+        let seeds = crashes(&t, &mut s.bikes, &mut s.riders, &ids, s.n, &s.cars, s.cars_n, &mut rng);
+        assert!(seeds[0] == Some(first) && seeds[2] == Some(second));
+    }
+    let (mut a, mut b) = (Rng::from_seed(7), Rng::from_seed(8));
+    assert!(a.next_u32() != b.next_u32());
+}
+
+#[test]
+#[partial]
+fn other_riders_are_left_alone() {
+    let t = straight();
+    for mode in [BikeMode::Grid, BikeMode::Riding, BikeMode::Drifting, BikeMode::Wheelie, BikeMode::Wobble] {
+        let b = Bike { timer: 7, ..bike(100 * M, M, 20 * M, M, mode) };
+        let mut s = scene(&[b], &[]);
+        s.riders[0] = Rider { invuln: 0, balance: 40, ..s.riders[0] };
+        let mut rng = Rng::from_seed(1);
+        tick(&t, &mut s, &mut rng);
+        let a = s.bikes[0];
+        assert!(a.mode == mode && a.timer == 7 && a.s.raw == b.s.raw && a.d.raw == b.d.raw);
+        assert!(a.speed.raw == b.speed.raw);
+        assert!(s.riders[0].balance == 40);
+    }
+}
