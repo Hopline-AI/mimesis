@@ -1,0 +1,286 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Data hot reload (specs/0005-ecs-scene.md, "Data hot reload"). The `Watcher` notices when a game's data files
+//! change; `reload` takes a changed file in at a tick boundary, as `plan_reload` decides for its kind. Only the watcher
+//! is unconfined: it calls inotify through `std::os::linux`.
+
+use crate::input::{read_map, InputFrame, InputMapper};
+use crate::run::{tick, Game};
+use diag::{write_json, Diagnostic};
+use std::os::linux;
+use std::string::String;
+use std::vec::Vec;
+use world::World;
+
+/// The kinds of file a game reads as data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Scene,
+    Prefab,
+    InputMap,
+    Tuning,
+    Track,
+}
+
+pub const FILE_KINDS: [FileKind; 5] =
+    [FileKind::Scene, FileKind::Prefab, FileKind::InputMap, FileKind::Tuning, FileKind::Track];
+
+/// What a changed file needs once its new text reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReloadPlan {
+    /// The data is swapped in place, and the world goes on.
+    Swap,
+    /// The world is built again from the files, and the input of every tick so far is run again on it.
+    Rebuild,
+}
+
+#[total]
+pub fn plan_reload(kind: FileKind) -> ReloadPlan {
+    match kind {
+        FileKind::InputMap | FileKind::Tuning => ReloadPlan::Swap,
+        FileKind::Scene | FileKind::Prefab | FileKind::Track => ReloadPlan::Rebuild,
+    }
+}
+
+/// Where the files of a kind are in a game directory (specs/0013-gilt-coast.md, "Crates and layout"), empty for its
+/// top, and the extension they end in.
+#[total]
+pub fn place(kind: FileKind) -> (&'static [u8], &'static [u8]) {
+    match kind {
+        FileKind::Scene => (b"scenes", b".scene"),
+        FileKind::Prefab => (b"prefabs", b".scene"),
+        FileKind::InputMap => (b"", b".actions"),
+        FileKind::Tuning => (b"tuning", b".tuning"),
+        FileKind::Track => (b"tracks", b".track"),
+    }
+}
+
+/// The game's side of hot reload: beside its schedule, it holds the data that its files give.
+pub trait Reload: Game {
+    /// Takes `text`, the new contents of `path`, a file of `kind` other than the input map. Tuning is swapped in at
+    /// once, giving `None`. A scene, prefab or track gives the world at tick 0 that the game's files make with it, and
+    /// is kept only if that world can be built. If it can't be taken: its diagnostics, and nothing kept.
+    fn take(&mut self, kind: FileKind, path: &[u8], text: &[u8]) -> Result<Option<World>, Vec<Diagnostic>>;
+}
+
+/// Each diagnostic as a JSON line on `out`, blamed on `path` when it names no file.
+fn report(ds: Vec<Diagnostic>, path: &[u8], out: &mut Vec<u8>) {
+    for mut d in ds {
+        if d.file.is_empty() {
+            d.file = String::from_utf8_lossy(path).into_owned();
+        }
+        write_json(&d, out);
+    }
+}
+
+/// `fresh`, a world at tick 0, stepped by `game` with `frames[t]` at each tick `t` until it is at tick `to`, the
+/// mapper reset first; ticks past the end of `frames` get no input, as a replay's do.
+fn replay_to<G: Game>(game: &mut G, fresh: &mut World, mapper: &mut InputMapper, frames: &[InputFrame], to: u64) {
+    mapper.reset();
+    while fresh.tick < to {
+        let f = if fresh.tick < frames.len() as u64 {
+            match frames.get(fresh.tick as usize) {
+                Some(f) => *f,
+                None => InputFrame::NONE,
+            }
+        } else {
+            InputFrame::NONE
+        };
+        tick(game, fresh, mapper, f);
+    }
+}
+
+/// Takes in the new `text` of `path`, a file of `kind`, at a tick boundary, as `plan_reload` says. A new input map
+/// replaces the mapper's. Tuning is swapped in by `game`. A scene, prefab or track rebuilds `world` and runs `frames`,
+/// the input of every tick so far, on it up to the tick it was at. If the file can't be taken, nothing changes and
+/// `out` gets each diagnostic as a JSON line. True if it was taken.
+pub fn reload<G: Reload>(
+    game: &mut G,
+    world: &mut World,
+    mapper: &mut InputMapper,
+    frames: &[InputFrame],
+    kind: FileKind,
+    path: &[u8],
+    text: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    if kind == FileKind::InputMap {
+        return match read_map(text) {
+            Ok(map) => {
+                *mapper = InputMapper::with_map(map);
+                true
+            }
+            Err(ds) => {
+                report(ds, path, out);
+                false
+            }
+        };
+    }
+    match game.take(kind, path, text) {
+        Err(ds) => {
+            report(ds, path, out);
+            false
+        }
+        Ok(None) => true,
+        Ok(Some(mut fresh)) => {
+            replay_to(game, &mut fresh, mapper, frames, world.tick);
+            *world = fresh;
+            true
+        }
+    }
+}
+
+/// inotify_init1's flags: reads don't wait, and the descriptor closes on exec.
+const IN_NONBLOCK: u32 = 2048;
+const IN_CLOEXEC: u32 = 524288;
+/// The events watched: a file written and closed, or moved in, as an editor's save does.
+const IN_CLOSE_WRITE: u32 = 8;
+const IN_MOVED_TO: u32 = 128;
+
+/// A little-endian `u32` at `at`, 0 past the end.
+fn word(b: &[u8], at: usize) -> u32 {
+    let mut v: u32 = 0;
+    let mut k: usize = 4;
+    while k > 0 {
+        k -= 1;
+        let byte = match b.get(at.saturating_add(k)) {
+            Some(x) => *x as u32,
+            None => 0,
+        };
+        v = (v << 8) | byte;
+    }
+    v
+}
+
+/// The events in a buffer that inotify filled (`struct inotify_event`: its watch, mask, cookie and name length as
+/// `u32`s, then the name, padded with zeros), each as its watch and name. An event cut short ends the list.
+pub fn events(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut at: usize = 0;
+    while at < buf.len() && buf.len() - at >= 16 {
+        let wd = word(buf, at);
+        let len = word(buf, at + 12) as usize;
+        let start = at + 16;
+        if buf.len() - start < len {
+            break;
+        }
+        let end = start + len;
+        let mut name = Vec::new();
+        let mut k = start;
+        while k < end && buf[k] != 0 {
+            name.push(buf[k]);
+            k += 1;
+        }
+        out.push((wd, name));
+        at = end;
+    }
+    out
+}
+
+/// Whether `name` ends in `ext` after at least one byte.
+fn ends_in(name: &[u8], ext: &[u8]) -> bool {
+    if name.len() <= ext.len() {
+        return false;
+    }
+    let skip = name.len() - ext.len();
+    let mut i: usize = 0;
+    while i < ext.len() {
+        if name[skip + i] != ext[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The path, inside the game directory, of the file `name` that changed in the directory of `kind`, if it is a file
+/// of that kind.
+pub fn changed_path(kind: FileKind, name: &[u8]) -> Option<Vec<u8>> {
+    let (dir, ext) = place(kind);
+    if !ends_in(name, ext) {
+        return None;
+    }
+    let mut path = dir.to_vec();
+    if !path.is_empty() {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    Some(path)
+}
+
+/// Adds a watch on the directory of `kind`, relative to the current directory: its descriptor, or a negative error.
+#[partial]
+#[unconfined]
+fn add_watch(fd: u32, kind: FileKind) -> isize {
+    let mask = IN_CLOSE_WRITE | IN_MOVED_TO;
+    match kind {
+        FileKind::Scene => linux::inotify_add_watch(fd, b"scenes\0", mask),
+        FileKind::Prefab => linux::inotify_add_watch(fd, b"prefabs\0", mask),
+        FileKind::InputMap => linux::inotify_add_watch(fd, b".\0", mask),
+        FileKind::Tuning => linux::inotify_add_watch(fd, b"tuning\0", mask),
+        FileKind::Track => linux::inotify_add_watch(fd, b"tracks\0", mask),
+    }
+}
+
+/// Notices changes to the data files of the game whose directory is the current one. Its descriptor stays open
+/// while the program runs.
+#[derive(Drop)]
+pub struct Watcher {
+    fd: u32,
+    /// The watch on each kind's directory that exists.
+    watches: Vec<(u32, FileKind)>,
+}
+
+impl Watcher {
+    /// A watcher over the directories of `FILE_KINDS` that exist; `None` if inotify can't be used.
+    #[partial]
+    #[unconfined]
+    pub fn new() -> Option<Watcher> {
+        let fd = linux::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if fd < 0 || fd > 4294967295 {
+            return None;
+        }
+        let fd = fd as u32;
+        let mut watches = Vec::new();
+        for kind in FILE_KINDS {
+            let wd = add_watch(fd, kind);
+            if wd >= 0 && wd <= 4294967295 {
+                watches.push((wd as u32, kind));
+            }
+        }
+        Some(Watcher { fd, watches })
+    }
+
+    /// The data files that changed since the last call, each once, in the order they first changed, with their kinds.
+    /// It doesn't wait.
+    #[partial]
+    #[unconfined]
+    pub fn changed(&mut self) -> Vec<(FileKind, Vec<u8>)> {
+        let mut out: Vec<(FileKind, Vec<u8>)> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = linux::read(self.fd, &mut buf);
+            if n <= 0 {
+                return out;
+            }
+            let n = if n as usize > buf.len() { buf.len() } else { n as usize };
+            for (wd, name) in events(buf.split_at(n).0) {
+                for (w, kind) in self.watches.iter() {
+                    if *w != wd {
+                        continue;
+                    }
+                    if let Some(path) = changed_path(*kind, &name) {
+                        let mut seen = false;
+                        for (_, p) in out.iter() {
+                            seen = seen || *p == path;
+                        }
+                        if !seen {
+                            out.push((*kind, path));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
