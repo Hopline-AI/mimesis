@@ -1,0 +1,281 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! demo/cube: the whole path from Rattle to pixels (specs/0008-platform.md, "Headless mode"). It opens the platform,
+//! uploads a cube and the default palette, and encodes one gpu_cmd frame for each tick of a fixed rotation.
+//!   cube                                 a window, turning until it is closed or Escape is pressed
+//!   cube --headless [--shot PATH]        60 ticks offscreen; with --shot, the last frame as a PNG at PATH and the
+//!                                        golden lines: `size W H`, `fnv1a64 0x…` of the RGBA bytes, `driver …`
+//! A relative PATH is taken from the workspace under `bazel run`. Exit codes: 0 done, 1 a stack limit below 8 MiB
+//! (a PLT001 line on stderr), 2 bad arguments, 3 a platform or GPU failure, 4 the PNG could not be written.
+
+#![targets("x86_64-linux")]
+
+use components::Camera;
+use engine_lanes::{Mat4, quad_from_fx};
+use fixed::{Angle, Fx, Vec3, Vec4};
+use fixed_geom::Quat;
+use gpu_cmd::format::{DrawMesh, FrameUniforms, MaterialDesc, Spot, Vertex};
+use gpu_cmd::{Fault, Registry, Writer};
+use platform_types::{Event, Key};
+use render::{Retro, RetroParams, view_proj};
+use std::io::Write;
+use std::string::String;
+use std::vec::Vec;
+
+/// The internal size: the default preset's.
+const W: u32 = 480;
+const H: u32 = 270;
+/// `W / H`.
+const ASPECT: f32 = 1.7777778;
+/// Ticks rendered headless before the shot.
+const TICKS: u32 = 60;
+/// The turn each tick about Y and about X, in BAM (65,536 to a turn).
+const YAW_STEP: u32 = 600;
+const PITCH_STEP: u32 = 250;
+const CLEAR: u32 = 0xFF2E_1A14;
+/// MaterialDesc flags bit 3: multiply by the vertex colour.
+const VERTEX_COLOUR: u32 = 8;
+
+/// Two triangles to a face, counter-clockwise like its corners.
+const INDICES: [u16; 36] = [
+    0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15, 16, 17, 18, 16, 18, 19, 20, 21,
+    22, 20, 22, 23,
+];
+
+fn vertex(pos: [f32; 3], normal: [i8; 4], color: [u8; 4]) -> Vertex {
+    Vertex { pos, uv: [0.0, 0.0], normal, color }
+}
+
+/// Four corners of a face, counter-clockwise seen from outside, with its normal and colour.
+fn face(verts: &mut Vec<Vertex>, corners: [[f32; 3]; 4], normal: [i8; 4], color: [u8; 4]) {
+    for c in corners {
+        verts.push(vertex(c, normal, color));
+    }
+}
+
+/// A cube of side 2 about the origin: 24 vertices, so each face has its own normal and colour, and 36 indices.
+fn cube() -> (Vec<Vertex>, Vec<u16>) {
+    let mut v = Vec::new();
+    // +X, -X, +Y, -Y, +Z, -Z.
+    let pos_x = [[1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0]];
+    let neg_x = [[-1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0]];
+    let pos_y = [[-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]];
+    let neg_y = [[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]];
+    let pos_z = [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]];
+    let neg_z = [[1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0]];
+    face(&mut v, pos_x, [127, 0, 0, 0], [232, 90, 60, 255]);
+    face(&mut v, neg_x, [-127, 0, 0, 0], [60, 140, 220, 255]);
+    face(&mut v, pos_y, [0, 127, 0, 0], [240, 200, 80, 255]);
+    face(&mut v, neg_y, [0, -127, 0, 0], [90, 70, 60, 255]);
+    face(&mut v, pos_z, [0, 0, 127, 0], [80, 190, 120, 255]);
+    face(&mut v, neg_z, [0, 0, -127, 0], [200, 110, 200, 255]);
+    let mut indices = Vec::new();
+    indices.extend_from_slice(&INDICES);
+    (v, indices)
+}
+
+/// The camera, up and to the right of the cube, looking at its centre.
+fn camera() -> Camera {
+    Camera {
+        pos: Vec3 { x: Fx { raw: 3 * 65536 }, y: Fx { raw: 2 * 65536 + 32768 }, z: Fx { raw: 4 * 65536 } },
+        target: Vec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO },
+        fov: Angle { bam: 10923 },
+        near: Fx { raw: 6554 },
+        far: Fx { raw: 100 * 65536 },
+    }
+}
+
+/// The cube's model matrix at `tick`: turned about Y, then about X, in fixed point.
+fn model(tick: u32) -> [f32; 16] {
+    let yaw = Angle { bam: (tick.wrapping_mul(YAW_STEP) % 65536) as u16 };
+    let pitch = Angle { bam: (tick.wrapping_mul(PITCH_STEP) % 65536) as u16 };
+    let turn = Quat::from_yaw_pitch_roll(yaw, pitch, Angle { bam: 0 });
+    let origin = Vec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO };
+    Mat4::from_fixed(&fixed_geom::Mat4::from_trs(origin, turn, Fx::ONE)).to_array()
+}
+
+fn uniforms(cam: &Camera) -> FrameUniforms {
+    let eye = quad_from_fx(Vec4 { x: cam.pos.x, y: cam.pos.y, z: cam.pos.z, w: Fx::ZERO });
+    let off = Spot { pos: [0.0; 3], range: 0.0, dir: [0.0; 3], cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+    FrameUniforms {
+        view_proj: view_proj(cam, ASPECT).to_array(),
+        // Only the sky reads the inverse, and there is no sky.
+        inv_view_proj: Mat4::identity().to_array(),
+        camera_pos: [eye.get(0), eye.get(1), eye.get(2)],
+        time_s: 0.0,
+        ambient: [0.22, 0.2, 0.26],
+        // (2, 4, 3) over its length: towards the sun.
+        sun_dir: [0.3713907, 0.7427814, 0.557086],
+        sun_color: [0.95, 0.85, 0.7],
+        fog_color: [0.0; 3],
+        fog_on: false,
+        fog_start: 0.0,
+        fog_end: 0.0,
+        spot_count: 0,
+        spots: [off, off, off, off],
+    }
+}
+
+/// The handles that the first frame creates.
+#[derive(Clone, Copy)]
+struct Scene {
+    mesh: u32,
+    material: u32,
+}
+
+/// One frame: on the first (`scene` None) the cube, its material and the palette, then the cube at `tick` and POST.
+fn frame(
+    buf: Vec<u8>,
+    reg: Registry,
+    retro: &mut Retro,
+    scene: Option<Scene>,
+    tick: u32,
+) -> Result<(Vec<u8>, Registry, Scene), Fault> {
+    let mut w = Writer::begin(buf, reg);
+    let scene = match scene {
+        Some(s) => s,
+        None => {
+            let (verts, indices) = cube();
+            let mesh = w.mesh_create(&verts, &indices)?;
+            let desc = MaterialDesc { texture: 0, base_color: 0xFFFF_FFFF, emissive: 0, flags: VERTEX_COLOUR };
+            let material = w.material_set(0, &desc)?;
+            Scene { mesh, material }
+        }
+    };
+    retro.palette(&mut w)?;
+    w.frame_uniforms(&uniforms(&camera()))?;
+    w.pass_begin(0, CLEAR, 3)?;
+    let (mesh, material, model) = (scene.mesh, scene.material, model(tick));
+    let draw = DrawMesh { mesh, material, first_index: 0, index_count: 36, tint: 0xFFFF_FFFF, flags: 0, model };
+    w.draw_mesh(&draw)?;
+    w.pass_begin(1, 0, 0)?;
+    retro.post(&mut w)?;
+    w.end()?;
+    let (bytes, reg) = w.finish();
+    Ok((bytes, reg, scene))
+}
+
+/// Whether the events waiting ask to quit: the window closed, or Escape pressed.
+fn quit_asked() -> bool {
+    let mut words = [0u32; 64];
+    let n = platform_ffi::poll(&mut words);
+    let mut quit = false;
+    for i in 0..n.min(16) {
+        let e = platform_types::decode(words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]);
+        if e == Some(Event::Quit) || e == Some(Event::KeyDown(Key::Escape)) {
+            quit = true;
+        }
+    }
+    quit
+}
+
+/// Where `--shot` writes: a relative path is taken from the workspace under `bazel run`.
+fn shot_path(arg: &str) -> String {
+    match std::env::var("BUILD_WORKSPACE_DIRECTORY") {
+        Ok(root) if !arg.starts_with('/') => format!("{root}/{arg}"),
+        _ => arg.to_string(),
+    }
+}
+
+/// Writes `bytes` to `path`, making the directories above it. False if that fails.
+#[partial]
+#[unconfined]
+fn write_file(path: &str, bytes: &[u8]) -> bool {
+    if let Some(cut) = path.rfind('/') {
+        if cut > 0 && std::fs::create_dir_all(&path[..cut]).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(path, bytes).is_ok()
+}
+
+#[unconfined]
+fn fail(what: &str) -> u8 {
+    let _ = std::io::stderr().write_all(format!("cube: {what}: {}\n", platform_ffi::last_error()).as_bytes());
+    platform_ffi::shutdown();
+    3
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    if let Some(d) = platform_ffi::check_stack_limit() {
+        let mut line = Vec::new();
+        diag::write_json(&d, &mut line);
+        let _ = std::io::stderr().write_all(line.as_slice());
+        return 1;
+    }
+    let usage = b"usage: cube [--headless [--shot PATH]]\n";
+    let mut headless = false;
+    let mut shot: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--headless" {
+            headless = true;
+        } else if a == "--shot" && shot.is_none() {
+            match args.next() {
+                Some(p) => shot = Some(shot_path(&p)),
+                None => {
+                    let _ = std::io::stderr().write_all(usage);
+                    return 2;
+                }
+            }
+        } else {
+            let _ = std::io::stderr().write_all(usage);
+            return 2;
+        }
+    }
+    if shot.is_some() && !headless {
+        let _ = std::io::stderr().write_all(b"cube: --shot needs --headless\n");
+        return 2;
+    }
+    let flags = if headless { platform_types::HEADLESS } else { platform_types::VSYNC };
+    if platform_ffi::init(flags, W, H, b"mimesis cube").is_err() {
+        let _ = std::io::stderr().write_all(format!("cube: {}\n", platform_ffi::last_error()).as_bytes());
+        return 3;
+    }
+    let mut retro = Retro::new(RetroParams::new());
+    if let Some((w, h)) = retro.internal_size() {
+        if platform_ffi::gpu_set_internal_size(w, h).is_err() {
+            return fail("plat_gpu_set_internal_size");
+        }
+    }
+    let mut buf = Vec::new();
+    let mut reg = Registry::new();
+    let mut scene = None;
+    let mut tick = 0u32;
+    while if headless { tick < TICKS } else { !quit_asked() } {
+        tick = tick.wrapping_add(1);
+        let Ok((bytes, next, s)) = frame(buf, reg, &mut retro, scene, tick) else {
+            let _ = std::io::stderr().write_all(b"cube: the frame was refused by the writer\n");
+            platform_ffi::shutdown();
+            return 3;
+        };
+        if platform_ffi::gpu_submit(&bytes).is_err() {
+            return fail("plat_gpu_submit");
+        }
+        buf = bytes;
+        reg = next;
+        scene = Some(s);
+    }
+    if let Some(path) = shot {
+        let mut pixels = Vec::new();
+        pixels.resize((W * H * 4) as usize, 0u8);
+        if platform_ffi::gpu_readback(&mut pixels).is_err() {
+            return fail("plat_gpu_readback");
+        }
+        let mut png = Vec::new();
+        if pngenc::encode_rgba8(W, H, &pixels, &mut png).is_err() || !write_file(&path, &png) {
+            let _ = std::io::stderr().write_all(format!("cube: could not write {path}\n").as_bytes());
+            platform_ffi::shutdown();
+            return 4;
+        }
+        let hash = pngenc::fnv1a64(&pixels);
+        let driver = platform_ffi::gpu_driver_info();
+        let lines = format!("size {W} {H}\nfnv1a64 0x{hash:016x}\ndriver {driver}\n");
+        let _ = std::io::stdout().write_all(lines.as_bytes());
+    }
+    platform_ffi::shutdown();
+    0
+}

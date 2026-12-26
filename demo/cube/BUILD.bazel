@@ -1,0 +1,61 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# demo/cube: a turning cube from Rattle through gpu_cmd and SDL_GPU to a PNG (specs/0008-platform.md, "Headless
+# mode"). `bazel run //demo/cube -- --headless --shot out/cube.png` writes the 60th frame. golden_test checks it
+# against golden/cube_t60.txt on lavapipe; `bazel run //demo/cube:golden_test.regen` rewrites that file.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "cube",
+    axioms = ["platform_ffi::*"],
+    cc_deps = ["//platform:shim_sdl3"],
+    foreign_stack = 2097152,
+    deps = [
+        "//engine/components",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "//engine/gpu_cmd",
+        "//engine/lanes",
+        "//engine/platform_ffi:platform_ffi_sdl",
+        "//engine/platform_types",
+        "//engine/pngenc",
+        "//engine/render",
+        "@rattle//library/std",
+    ],
+)
+
+# lavapipe, with no display: the environment of scripts/headless-env.sh.
+HEADLESS_ENV = {
+    "SDL_AUDIO_DRIVER": "dummy",
+    "SDL_VIDEO_DRIVER": "offscreen",
+    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+}
+
+sh_test(
+    name = "golden_test",
+    size = "small",
+    srcs = ["golden_test.sh"],
+    args = [
+        "$(rootpath :cube)",
+        "$(rootpath golden/cube_t60.txt)",
+    ],
+    data = [
+        "golden/cube_t60.txt",
+        ":cube",
+    ],
+    env = HEADLESS_ENV,
+)
+
+sh_binary(
+    name = "golden_test.regen",
+    srcs = ["golden_regen.sh"],
+    args = ["$(rootpath :cube)"],
+    data = [":cube"],
+    env = HEADLESS_ENV,
+)
