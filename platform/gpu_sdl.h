@@ -15,6 +15,9 @@
 void gpu_sdl_init(SDL_Window *window, uint32_t flags);
 /* plat_shutdown calls this first, before it destroys the window. */
 void gpu_sdl_shutdown(void);
+/* Where an internal-size frame (iw × ih) goes in a ww × wh window: out = x, y, w, h. The largest integer scale that
+ * fits, centred; when the window is smaller than the frame, the largest size of the frame's shape that fits. */
+void gpu_sdl_letterbox(uint32_t iw, uint32_t ih, uint32_t ww, uint32_t wh, uint32_t out[4]);
 /* The scene depth target's format, for the tests; SDL_GPU_TEXTUREFORMAT_INVALID when there is none. */
 SDL_GPUTextureFormat gpu_sdl_depth_format(void);
 

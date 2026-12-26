@@ -327,6 +327,16 @@ void gpu_sdl_init(SDL_Window *window, uint32_t flags) {
     step = "SDL_ClaimWindowForGPUDevice";
     if (SDL_ClaimWindowForGPUDevice(g.device, window)) {
       g.window = window;
+      /* Without PLAT_VSYNC, the lowest-latency mode the window has; every window has VSYNC. */
+      SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_VSYNC;
+      if (!(flags & PLAT_VSYNC)) {
+        if (SDL_WindowSupportsGPUPresentMode(g.device, window, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
+          mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
+        } else if (SDL_WindowSupportsGPUPresentMode(g.device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
+          mode = SDL_GPU_PRESENTMODE_MAILBOX;
+        }
+      }
+      SDL_SetGPUSwapchainParameters(g.device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
     }
   }
   uint64_t made = SDL_GetTicksNS();
@@ -659,6 +669,48 @@ static int draw(SDL_GPUCommandBuffer *cmd, const uint8_t *buf, size_t len) {
   return 1;
 }
 
+void gpu_sdl_letterbox(uint32_t iw, uint32_t ih, uint32_t ww, uint32_t wh, uint32_t out[4]) {
+  uint32_t scale = SDL_min(ww / iw, wh / ih), w = iw * scale, h = ih * scale;
+  if (scale == 0 && (uint64_t)ww * ih <= (uint64_t)wh * iw) {
+    w = ww;
+    h = SDL_max((uint32_t)((uint64_t)ih * ww / iw), 1u);
+  } else if (scale == 0) {
+    w = SDL_max((uint32_t)((uint64_t)iw * wh / ih), 1u);
+    h = wh;
+  }
+  out[0] = (ww - w) / 2;
+  out[1] = (wh - h) / 2;
+  out[2] = w;
+  out[3] = h;
+}
+
+/* Clears the window's next swapchain texture to black and blits post_color into it with the nearest filter, at the
+ * letterbox. A minimised window has no texture, and then nothing is shown. Returns 0 on an SDL error; the command
+ * buffer is still submitted then, since SDL forbids cancelling it once a swapchain texture is acquired. */
+static int present(SDL_GPUCommandBuffer *cmd) {
+  SDL_GPUTexture *swap = NULL;
+  uint32_t w = 0, h = 0, at[4];
+  if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g.window, &swap, &w, &h)) {
+    return 0;
+  }
+  if (!swap || w == 0 || h == 0) {
+    return 1;
+  }
+  SDL_GPUColorTargetInfo black = {.texture = swap, .clear_color = {0, 0, 0, 1}, .load_op = SDL_GPU_LOADOP_CLEAR,
+                                  .store_op = SDL_GPU_STOREOP_STORE};
+  SDL_GPURenderPass *clear = SDL_BeginGPURenderPass(cmd, &black, 1, NULL);
+  if (!clear) {
+    return 0;
+  }
+  SDL_EndGPURenderPass(clear);
+  gpu_sdl_letterbox(g.w, g.h, w, h, at);
+  SDL_GPUBlitInfo blit = {.source = {.texture = g.post_color, .w = g.w, .h = g.h},
+                          .destination = {.texture = swap, .x = at[0], .y = at[1], .w = at[2], .h = at[3]},
+                          .load_op = SDL_GPU_LOADOP_LOAD, .filter = SDL_GPU_FILTER_NEAREST};
+  SDL_BlitGPUTexture(cmd, &blit);
+  return 1;
+}
+
 int32_t plat_gpu_submit(const uint8_t *cmds, size_t len) {
   int32_t state = ready();
   if (state != PLAT_OK) {
@@ -698,10 +750,14 @@ int32_t plat_gpu_submit(const uint8_t *cmds, size_t len) {
     SDL_CancelGPUCommandBuffer(cmd);
     return plat_sdl_fail(PLAT_E_GPU, "plat_gpu_submit: SDL_BeginGPURenderPass", 1);
   }
+  int shown = !g.window || present(cmd);
   if (!SDL_SubmitGPUCommandBuffer(cmd)) {
     return plat_sdl_fail(PLAT_E_GPU, "plat_gpu_submit: SDL_SubmitGPUCommandBuffer", 1);
   }
   g.have_frame = 1;
+  if (!shown) {
+    return plat_sdl_fail(PLAT_E_GPU, "plat_gpu_submit: presenting to the window", 1);
+  }
   return made ? PLAT_OK : plat_sdl_fail(PLAT_E_GPU, "plat_gpu_submit: creating a resource", 1);
 }
 
