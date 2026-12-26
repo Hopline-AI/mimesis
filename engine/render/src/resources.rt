@@ -1,0 +1,589 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Meshes, textures, materials and the palette, uploaded through gpu_cmd (specs/0007-render-audio.md, "Camera,
+//! resources, lights, fog"). An upload is checked and converted at once, then queued. Each frame's writer starts by
+//! draining the queue, oldest first, while the mesh and texture payload fits `UPLOAD_CAP`, and a queued copy is
+//! dropped as soon as its record is written. Render names resources by ids of its own, never reused: the executor's
+//! handle for one is known once its record is written, and a mesh's bounding sphere at once.
+
+use asset_pack::{MeshData, TextureData};
+use diag::{Diagnostic, Severity};
+use engine_lanes::quad_from_fx;
+use fixed::{Fx, Vec3, Vec4, isqrt_u64};
+use gpu_cmd::format::{
+    Kind, MAX_INDICES, MAX_PALETTE, MAX_TEXTURE_SIDE, MAX_VERTICES, MaterialDesc, UPLOAD_CAP, VERTEX_SIZE, Vertex,
+};
+use gpu_cmd::{Registry, Writer};
+use std::collections::VecDeque;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MeshId {
+    pub(crate) index: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TextureId {
+    pub(crate) index: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MaterialId {
+    pub(crate) index: u32,
+}
+
+/// A mesh's bounding sphere in its own space, for culling: every vertex is inside it.
+#[derive(Clone, Copy)]
+pub struct Sphere {
+    pub center: Vec3,
+    pub radius: Fx,
+}
+
+/// A material: its texture (`None` is white), its base and emissive colours as `0xAABBGGRR`, and gpu_cmd's flags.
+#[derive(Clone, Copy)]
+pub struct Material {
+    pub texture: Option<TextureId>,
+    pub base_color: u32,
+    pub emissive: u32,
+    pub flags: u32,
+}
+
+/// Where one of render's ids stands: its record not written yet, written under the executor's handle, or gone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Queued,
+    Live(u32),
+    Gone,
+}
+
+/// A record waiting for a frame, with its id where it has one.
+#[derive(Drop)]
+enum Upload {
+    Mesh(u32, Vec<Vertex>, Vec<u16>),
+    Texture(u32, u32, u32, Vec<u8>),
+    Material(u32, Material),
+    Palette(Vec<u32>),
+    Destroy(Kind, u32),
+}
+
+/// The mesh and texture bytes `u` adds to a frame's upload, as the Writer counts them.
+#[total]
+fn payload(u: &Upload) -> usize {
+    match u {
+        Upload::Mesh(_, verts, indices) => {
+            let index_bytes = (indices.len().saturating_add(1) / 2).saturating_mul(4);
+            verts.len().saturating_mul(VERTEX_SIZE as usize).saturating_add(index_bytes)
+        }
+        Upload::Texture(_, _, _, texels) => texels.len(),
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Code {
+    TooLarge,
+    NoSlot,
+    Malformed,
+}
+
+#[total]
+fn diagnostic(code: Code, message: String, fix: &str) -> Diagnostic {
+    let code = match code {
+        Code::TooLarge => *b"RND002",
+        Code::NoSlot => *b"RND003",
+        Code::Malformed => *b"RND004",
+    };
+    let mut f = String::new();
+    f.push_str(fix);
+    let file = String::new();
+    Diagnostic { code, severity: Severity::Error, file, line: 0, col: 0, message, fix: f, edits: Vec::new() }
+}
+
+#[total]
+fn malformed(message: &str) -> Diagnostic {
+    let mut m = String::new();
+    m.push_str(message);
+    diagnostic(Code::Malformed, m, "fix the data, or read it from an asset pack, which checks it")
+}
+
+#[total]
+fn no_slot(kind: &str) -> Diagnostic {
+    diagnostic(
+        Code::NoSlot,
+        format!("no free {kind} slot: every one is live or worn out"),
+        "destroy resources that are no longer drawn",
+    )
+}
+
+/// Three raw `Fx` values as floats.
+#[total]
+fn floats(x: i32, y: i32, z: i32) -> [f32; 3] {
+    let q = quad_from_fx(Vec4 { x: Fx { raw: x }, y: Fx { raw: y }, z: Fx { raw: z }, w: Fx::ZERO });
+    [q.get(0), q.get(1), q.get(2)]
+}
+
+/// An snorm16 normal part as snorm8.
+#[total]
+fn snorm8(n: i16) -> i8 {
+    let v = (n as i32) >> 8;
+    if v < -128 {
+        -128
+    } else if v > 127 {
+        127
+    } else {
+        v as i8
+    }
+}
+
+/// The sphere around the box of `positions`, grown until it holds every one of them.
+#[total]
+fn bounding_sphere(positions: &[[i32; 3]]) -> Sphere {
+    let mut lo = [i32::MAX; 3];
+    let mut hi = [i32::MIN; 3];
+    for p in positions {
+        for axis in 0..3 {
+            if p[axis] < lo[axis] {
+                lo[axis] = p[axis];
+            }
+            if p[axis] > hi[axis] {
+                hi[axis] = p[axis];
+            }
+        }
+    }
+    if positions.len() == 0 {
+        return Sphere { center: Vec3::ZERO, radius: Fx::ZERO };
+    }
+    let center = [mid(lo[0], hi[0]), mid(lo[1], hi[1]), mid(lo[2], hi[2])];
+    let mut far: u64 = 0;
+    for p in positions {
+        let mut d2: i64 = 0;
+        for axis in 0..3 {
+            let d = p[axis] as i64 - center[axis] as i64;
+            d2 = d2.saturating_add(d.saturating_mul(d));
+        }
+        if d2 > 0 && d2 as u64 > far {
+            far = d2 as u64;
+        }
+    }
+    let mut r = isqrt_u64(far);
+    if r.saturating_mul(r) < far {
+        r = r.saturating_add(1);
+    }
+    Sphere {
+        center: Vec3 { x: Fx { raw: center[0] }, y: Fx { raw: center[1] }, z: Fx { raw: center[2] } },
+        radius: Fx { raw: if r > i32::MAX as u64 { i32::MAX } else { r as i32 } },
+    }
+}
+
+/// The midpoint of `a` and `b`, rounded towards zero.
+#[total]
+fn mid(a: i32, b: i32) -> i32 {
+    let m = (a as i64 + b as i64) / 2;
+    if m < i32::MIN as i64 {
+        i32::MIN
+    } else if m > i32::MAX as i64 {
+        i32::MAX
+    } else {
+        m as i32
+    }
+}
+
+/// The meshes, textures and materials render has made, and the records still to write.
+#[derive(Drop)]
+pub struct Resources {
+    /// The executor's resources, as the writer of the last frame left them; `None` while a frame is being written.
+    registry: Option<Registry>,
+    meshes: Vec<(State, Sphere)>,
+    textures: Vec<State>,
+    materials: Vec<State>,
+    queue: VecDeque<Upload>,
+    queued: usize,
+}
+
+impl Resources {
+    pub fn new() -> Resources {
+        Resources {
+            registry: Some(Registry::new()),
+            meshes: Vec::new(),
+            textures: Vec::new(),
+            materials: Vec::new(),
+            queue: VecDeque::new(),
+            queued: 0,
+        }
+    }
+
+    /// Converts `m` to gpu_cmd vertices and queues it. RND002 if it has more vertices or indices than a record
+    /// holds; RND004 if it has no vertex, its arrays differ in length, or an index is out of range or not in threes.
+    /// Nothing is queued on an error.
+    #[total]
+    pub fn upload_mesh(&mut self, m: &MeshData) -> Result<MeshId, Diagnostic> {
+        let n = m.positions.len();
+        if n > MAX_VERTICES as usize || m.indices.len() > MAX_INDICES as usize {
+            let count = m.indices.len();
+            return Err(diagnostic(
+                Code::TooLarge,
+                format!("the mesh has {n} vertices and {count} indices; an upload takes 65,535 and 196,605"),
+                "split the mesh",
+            ));
+        }
+        if n == 0 || m.normals.len() != n || m.uvs.len() != n || m.colors.len() != n {
+            return Err(malformed("the mesh has no vertex, or its positions, normals, uvs and colours differ in count"));
+        }
+        if m.indices.len() % 3 != 0 {
+            return Err(malformed("the mesh's index count is not a multiple of 3"));
+        }
+        let mut indices: Vec<u16> = Vec::new();
+        for index in m.indices.iter() {
+            if *index as usize >= n || *index > 65535 {
+                return Err(malformed("an index of the mesh is past its last vertex"));
+            }
+            indices.push(*index as u16);
+        }
+        let mut verts: Vec<Vertex> = Vec::new();
+        for i in 0..n {
+            let (Some(p), Some(nm), Some(uv), Some(c)) =
+                (m.positions.get(i), m.normals.get(i), m.uvs.get(i), m.colors.get(i))
+            else {
+                return Err(malformed("the mesh's arrays differ in length"));
+            };
+            let pos = floats(p[0], p[1], p[2]);
+            let tex = floats(uv[0], uv[1], 0);
+            verts.push(Vertex {
+                pos,
+                uv: [tex[0], tex[1]],
+                normal: [snorm8(nm[0]), snorm8(nm[1]), snorm8(nm[2]), 0],
+                color: *c,
+            });
+        }
+        if self.meshes.len() >= u32::MAX as usize {
+            return Err(no_slot("mesh"));
+        }
+        let id = self.meshes.len() as u32;
+        self.meshes.push((State::Queued, bounding_sphere(m.positions.as_slice())));
+        self.enqueue(Upload::Mesh(id, verts, indices));
+        Ok(MeshId { index: id })
+    }
+
+    /// Queues `t`. RND004 unless each side is a power of two from 1 to 256 and the pixels are width · height · 4
+    /// bytes. Nothing is queued on an error.
+    #[total]
+    pub fn upload_texture(&mut self, t: &TextureData) -> Result<TextureId, Diagnostic> {
+        let w = t.width as u32;
+        let h = t.height as u32;
+        let w_ok = w > 0 && w <= MAX_TEXTURE_SIDE && w & (w - 1) == 0;
+        if !w_ok || h == 0 || h > MAX_TEXTURE_SIDE || h & (h - 1) != 0 {
+            return Err(malformed("a texture side is not a power of two from 1 to 256"));
+        }
+        if t.pixels.len() != (w * h * 4) as usize {
+            return Err(malformed("the texture's pixels are not width x height x 4 bytes"));
+        }
+        if self.textures.len() >= u32::MAX as usize {
+            return Err(no_slot("texture"));
+        }
+        let id = self.textures.len() as u32;
+        let mut texels = Vec::new();
+        texels.extend_from_slice(t.pixels.as_slice());
+        self.textures.push(State::Queued);
+        self.enqueue(Upload::Texture(id, w, h, texels));
+        Ok(TextureId { index: id })
+    }
+
+    /// Queues a new material, or a change to material `id`. RND004 if `id` or the texture is unknown or destroyed.
+    #[total]
+    pub fn set_material(&mut self, id: Option<MaterialId>, m: &Material) -> Result<MaterialId, Diagnostic> {
+        if let Some(t) = m.texture {
+            match self.textures.get(t.index as usize) {
+                Some(s) => {
+                    if *s == State::Gone {
+                        return Err(malformed("the material's texture has been destroyed"));
+                    }
+                }
+                None => return Err(malformed("the material's texture is not one of these resources'")),
+            }
+        }
+        let id = match id {
+            Some(id) => {
+                match self.materials.get(id.index as usize) {
+                    Some(s) => {
+                        if *s == State::Gone {
+                            return Err(malformed("the material has been destroyed"));
+                        }
+                    }
+                    None => return Err(malformed("the material is not one of these resources'")),
+                }
+                id.index
+            }
+            None => {
+                if self.materials.len() >= u32::MAX as usize {
+                    return Err(no_slot("material"));
+                }
+                let id = self.materials.len() as u32;
+                self.materials.push(State::Queued);
+                id
+            }
+        };
+        self.enqueue(Upload::Material(id, *m));
+        Ok(MaterialId { index: id })
+    }
+
+    /// Queues the palette: 1 to 256 colours, `0xAABBGGRR`. RND004 otherwise.
+    #[total]
+    pub fn set_palette(&mut self, colors: &[u32]) -> Result<(), Diagnostic> {
+        if colors.len() == 0 || colors.len() > MAX_PALETTE as usize {
+            return Err(malformed("a palette has 1 to 256 colours"));
+        }
+        let mut copy = Vec::new();
+        copy.extend_from_slice(colors);
+        self.enqueue(Upload::Palette(copy));
+        Ok(())
+    }
+
+    /// Queues the mesh's destruction. False if it is unknown or already gone.
+    #[total]
+    pub fn destroy_mesh(&mut self, id: MeshId) -> bool {
+        let known = match self.meshes.get(id.index as usize) {
+            Some(slot) => slot.0 != State::Gone,
+            None => false,
+        };
+        if known {
+            self.enqueue(Upload::Destroy(Kind::Mesh, id.index));
+        }
+        known
+    }
+
+    /// Queues the texture's destruction. False if it is unknown or already gone.
+    #[total]
+    pub fn destroy_texture(&mut self, id: TextureId) -> bool {
+        let known = match self.textures.get(id.index as usize) {
+            Some(s) => *s != State::Gone,
+            None => false,
+        };
+        if known {
+            self.enqueue(Upload::Destroy(Kind::Texture, id.index));
+        }
+        known
+    }
+
+    /// Queues the material's destruction. False if it is unknown or already gone.
+    #[total]
+    pub fn destroy_material(&mut self, id: MaterialId) -> bool {
+        let known = match self.materials.get(id.index as usize) {
+            Some(s) => *s != State::Gone,
+            None => false,
+        };
+        if known {
+            self.enqueue(Upload::Destroy(Kind::Material, id.index));
+        }
+        known
+    }
+
+    /// The mesh's handle once its record is written, and its bounding sphere.
+    #[total]
+    pub fn mesh(&self, id: MeshId) -> Option<(u32, Sphere)> {
+        match self.meshes.get(id.index as usize) {
+            Some(slot) => match slot.0 {
+                State::Live(handle) => Some((handle, slot.1)),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The mesh's bounding sphere, from the moment it is uploaded until it is destroyed.
+    #[total]
+    pub fn sphere(&self, id: MeshId) -> Option<Sphere> {
+        match self.meshes.get(id.index as usize) {
+            Some(slot) => {
+                if slot.0 == State::Gone { None } else { Some(slot.1) }
+            }
+            None => None,
+        }
+    }
+
+    /// The texture's handle once its record is written.
+    #[total]
+    pub fn texture(&self, id: TextureId) -> Option<u32> {
+        match self.textures.get(id.index as usize) {
+            Some(s) => live(*s),
+            None => None,
+        }
+    }
+
+    /// The material's handle once its record is written.
+    #[total]
+    pub fn material(&self, id: MaterialId) -> Option<u32> {
+        match self.materials.get(id.index as usize) {
+            Some(s) => live(*s),
+            None => None,
+        }
+    }
+
+    /// The mesh and texture bytes still queued.
+    #[total]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued
+    }
+
+    /// How many records are still queued.
+    #[total]
+    pub fn pending(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[total]
+    fn enqueue(&mut self, u: Upload) {
+        self.queued = self.queued.saturating_add(payload(&u));
+        self.queue.push_back(u);
+    }
+
+    /// Starts a frame in `buf` and writes the queued records that fit, oldest first: they stop at the first mesh or
+    /// texture that would take the frame's upload past `UPLOAD_CAP`. Gives the writer, for the rest of the frame, and
+    /// RND003 for each resource that found no free slot. `end` takes the writer back.
+    #[total]
+    pub fn begin(&mut self, buf: Vec<u8>) -> (Writer, Vec<Diagnostic>) {
+        // Only a `begin` without its `end` finds no registry; its frame then starts from no resources.
+        let registry = match self.registry.take() {
+            Some(registry) => registry,
+            None => Registry::new(),
+        };
+        let mut w = Writer::begin(buf, registry);
+        let mut diags = Vec::new();
+        let mut budget = UPLOAD_CAP as usize;
+        for _ in 0..self.queue.len() {
+            let size = match self.queue.front() {
+                Some(u) => payload(u),
+                None => break,
+            };
+            if size > budget {
+                break;
+            }
+            let Some(upload) = self.queue.pop_front() else {
+                break;
+            };
+            budget -= size;
+            self.queued = self.queued.saturating_sub(size);
+            self.write(&mut w, upload, &mut diags);
+        }
+        (w, diags)
+    }
+
+    /// Writes one queued record, which is then dropped.
+    #[total]
+    fn write(&mut self, w: &mut Writer, upload: Upload, diags: &mut Vec<Diagnostic>) {
+        match upload {
+            Upload::Mesh(id, verts, indices) => {
+                let state = match w.mesh_create(verts.as_slice(), indices.as_slice()) {
+                    Ok(handle) => State::Live(handle),
+                    Err(_) => {
+                        diags.push(no_slot("mesh"));
+                        State::Gone
+                    }
+                };
+                if let Some(slot) = self.meshes.get_mut(id as usize) {
+                    slot.0 = state;
+                }
+            }
+            Upload::Texture(id, width, height, texels) => {
+                let state = match w.texture_create(width, height, texels.as_slice()) {
+                    Ok(handle) => State::Live(handle),
+                    Err(_) => {
+                        diags.push(no_slot("texture"));
+                        State::Gone
+                    }
+                };
+                if let Some(s) = self.textures.get_mut(id as usize) {
+                    *s = state;
+                }
+            }
+            Upload::Material(id, m) => {
+                // A texture that has gone since is drawn as white.
+                let texture = match m.texture {
+                    Some(t) => match self.textures.get(t.index as usize) {
+                        Some(s) => match live(*s) {
+                            Some(handle) => handle,
+                            None => 0,
+                        },
+                        None => 0,
+                    },
+                    None => 0,
+                };
+                let current = match self.materials.get(id as usize) {
+                    Some(s) => match live(*s) {
+                        Some(handle) => handle,
+                        None => 0,
+                    },
+                    None => 0,
+                };
+                let desc = MaterialDesc { texture, base_color: m.base_color, emissive: m.emissive, flags: m.flags };
+                let state = match w.material_set(current, &desc) {
+                    Ok(handle) => State::Live(handle),
+                    Err(_) => {
+                        diags.push(no_slot("material"));
+                        State::Gone
+                    }
+                };
+                if let Some(s) = self.materials.get_mut(id as usize) {
+                    *s = state;
+                }
+            }
+            Upload::Palette(colors) => {
+                // Checked when queued, and records are written only at the start of a frame, so it can't fail.
+                let _ = w.palette_set(colors.as_slice());
+            }
+            Upload::Destroy(kind, id) => {
+                let state = match kind {
+                    Kind::Mesh => match self.meshes.get(id as usize) {
+                        Some(slot) => slot.0,
+                        None => State::Gone,
+                    },
+                    Kind::Texture => match self.textures.get(id as usize) {
+                        Some(s) => *s,
+                        None => State::Gone,
+                    },
+                    Kind::Material => match self.materials.get(id as usize) {
+                        Some(s) => *s,
+                        None => State::Gone,
+                    },
+                };
+                if let State::Live(handle) = state {
+                    let _ = w.destroy(kind, handle);
+                }
+                match kind {
+                    Kind::Mesh => {
+                        if let Some(slot) = self.meshes.get_mut(id as usize) {
+                            slot.0 = State::Gone;
+                        }
+                    }
+                    Kind::Texture => {
+                        if let Some(s) = self.textures.get_mut(id as usize) {
+                            *s = State::Gone;
+                        }
+                    }
+                    Kind::Material => {
+                        if let Some(s) = self.materials.get_mut(id as usize) {
+                            *s = State::Gone;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finishes the frame `begin` started, keeping its registry for the next, and gives its bytes.
+    #[total]
+    pub fn end(&mut self, w: Writer) -> Vec<u8> {
+        let (bytes, registry) = w.finish();
+        self.registry = Some(registry);
+        bytes
+    }
+}
+
+#[total]
+fn live(s: State) -> Option<u32> {
+    match s {
+        State::Live(handle) => Some(handle),
+        _ => None,
+    }
+}

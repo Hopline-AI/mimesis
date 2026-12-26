@@ -71,6 +71,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="rnd001"></a>RND001 | error | scene singleton given more than once |
 | <a id="rnd002"></a>RND002 | error | mesh larger than the upload limit |
 | <a id="rnd003"></a>RND003 | error | no free resource slot |
+| <a id="rnd004"></a>RND004 | error | upload data malformed |
 | <a id="rnd010"></a>RND010 | error | ragged glyph rows in a font |
 | <a id="rnd011"></a>RND011 | warning | debug line limit reached |
 | <a id="rpl001"></a>RPL001 | error | replay header is not mimesis-replay 1 |

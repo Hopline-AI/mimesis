@@ -10,6 +10,9 @@ cc_binary(
     args = ["$(rootpath //platform:gpu_cmd_accept)"],
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing"],
     data = ["//platform:gpu_cmd_accept"],
-    visibility = ["//platform:__pkg__"],
+    visibility = [
+        "//engine/render:__pkg__",
+        "//platform:__pkg__",
+    ],
     deps = ["//platform:gpu_cmd"],
 )

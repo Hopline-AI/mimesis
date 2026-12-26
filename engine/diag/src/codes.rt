@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 142] = [
+pub static CODES: [Entry; 143] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -72,6 +72,7 @@ pub static CODES: [Entry; 142] = [
     Entry { code: *b"RND001", severity: Some(Severity::Error), meaning: "scene singleton given more than once" },
     Entry { code: *b"RND002", severity: Some(Severity::Error), meaning: "mesh larger than the upload limit" },
     Entry { code: *b"RND003", severity: Some(Severity::Error), meaning: "no free resource slot" },
+    Entry { code: *b"RND004", severity: Some(Severity::Error), meaning: "upload data malformed" },
     Entry { code: *b"RND010", severity: Some(Severity::Error), meaning: "ragged glyph rows in a font" },
     Entry { code: *b"RND011", severity: Some(Severity::Warning), meaning: "debug line limit reached" },
     Entry { code: *b"RPL001", severity: Some(Severity::Error), meaning: "replay header is not mimesis-replay 1" },

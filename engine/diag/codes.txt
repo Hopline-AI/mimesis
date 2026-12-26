@@ -57,6 +57,7 @@ PNG010 error a critical PNG chunk the decoder doesn't know
 RND001 error scene singleton given more than once
 RND002 error mesh larger than the upload limit
 RND003 error no free resource slot
+RND004 error upload data malformed
 RND010 error ragged glyph rows in a font
 RND011 warning debug line limit reached
 RPL001 error replay header is not mimesis-replay 1
