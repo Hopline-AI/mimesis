@@ -118,6 +118,9 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="snp005"></a>SNP005 | error | snapshot body malformed |
 | <a id="snp006"></a>SNP006 | error | snapshot world too large |
 | <a id="sty001"></a>STY001 | error | unknown preset key |
+| <a id="sty002"></a>STY002 | error | preset syntax error |
+| <a id="sty003"></a>STY003 | error | preset value out of range |
+| <a id="sty004"></a>STY004 | error | preset key or section given twice |
 | <a id="sty010"></a>STY010 | error | golden image differs |
 | <a id="sty011"></a>STY011 | error | renderer driver differs from the golden |
 | <a id="sty020"></a>STY020 | error | pixels outside the palette |

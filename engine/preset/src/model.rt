@@ -1,0 +1,166 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What a `.preset` file means (specs/0011-quality-guardrails.md, "Preset file format"). `RetroParams` is render's and
+//! `DirLight`, `Ambient`, `Fog` and `Sky` are schema components (0007); the rest are the preset's own. A section or
+//! line a file leaves out keeps the value `Preset::new` gives it.
+
+use components::{Ambient, DirLight, Fog, Sky};
+use fixed::{Angle, Fx, Vec3};
+use render::RetroParams;
+use std::vec::Vec;
+
+/// A spot light's look: the headlight's, or a street lamp's.
+#[derive(Clone, Copy)]
+pub struct SpotStyle {
+    pub color: u32,
+    pub range: Fx,
+    pub inner_deg: u8,
+    pub outer_deg: u8,
+}
+
+/// The `[lighting]` section. The intensities scale the colours.
+#[derive(Clone, Copy)]
+pub struct LightRig {
+    pub sun: DirLight,
+    pub sun_intensity: Fx,
+    pub ambient: Ambient,
+    pub ambient_intensity: Fx,
+    pub headlight: SpotStyle,
+    pub lamp: SpotStyle,
+}
+
+/// The `[camera]` section: the chase camera in metres and seconds, and the horizon row as a share of the height.
+#[derive(Clone, Copy)]
+pub struct CameraRig {
+    pub distance: Fx,
+    pub height: Fx,
+    pub look_ahead: Fx,
+    pub fov: Angle,
+    pub lag: Fx,
+    pub horizon: Fx,
+}
+
+/// The `[hud]` section.
+#[derive(Drop)]
+pub struct HudStyle {
+    pub font: Vec<u8>,
+    pub scale: u8,
+    pub text: u32,
+    pub shadow: u32,
+    pub accent: u32,
+    pub warn: u32,
+    pub margin: u16,
+}
+
+/// The `[assets]` section: triangle and texture budgets per category, and whether alpha is cutout only.
+#[derive(Clone, Copy)]
+pub struct AssetRules {
+    pub tris_vehicle: u32,
+    pub tris_prop: u32,
+    pub tris_track_per_100m: u32,
+    pub tris_visible: u32,
+    pub texture_vehicle: u16,
+    pub texture_prop: u16,
+    pub texture_atlas: u16,
+    pub cutout_only: bool,
+}
+
+/// A share's allowed band, `lo` to `hi`.
+#[derive(Clone, Copy)]
+pub struct Band {
+    pub lo: Fx,
+    pub hi: Fx,
+}
+
+/// The `[review]` section: the bands `mimesis review` holds a frame's metrics to.
+#[derive(Clone, Copy)]
+pub struct ReviewBands {
+    pub gold_share: Band,
+    pub dark_share: Band,
+    pub highlight_share: Band,
+    pub hud_contrast: Fx,
+    pub edge_density: Band,
+}
+
+/// A parsed preset. `retro.palette` is `palette`; `fog` is `None` when the file has no `[fog]`.
+#[derive(Drop)]
+pub struct Preset {
+    pub name: Vec<u8>,
+    pub palette: Vec<u32>,
+    pub retro: RetroParams,
+    pub letterbox: u32,
+    pub lighting: LightRig,
+    pub fog: Option<Fog>,
+    pub sky: Sky,
+    pub camera: CameraRig,
+    pub hud: HudStyle,
+    pub assets: AssetRules,
+    pub review: ReviewBands,
+}
+
+/// `n / 100` as an `Fx`.
+#[total]
+pub(crate) fn hundredths(n: i32) -> Fx {
+    Fx { raw: n.saturating_mul(65536) / 100 }
+}
+
+#[total]
+pub(crate) fn metres(n: i32) -> Fx {
+    Fx { raw: n.saturating_mul(65536) }
+}
+
+const BLACK: u32 = 0xFF00_0000;
+const WHITE: u32 = 0xFFFF_FFFF;
+
+impl Preset {
+    /// What a file that sets nothing gets: render's retro defaults with an empty palette, a white sun overhead, no
+    /// fog, a black sky, and the spec example's camera, HUD, asset and review numbers.
+    pub fn new() -> Preset {
+        let mut retro = RetroParams::new();
+        retro.palette = Vec::new();
+        let spot = SpotStyle { color: WHITE, range: metres(10), inner_deg: 15, outer_deg: 30 };
+        Preset {
+            name: Vec::new(),
+            palette: Vec::new(),
+            retro,
+            letterbox: BLACK,
+            lighting: LightRig {
+                sun: DirLight { dir: Vec3 { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO }, color: WHITE },
+                sun_intensity: Fx::ONE,
+                ambient: Ambient { color: WHITE },
+                ambient_intensity: hundredths(20),
+                headlight: spot,
+                lamp: spot,
+            },
+            fog: None,
+            sky: Sky { zenith: BLACK, mid: BLACK, horizon: BLACK },
+            camera: CameraRig {
+                distance: hundredths(520),
+                height: hundredths(190),
+                look_ahead: metres(7),
+                fov: Angle::from_deg(metres(62)),
+                lag: hundredths(12),
+                horizon: hundredths(38),
+            },
+            hud: HudStyle { font: Vec::new(), scale: 1, text: WHITE, shadow: BLACK, accent: WHITE, warn: WHITE, margin: 8 },
+            assets: AssetRules {
+                tris_vehicle: 600,
+                tris_prop: 150,
+                tris_track_per_100m: 2000,
+                tris_visible: 60000,
+                texture_vehicle: 128,
+                texture_prop: 64,
+                texture_atlas: 256,
+                cutout_only: true,
+            },
+            review: ReviewBands {
+                gold_share: Band { lo: hundredths(3), hi: hundredths(18) },
+                dark_share: Band { lo: hundredths(45), hi: hundredths(80) },
+                highlight_share: Band { lo: Fx { raw: 328 }, hi: hundredths(6) },
+                hud_contrast: Fx { raw: 4 * 65536 + 32768 },
+                edge_density: Band { lo: hundredths(4), hi: hundredths(22) },
+            },
+        }
+    }
+}

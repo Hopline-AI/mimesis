@@ -1,0 +1,201 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The spec's example preset, and a bad file for each diagnostic.
+
+use diag::{Change, Diagnostic};
+use fixed::{Angle, Fx};
+use render::DEFAULT_PALETTE;
+use std::vec::Vec;
+use textio::fx_import;
+
+use crate::{Preset, parse_preset};
+
+const DUSK: &str = include_str!("testdata/dusk.preset");
+
+/// `s` read as textio reads a decimal.
+#[partial]
+fn fx(s: &[u8]) -> Fx {
+    match fx_import(s) {
+        Ok(x) => x,
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+fn metres(n: i32) -> Fx {
+    Fx { raw: n.saturating_mul(65536) }
+}
+
+#[partial]
+fn parsed(text: &[u8]) -> Preset {
+    match parse_preset(text) {
+        Ok(p) => p,
+        Err(_) => panic!(),
+    }
+}
+
+#[partial]
+fn diags(text: &[u8]) -> Vec<Diagnostic> {
+    match parse_preset(text) {
+        Ok(_) => Vec::new(),
+        Err(ds) => ds,
+    }
+}
+
+/// The only diagnostic, which has `code` at `line`:`col`.
+#[partial]
+fn only(text: &[u8], code: &[u8; 6], line: u32, col: u32) -> Diagnostic {
+    let mut ds = diags(text);
+    assert!(ds.len() == 1);
+    let d = match ds.pop() {
+        Some(d) => d,
+        None => panic!(),
+    };
+    assert!(d.code == *code && d.line == line && d.col == col);
+    d
+}
+
+/// `d` suggests `fix` and rewrites its line to `line`.
+#[partial]
+fn suggests(d: &Diagnostic, fix: &[u8], line: &[u8]) -> bool {
+    if d.fix.as_bytes() != fix || d.edits.len() != 1 {
+        return false;
+    }
+    match &d.edits[0].change {
+        Change::Replace(s) => s.as_bytes() == line && d.edits[0].line == d.line,
+        _ => false,
+    }
+}
+
+/// `body` after the header line.
+#[partial]
+fn preset(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"mimesis-preset 1\n");
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+#[partial]
+fn parses_the_spec_example() {
+    let p = parsed(DUSK.as_bytes());
+    assert!(p.name.as_slice() == b"dusk gold coastal night");
+    assert!(p.palette.as_slice() == &DEFAULT_PALETTE[..] && p.retro.palette.as_slice() == &DEFAULT_PALETTE[..]);
+    assert!(p.retro.internal_w == 480 && p.retro.internal_h == 270 && p.retro.dither == 96 && p.retro.quantise);
+    assert!(p.letterbox == 0xFF17_0D0B);
+
+    let l = &p.lighting;
+    assert!(l.sun.dir.x == fx(b"-0.35") && l.sun.dir.y == fx(b"0.25") && l.sun.dir.z == fx(b"-0.90"));
+    assert!(l.sun.color == 0xFF36_A5D9 && l.sun_intensity == fx(b"0.55"));
+    assert!(l.ambient.color == 0xFF42_271E && l.ambient_intensity == fx(b"0.65"));
+    let h = &l.headlight;
+    assert!(h.color == 0xFFA0_E3FA && h.range == metres(38) && h.inner_deg == 14 && h.outer_deg == 26);
+    let lamp = &l.lamp;
+    assert!(lamp.color == 0xFF45_8FEE && lamp.range == metres(14) && lamp.inner_deg == 35 && lamp.outer_deg == 60);
+
+    match p.fog {
+        Some(f) => assert!(f.color == 0xFF57_362B && f.start == metres(60) && f.end == metres(220)),
+        None => panic!(),
+    }
+    assert!(p.sky.zenith == 0xFF17_0D0B && p.sky.mid == 0xFF6E_4A3D && p.sky.horizon == 0xFF1F_80B8);
+
+    let c = &p.camera;
+    assert!(c.distance == fx(b"5.2") && c.height == fx(b"1.9") && c.look_ahead == metres(7));
+    assert!(c.fov.bam == Angle::from_deg(metres(62)).bam && c.lag == fx(b"0.12") && c.horizon == fx(b"0.38"));
+
+    // `accent p19` and `warn p31` are the palette's gold and signal red.
+    assert!(p.hud.font.as_slice() == b"m5x7" && p.hud.scale == 2 && p.hud.margin == 8);
+    assert!(p.hud.text == 0xFFE2_EFF4 && p.hud.shadow == 0xFF17_0D0B);
+    assert!(p.hud.accent == 0xFF36_A5D9 && p.hud.warn == 0xFF3B_3BC2);
+
+    let a = &p.assets;
+    assert!(a.tris_vehicle == 600 && a.tris_prop == 150 && a.tris_track_per_100m == 2000 && a.tris_visible == 60000);
+    assert!(a.texture_vehicle == 128 && a.texture_prop == 64 && a.texture_atlas == 256 && a.cutout_only);
+
+    let r = &p.review;
+    assert!(r.gold_share.lo == fx(b"0.03") && r.gold_share.hi == fx(b"0.18"));
+    assert!(r.dark_share.lo == fx(b"0.45") && r.dark_share.hi == fx(b"0.80"));
+    assert!(r.highlight_share.lo == fx(b"0.005") && r.highlight_share.hi == fx(b"0.06"));
+    assert!(r.hud_contrast == fx(b"4.5"));
+    assert!(r.edge_density.lo == fx(b"0.04") && r.edge_density.hi == fx(b"0.22"));
+}
+
+#[test]
+#[partial]
+fn a_bare_preset_keeps_the_defaults() {
+    let p = parsed(b"mimesis-preset 1\r\n# nothing else\r\n");
+    assert!(p.palette.len() == 0 && p.retro.palette.len() == 0 && p.fog.is_none() && p.name.len() == 0);
+    assert!(p.retro.internal_w == 480 && p.lighting.headlight.outer_deg == 30 && p.assets.cutout_only);
+    // A `#` with no hex digit after it starts a comment; inside quotes it is text.
+    let q = parsed(&preset(b"name \"a # b\" # the name\n[palette]\ncolor #ABCDEF #xyz\ncolor p0\n"));
+    assert!(q.name.as_slice() == b"a # b" && q.palette.as_slice() == &[0xFFEF_CDAB, 0xFFEF_CDAB][..]);
+}
+
+#[test]
+#[partial]
+fn sty001_names_the_nearest_key() {
+    let d = only(&preset(b"[lighting]\nsun dir 0 1 0 colr #ffffff\n"), b"STY001", 3, 15);
+    assert!(suggests(&d, b"did you mean `color`?", b"sun dir 0 1 0 color #ffffff"));
+    let d = only(&preset(b"[fog]\ncolour #000000\n"), b"STY001", 3, 1);
+    assert!(suggests(&d, b"did you mean `color`?", b"color #000000"));
+    let d = only(&preset(b"[lightning]\n"), b"STY001", 2, 2);
+    assert!(suggests(&d, b"did you mean `lighting`?", b"[lighting]"));
+    // Lines under an unknown section are skipped, not reported again.
+    only(&preset(b"[lightning]\nsun dir 0 1 0\nlamp range 3\n"), b"STY001", 2, 2);
+}
+
+#[test]
+#[partial]
+fn sty002_for_what_cannot_be_read() {
+    let d = only(b"[sky]\ngradient #000000 #000000 #000000\n", b"STY002", 1, 1);
+    assert!(d.fix.as_bytes() == b"add `mimesis-preset 1` as the first line");
+    only(b"", b"STY002", 1, 1);
+    only(&preset(b"[sky]\ngradient #000000 #12345g #000000\n"), b"STY002", 3, 18);
+    only(&preset(b"[hud]\nmargin 8 9\n"), b"STY002", 3, 10);
+    only(&preset(b"[retro]\ninternal 480\n"), b"STY002", 3, 13);
+    only(&preset(b"[retro\n"), b"STY002", 2, 1);
+    let d = only(&preset(b"[retro]\ndither bayer8 96\n"), b"STY002", 3, 8);
+    assert!(suggests(&d, b"did you mean `bayer4`?", b"dither bayer4 96"));
+}
+
+#[test]
+#[partial]
+fn sty003_for_values_out_of_range() {
+    let mut palette = Vec::new();
+    palette.extend_from_slice(b"[palette]\n");
+    for _ in 0..256 {
+        palette.extend_from_slice(b"color #102030\n");
+    }
+    assert!(parse_preset(&preset(&palette)).is_ok());
+    palette.extend_from_slice(b"color #102030\n");
+    only(&preset(&palette), b"STY003", 259, 1);
+
+    only(&preset(b"[palette]\ncolor #000000\n[hud]\naccent p1\n"), b"STY003", 5, 8);
+    only(&preset(b"[retro]\ndither bayer4 300\n"), b"STY003", 3, 15);
+    only(&preset(b"[assets]\ntexture vehicle 100\n"), b"STY003", 3, 17);
+    only(&preset(b"[review]\ngold_share 0.2 0.1\n"), b"STY003", 3, 12);
+    only(&preset(b"[lighting]\nheadlight inner 40 outer 30\n"), b"STY003", 3, 1);
+    only(&preset(b"[lighting]\nlamp inner 31\n"), b"STY003", 3, 1);
+    only(&preset(b"[fog]\ncolor #000000 start 300\n"), b"STY003", 3, 1);
+    only(&preset(b"[lighting]\nsun dir 0 1.5 0\n"), b"STY003", 3, 11);
+    only(b"mimesis-preset 2\n", b"STY003", 1, 16);
+}
+
+#[test]
+#[partial]
+fn sty004_for_a_key_given_twice() {
+    only(&preset(b"[hud]\nmargin 8\nmargin 9\n"), b"STY004", 4, 1);
+    only(&preset(b"[camera]\nchase fov 60 lag 0.1 fov 70\n"), b"STY004", 3, 22);
+    only(&preset(b"[sky]\n[fog]\n[sky]\ngradient #000000 #000000 #000000\n"), b"STY004", 4, 1);
+}
+
+#[test]
+#[partial]
+fn reports_every_problem() {
+    let ds = diags(&preset(b"[hud]\nmargn 8\n[retro]\ninternal 480 9999\n[assets]\nalpha blend\n"));
+    assert!(ds.len() == 3);
+    assert!(ds[0].code == *b"STY001" && ds[1].code == *b"STY003" && ds[2].code == *b"STY002");
+    assert!(ds[0].line == 3 && ds[1].line == 5 && ds[2].line == 7);
+}

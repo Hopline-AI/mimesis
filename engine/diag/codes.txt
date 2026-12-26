@@ -104,6 +104,9 @@ SNP004 error snapshot from another schema
 SNP005 error snapshot body malformed
 SNP006 error snapshot world too large
 STY001 error unknown preset key
+STY002 error preset syntax error
+STY003 error preset value out of range
+STY004 error preset key or section given twice
 STY010 error golden image differs
 STY011 error renderer driver differs from the golden
 STY020 error pixels outside the palette
