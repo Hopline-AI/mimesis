@@ -1,0 +1,159 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Panning, distance gain, the engine crossfade and pitch, and an rpm sweep mixed to a fixed hash.
+
+use fixed::{Fx, Hasher, Vec3};
+use std::vec::Vec;
+
+use crate::{Buses, EngineSound, Listener, Sound, SoundBank, SoundId, UNITY, VoicePool, mix, pan};
+
+fn fx(n: i32) -> Fx {
+    Fx { raw: n.saturating_mul(65536) }
+}
+
+fn at(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3::new(fx(x), fx(y), fx(z))
+}
+
+fn listener() -> Listener {
+    Listener { pos: at(0, 0, 0), right: at(1, 0, 0) }
+}
+
+#[test]
+#[partial]
+fn a_source_on_the_right_is_louder_on_the_right() {
+    let (l, r) = pan(listener(), at(5, 0, 0));
+    assert!(r > l && l == 0);
+    let (l, r) = pan(listener(), at(-5, 0, 0));
+    assert!(l > r && r == 0);
+    let (l, r) = pan(listener(), at(3, 0, -3));
+    assert!(r > l && l > 0);
+    // Straight ahead, above, and on the listener are centred.
+    let (l, r) = pan(listener(), at(0, 0, -5));
+    assert!(l == r && l > 0);
+    let (l, r) = pan(listener(), at(0, 4, 0));
+    assert!(l == r);
+    // On the listener: about 0.7071 each, at full distance gain, so the power sums to 1.
+    let (l, r) = pan(listener(), at(0, 0, 0));
+    assert!(l == 23169 && r == 23169);
+    // A listener turned to face +X hears +X ahead.
+    let turned = Listener { pos: at(10, 0, 0), right: at(0, 0, 1) };
+    let (l, r) = pan(turned, at(20, 0, 0));
+    assert!(l == r);
+}
+
+#[test]
+#[partial]
+fn gains_fall_with_distance() {
+    // 8 m away the gain halves.
+    let (l, r) = pan(listener(), at(0, 0, -8));
+    assert!(l == 11584 && r == 11584);
+    let directions: [(i32, i32, i32); 5] = [(1, 0, 0), (-1, 0, 0), (0, 0, -1), (1, 0, 1), (-2, 1, 3)];
+    for (x, y, z) in directions {
+        let mut last = (UNITY, UNITY);
+        for k in 1i32..400 {
+            let g = pan(listener(), at(x.saturating_mul(k), y.saturating_mul(k), z.saturating_mul(k)));
+            assert!(g.0 <= last.0 && g.1 <= last.1);
+            last = g;
+        }
+        // Far away almost nothing is left.
+        assert!(last.0 < 700 && last.1 < 700);
+    }
+}
+
+fn mono(rate: u32, frames: Vec<i16>) -> Sound {
+    Sound { rate, channels: 1, frames }
+}
+
+fn engine_bank() -> (SoundBank, SoundId, SoundId) {
+    let mut idle = Vec::new();
+    for k in 0..480usize {
+        idle.push(if (k / 40) % 2 == 0 { 9000 } else { -9000 });
+    }
+    let mut high = Vec::new();
+    for k in 0..441i32 {
+        high.push((k * 140 - 30870) as i16);
+    }
+    let mut bank = SoundBank::new();
+    match (bank.add(mono(48000, idle)), bank.add(mono(44100, high))) {
+        (Some(i), Some(h)) => (bank, i, h),
+        _ => panic!(),
+    }
+}
+
+fn rpm(n: i32) -> Fx {
+    fx(n)
+}
+
+/// The step and the left and right gains of the voice in `slot`.
+#[partial]
+fn voice(pool: &VoicePool, slot: usize) -> (u32, u16, u16) {
+    match pool.voices.get(slot) {
+        Some(Some(v)) => (v.step, v.gain_l, v.gain_r),
+        _ => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn the_crossfade_follows_rpm_and_throttle() {
+    let (bank, idle, high) = engine_bank();
+    let mut pool = VoicePool::new();
+    let mut engine = EngineSound::new(idle, high);
+    let full = (UNITY, UNITY);
+    // At idle only the idle loop sounds, at its pitch.
+    engine.update(&bank, &mut pool, rpm(1000), Fx::ZERO, full);
+    assert!(voice(&pool, 0) == (65536, UNITY, UNITY) && voice(&pool, 1).1 == 0 && pool.live() == 2);
+    // At 8,000 rpm with the throttle open only the high loop sounds, at its pitch for a 44.1 kHz loop.
+    engine.update(&bank, &mut pool, rpm(8000), Fx::ONE, full);
+    assert!(voice(&pool, 0) == (524288, 0, 0) && voice(&pool, 1) == (60211, UNITY, UNITY));
+    // With the throttle shut they are even, at about 0.7071 each.
+    engine.update(&bank, &mut pool, rpm(8000), Fx::ZERO, full);
+    assert!(voice(&pool, 0).1 == 23169 && voice(&pool, 1).1 == 23169);
+    // Past 8,000 the high loop pitches up; the pan gains scale both.
+    engine.update(&bank, &mut pool, rpm(12000), Fx::ONE, (UNITY, 16384));
+    assert!(voice(&pool, 1) == (90316, UNITY, 16384) && pool.live() == 2);
+    // The step is proportional to rpm.
+    engine.update(&bank, &mut pool, rpm(2000), Fx::ZERO, full);
+    assert!(voice(&pool, 0).0 == 131072);
+}
+
+#[test]
+#[partial]
+fn a_stolen_loop_is_started_again() {
+    let (bank, idle, high) = engine_bank();
+    let mut pool = VoicePool::new();
+    let mut engine = EngineSound::new(idle, high);
+    engine.update(&bank, &mut pool, rpm(3000), Fx::HALF, (UNITY, UNITY));
+    pool.voices[1] = None;
+    engine.update(&bank, &mut pool, rpm(3000), Fx::HALF, (UNITY, UNITY));
+    assert!(pool.live() == 2);
+    engine.stop(&mut pool);
+    assert!(pool.live() == 0);
+}
+
+/// rpm from 1,000 to 12,000 over 300 ticks, the throttle opening then closing, and the bike passing the listener
+/// from left to right, each tick mixed to 800 frames. The hash is FNV-1a 64 of every sample, little-endian.
+#[test]
+#[partial]
+fn an_rpm_sweep_mixes_to_a_fixed_hash() {
+    let (bank, idle, high) = engine_bank();
+    let mut pool = VoicePool::new();
+    let mut engine = EngineSound::new(idle, high);
+    let mut h = Hasher::new();
+    let mut out = vec![0i16; 1600];
+    for t in 0i32..300 {
+        let r = Fx { raw: (1000 + 11000 * t / 299) << 16 };
+        let throttle = Fx { raw: if t < 150 { t * 65536 / 150 } else { (300 - t) * 65536 / 150 } };
+        let gains = pan(listener(), Vec3::new(Fx { raw: (t - 150) * 16384 }, Fx::ZERO, fx(-3)));
+        engine.update(&bank, &mut pool, r, throttle, gains);
+        mix(&bank, &mut pool, Buses::full(), &mut out);
+        for s in out.iter() {
+            h.write_bytes(&s.to_le_bytes());
+        }
+    }
+    assert!(h.finish() == SWEEP_HASH);
+}
+
+const SWEEP_HASH: u64 = 0xc10450e1f72c5ba4;
