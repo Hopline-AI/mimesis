@@ -12,6 +12,7 @@ rattle_library(
     visibility = ["//visibility:public"],
     deps = [
         "//engine/components",
+        "//engine/diag",
         "//engine/fixed",
         "//engine/gpu_cmd",
         "//engine/lanes",

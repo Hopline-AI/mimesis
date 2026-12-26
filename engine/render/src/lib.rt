@@ -2,23 +2,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The renderer (specs/0007-render-audio.md), where floats begin: the world turned into one gpu_cmd buffer a frame.
-//! So far the camera, the fixed-point `Camera` component as a view-projection matrix, the retro pipeline's
-//! parameters, and screenshots. As in engine/lanes, no plain `f32` operator appears: every float is a lane, and lane
-//! operators carry no NaN goals.
+//! So far the camera, the fixed-point `Camera` component as a view-projection matrix and its inverse, the lights, fog
+//! and sky as the frame's uniforms, the retro pipeline's parameters, and screenshots. As in engine/lanes, no plain
+//! `f32` operator appears: every float is a lane, and lane operators carry no NaN goals.
 
 #![targets("x86_64-linux")]
 #![total]
 
 mod camera;
+mod lights;
 mod retro;
 mod screenshot;
 
-pub use camera::{cot_half_fovy, view_proj};
+pub use camera::{cot_half_fovy, inverse_view_proj, view_proj};
+pub use lights::{Lights, SPOTS, WorldSpot, frame_uniforms, nearest_spots, singletons};
 pub use retro::{Retro, RetroParams, DEFAULT_PALETTE};
 pub use screenshot::{HudBox, Image, MAX_SIDE, Screenshots, Sidecar, sidecar_json, to_image};
 
 #[cfg(test)]
 mod camera_tests;
+#[cfg(test)]
+mod lights_tests;
 #[cfg(test)]
 mod retro_tests;
 #[cfg(test)]
