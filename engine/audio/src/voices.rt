@@ -1,0 +1,207 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The voice pool (specs/0007-render-audio.md, "Audio"): up to 32 sounds playing at once, each with a Q32.32
+//! position, a Q16.16 step, Q1.15 gains and a bus. `play` takes the first free voice, or steals the one with the
+//! lowest priority and, among those, the one that started first.
+
+use crate::Sound;
+use std::vec::Vec;
+
+pub const VOICE_CAP: usize = 32;
+/// 1.0 in Q1.15: the largest gain and bus volume.
+pub const UNITY: u16 = 32768;
+
+/// A sound in a `SoundBank`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SoundId {
+    pub index: u16,
+}
+
+/// The decoded sounds that voices play.
+#[derive(Drop)]
+pub struct SoundBank {
+    sounds: Vec<Sound>,
+}
+
+impl SoundBank {
+    pub fn new() -> SoundBank {
+        SoundBank { sounds: Vec::new() }
+    }
+
+    /// Adds `sound`; `None` once 65,536 are held.
+    pub fn add(&mut self, sound: Sound) -> Option<SoundId> {
+        let index = self.sounds.len();
+        if index > 65535 {
+            return None;
+        }
+        self.sounds.push(sound);
+        Some(SoundId { index: index as u16 })
+    }
+
+    pub fn get(&self, id: SoundId) -> Option<&Sound> {
+        self.sounds.get(id.index as usize)
+    }
+}
+
+/// Which bus volume scales a voice, besides the master volume.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bus {
+    Sfx,
+    Engine,
+}
+
+/// How a voice plays: its step (frames of the sound per output frame, Q16.16, so 65,536 plays a 48 kHz sound at
+/// its pitch), its gains (Q1.15, above `UNITY` taken as `UNITY`), and the rest.
+#[derive(Clone, Copy)]
+pub struct Params {
+    pub step: u32,
+    pub gain_l: u16,
+    pub gain_r: u16,
+    pub looping: bool,
+    pub priority: u8,
+    pub bus: Bus,
+}
+
+#[derive(Clone, Copy)]
+pub struct Voice {
+    pub sound: SoundId,
+    /// Frames into the sound, Q32.32.
+    pub pos: u64,
+    /// Q16.16.
+    pub step: u32,
+    /// Q1.15, at most `UNITY`.
+    pub gain_l: u16,
+    pub gain_r: u16,
+    pub looping: bool,
+    pub priority: u8,
+    pub generation: u16,
+    pub bus: Bus,
+    /// The pool's play count when it started: the smallest is the oldest.
+    pub started: u64,
+}
+
+/// A voice as `play` gave it out: stale once the voice is freed or stolen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VoiceId {
+    pub index: u8,
+    pub generation: u16,
+}
+
+#[derive(Drop)]
+pub struct VoicePool {
+    pub(crate) voices: [Option<Voice>; VOICE_CAP],
+    generations: [u16; VOICE_CAP],
+    plays: u64,
+}
+
+/// The step that plays a sound of `rate` frames a second at its pitch: `rate / 48,000` in Q16.16.
+pub fn step_for(rate: u32) -> u32 {
+    (rate as u64 * 65536 / 48000).min(4294967295) as u32
+}
+
+impl VoicePool {
+    pub fn new() -> VoicePool {
+        VoicePool { voices: [None; VOICE_CAP], generations: [0; VOICE_CAP], plays: 0 }
+    }
+
+    /// The slot `play` uses: the first free one, else the lowest priority, then the oldest, then the first.
+    fn slot(&self) -> usize
+        ensures { result < 32 }
+    {
+        let mut pick = 0usize;
+        let mut best_priority = 255u8;
+        let mut best_started = u64::MAX;
+        let mut found = false;
+        for i in 0..VOICE_CAP {
+            match self.voices[i] {
+                None => return i,
+                Some(v) => {
+                    let older = v.priority == best_priority && v.started < best_started;
+                    if !found || v.priority < best_priority || older {
+                        pick = i;
+                        best_priority = v.priority;
+                        best_started = v.started;
+                        found = true;
+                    }
+                }
+            }
+        }
+        pick
+    }
+
+    /// Starts `sound` with `p`, stealing a voice when all 32 play.
+    pub fn play(&mut self, sound: SoundId, p: Params) -> VoiceId {
+        let i = self.slot();
+        let generation = self.generations[i].wrapping_add(1);
+        self.generations[i] = generation;
+        self.plays = self.plays.wrapping_add(1);
+        self.voices[i] = Some(Voice {
+            sound,
+            pos: 0,
+            step: p.step,
+            gain_l: p.gain_l.min(UNITY),
+            gain_r: p.gain_r.min(UNITY),
+            looping: p.looping,
+            priority: p.priority,
+            generation,
+            bus: p.bus,
+            started: self.plays,
+        });
+        VoiceId { index: i as u8, generation }
+    }
+
+    /// The live voice `id` names, if it still plays.
+    pub fn get(&self, id: VoiceId) -> Option<Voice> {
+        let Some(slot) = self.voices.get(id.index as usize) else {
+            return None;
+        };
+        let Some(v) = *slot else {
+            return None;
+        };
+        if v.generation == id.generation { Some(v) } else { None }
+    }
+
+    /// Whether `id` still plays.
+    pub fn is_playing(&self, id: VoiceId) -> bool {
+        self.get(id).is_some()
+    }
+
+    /// Stops `id`; false if it had already stopped.
+    pub fn stop(&mut self, id: VoiceId) -> bool {
+        if !self.is_playing(id) {
+            return false;
+        }
+        let i = id.index as usize;
+        if i < VOICE_CAP {
+            self.voices[i] = None;
+        }
+        true
+    }
+
+    /// Changes the step and gains of `id`, as an engine sound does each tick; false if it has stopped.
+    pub fn set(&mut self, id: VoiceId, step: u32, gain_l: u16, gain_r: u16) -> bool {
+        let Some(mut v) = self.get(id) else {
+            return false;
+        };
+        v.step = step;
+        v.gain_l = gain_l.min(UNITY);
+        v.gain_r = gain_r.min(UNITY);
+        let i = id.index as usize;
+        if i < VOICE_CAP {
+            self.voices[i] = Some(v);
+        }
+        true
+    }
+
+    /// How many voices play.
+    pub fn live(&self) -> usize {
+        let mut n = 0usize;
+        for v in &self.voices {
+            if v.is_some() {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+}

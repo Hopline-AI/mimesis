@@ -1,0 +1,127 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The mixer (specs/0007-render-audio.md, "Audio"): the voices summed into 48 kHz stereo `i16`. Each voice's
+//! nearest sample is scaled by its Q1.15 gain and shifted down by 15 before it is added, so a voice adds at most
+//! 32,768 and 32 of them stay far inside an `i32`. The sums of each bus are scaled by its volume, then by the master
+//! volume, and clamped. The output is a function of the bank, the voices and the volumes only.
+
+use crate::voices::{Bus, SoundBank, UNITY, VOICE_CAP, Voice, VoicePool};
+
+/// The three volumes, Q1.15 from 0 to `UNITY`, set from the game's settings and never part of the simulation.
+#[derive(Clone, Copy)]
+pub struct Buses {
+    pub master: u16,
+    pub sfx: u16,
+    pub engine: u16,
+}
+
+/// A settings step from 0 to 10 as a Q1.15 volume; above 10 counts as 10.
+fn volume(step: u8) -> u16 {
+    (step.min(10) as u32 * 32768 / 10) as u16
+}
+
+impl Buses {
+    /// Every volume at `UNITY`.
+    pub fn full() -> Buses {
+        Buses { master: UNITY, sfx: UNITY, engine: UNITY }
+    }
+
+    /// From the settings menu's steps, 0 (silent) to 10 (full).
+    pub fn from_steps(master: u8, sfx: u8, engine: u8) -> Buses {
+        Buses { master: volume(master), sfx: volume(sfx), engine: volume(engine) }
+    }
+}
+
+/// `sample · gain`, with the gain taken as at most `UNITY`, shifted right by 15: at most 32,768 in size.
+fn scaled(sample: i16, gain: u16) -> i32
+    ensures { (pos 0 -ℤ pos 32768 ≤ℤ result) × (result ≤ℤ pos 32768) }
+{
+    (sample as i32 * gain.min(UNITY) as i32) >> 15
+}
+
+/// `sum · volume >> 15` for a bus or the master volume. `sum` is at most 2^21 in size and `volume` at most
+/// 2^15, so the product needs 37 bits: an `i64` holds it, and the saturation never happens.
+fn attenuated(sum: i64, volume: u16) -> i64 {
+    sum.saturating_mul(volume.min(UNITY) as i64) >> 15
+}
+
+/// `x` clamped to an `i16`.
+fn clamp16(x: i64) -> i16 {
+    if x > 32767 {
+        32767
+    } else if x < -32768 {
+        -32768
+    } else {
+        x as i16
+    }
+}
+
+/// What voice `v` adds to this frame, left then right, and the voice after it, or `None` once it has finished: a
+/// one-shot past its last frame, a voice whose sound has no frames, or one whose sound is not in `bank`.
+fn voice_frame(bank: &SoundBank, v: Voice) -> Option<(i32, i32, Voice)>
+    ensures {
+        (x : _) → result ≡ Some x → (pos 0 -ℤ pos 32768 ≤ℤ x.0) × (x.0 ≤ℤ pos 32768)
+            × (pos 0 -ℤ pos 32768 ≤ℤ x.1) × (x.1 ≤ℤ pos 32768)
+    }
+{
+    let sound = bank.get(v.sound)?;
+    let stereo = sound.channels == 2;
+    let frames = if stereo { sound.frames.len() / 2 } else { sound.frames.len() };
+    if frames == 0 {
+        return None;
+    }
+    let mut v = v;
+    let mut at = (v.pos >> 32) as usize;
+    if at >= frames {
+        if !v.looping {
+            return None;
+        }
+        at %= frames;
+        v.pos = ((at as u64) << 32) | (v.pos & 0xFFFF_FFFF);
+    }
+    let (l, r) = if stereo {
+        (sound.frames[2 * at], sound.frames[2 * at + 1])
+    } else {
+        (sound.frames[at], sound.frames[at])
+    };
+    let left = scaled(l, v.gain_l);
+    let right = scaled(r, v.gain_r);
+    // Q16.16 to Q32.32.
+    v.pos = v.pos.saturating_add((v.step as u64) << 16);
+    Some((left, right, v))
+}
+
+/// Fills `out` with `out.len() / 2` stereo frames, left then right, advancing every voice by one step a frame and
+/// freeing those that finish. A last odd sample is left as it was.
+pub fn mix(bank: &SoundBank, pool: &mut VoicePool, buses: Buses, out: &mut [i16]) {
+    let frames = out.len() / 2;
+    for f in 0..frames {
+        let mut sfx_l = 0i32;
+        let mut sfx_r = 0i32;
+        let mut engine_l = 0i32;
+        let mut engine_r = 0i32;
+        for i in 0..VOICE_CAP {
+            let Some(v) = pool.voices[i] else {
+                continue;
+            };
+            match voice_frame(bank, v) {
+                None => pool.voices[i] = None,
+                Some((l, r, next)) => {
+                    pool.voices[i] = Some(next);
+                    if next.bus == Bus::Engine {
+                        engine_l += l;
+                        engine_r += r;
+                    } else {
+                        sfx_l += l;
+                        sfx_r += r;
+                    }
+                }
+            }
+        }
+        let left = attenuated(sfx_l as i64, buses.sfx).saturating_add(attenuated(engine_l as i64, buses.engine));
+        let right = attenuated(sfx_r as i64, buses.sfx).saturating_add(attenuated(engine_r as i64, buses.engine));
+        out[2 * f] = clamp16(attenuated(left, buses.master));
+        out[2 * f + 1] = clamp16(attenuated(right, buses.master));
+    }
+}
