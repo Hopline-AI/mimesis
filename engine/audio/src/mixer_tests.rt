@@ -1,0 +1,236 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The voice pool and the mixer: freeing, stealing, the buses, looping, and a fixed script of voices mixed for 600
+//! ticks of 800 frames to a fixed hash.
+
+use fixed::Hasher;
+use std::vec::Vec;
+
+use crate::{Bus, Buses, Params, Sound, SoundBank, SoundId, UNITY, VoiceId, VoicePool, mix, step_for};
+
+fn bank_of(sounds: Vec<Sound>) -> (SoundBank, Vec<SoundId>) {
+    let mut bank = SoundBank::new();
+    let mut ids = Vec::new();
+    for s in sounds {
+        match bank.add(s) {
+            Some(id) => ids.push(id),
+            None => panic!(),
+        }
+    }
+    (bank, ids)
+}
+
+fn mono(frames: Vec<i16>) -> Sound {
+    Sound { rate: 48000, channels: 1, frames }
+}
+
+fn constant(value: i16, n: usize) -> Sound {
+    let mut frames = Vec::new();
+    for _ in 0..n {
+        frames.push(value);
+    }
+    mono(frames)
+}
+
+fn params(priority: u8, bus: Bus) -> Params {
+    Params { step: 65536, gain_l: UNITY, gain_r: UNITY, looping: false, priority, bus }
+}
+
+#[partial]
+fn id(ids: &[SoundId], k: usize) -> SoundId {
+    match ids.get(k) {
+        Some(i) => *i,
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn a_finished_one_shot_is_freed() {
+    let (bank, ids) = bank_of(vec![constant(1000, 10)]);
+    let mut pool = VoicePool::new();
+    let v = pool.play(id(&ids, 0), params(0, Bus::Sfx));
+    let mut out = vec![0i16; 40];
+    mix(&bank, &mut pool, Buses::full(), &mut out);
+    // Ten frames of sound, then silence, and the voice is gone.
+    assert!(at(&out, 0) == 1000 && at(&out, 1) == 1000 && at(&out, 18) == 1000 && at(&out, 19) == 1000);
+    assert!(at(&out, 20) == 0 && at(&out, 39) == 0);
+    assert!(!pool.is_playing(v) && pool.live() == 0);
+}
+
+#[partial]
+fn voice(given: &[VoiceId], k: usize) -> VoiceId {
+    match given.get(k) {
+        Some(v) => *v,
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn the_33rd_play_steals_the_lowest_priority_oldest_voice() {
+    let (_bank, ids) = bank_of(vec![constant(1, 100)]);
+    let s = id(&ids, 0);
+    let mut pool = VoicePool::new();
+    let mut given: Vec<VoiceId> = Vec::new();
+    for k in 0..32 {
+        // Voices 7 and 12 have the lowest priority; 7 started first.
+        let priority = if k == 7 || k == 12 { 1 } else { 5 };
+        given.push(pool.play(s, params(priority, Bus::Sfx)));
+    }
+    assert!(pool.live() == 32);
+    let stolen = pool.play(s, params(9, Bus::Sfx));
+    assert!(stolen.index == 7 && stolen.generation == 2);
+    let (seventh, twelfth, twentieth) = (voice(&given, 7), voice(&given, 12), voice(&given, 20));
+    assert!(!pool.is_playing(seventh) && pool.is_playing(twelfth) && pool.is_playing(stolen));
+    // Next the other priority-1 voice goes, then the oldest of the rest.
+    assert!(pool.play(s, params(9, Bus::Sfx)).index == 12);
+    assert!(pool.play(s, params(9, Bus::Sfx)).index == 0);
+    // A stopped voice's slot is free again, before any stealing.
+    assert!(pool.stop(twentieth) && !pool.stop(twentieth));
+    assert!(pool.play(s, params(0, Bus::Sfx)).index == 20);
+}
+
+/// Sample `k` of `out`.
+#[partial]
+fn at(out: &[i16], k: usize) -> i16 {
+    match out.get(k) {
+        Some(s) => *s,
+        None => panic!(),
+    }
+}
+
+/// The first frame of an sfx voice at 8,000 and an engine voice at -4,000 under `buses`.
+#[partial]
+fn bus_frame(bank: &SoundBank, ids: &[SoundId], buses: Buses) -> (i16, i16) {
+    let mut pool = VoicePool::new();
+    pool.play(id(ids, 0), params(0, Bus::Sfx));
+    pool.play(id(ids, 1), params(0, Bus::Engine));
+    let mut out = vec![0i16; 2];
+    mix(bank, &mut pool, buses, &mut out);
+    (at(&out, 0), at(&out, 1))
+}
+
+#[test]
+#[partial]
+fn the_buses_scale_their_voices() {
+    let (bank, ids) = bank_of(vec![constant(8000, 100), constant(-4000, 100)]);
+    assert!(bus_frame(&bank, &ids, Buses::full()) == (4000, 4000));
+    // Sfx at 0 leaves the engine voice; master at 0 silences both.
+    assert!(bus_frame(&bank, &ids, Buses::from_steps(10, 0, 10)) == (-4000, -4000));
+    assert!(bus_frame(&bank, &ids, Buses::from_steps(0, 10, 10)) == (0, 0));
+    // Engine at 5 of 10 halves it.
+    assert!(bus_frame(&bank, &ids, Buses::from_steps(10, 10, 5)) == (6000, 6000));
+}
+
+#[test]
+#[partial]
+fn gains_pan_and_the_sum_clamps() {
+    let (bank, ids) = bank_of(vec![constant(32767, 4), constant(-32768, 4)]);
+    let mut pool = VoicePool::new();
+    let half = Params { step: 65536, gain_l: UNITY, gain_r: 16384, looping: false, priority: 0, bus: Bus::Sfx };
+    pool.play(id(&ids, 0), half);
+    let mut out = vec![0i16; 2];
+    mix(&bank, &mut pool, Buses::full(), &mut out);
+    assert!(at(&out, 0) == 32767 && at(&out, 1) == 16383);
+    // Two full-scale voices clamp instead of wrapping.
+    let mut pool = VoicePool::new();
+    pool.play(id(&ids, 0), params(0, Bus::Sfx));
+    pool.play(id(&ids, 0), params(0, Bus::Engine));
+    pool.play(id(&ids, 1), params(0, Bus::Sfx));
+    pool.play(id(&ids, 1), params(0, Bus::Sfx));
+    pool.play(id(&ids, 1), params(0, Bus::Engine));
+    mix(&bank, &mut pool, Buses::full(), &mut out);
+    assert!(at(&out, 0) == -32768 && at(&out, 1) == -32768);
+}
+
+#[test]
+#[partial]
+fn looping_stereo_and_steps() {
+    // A stereo sound of 3 frames, looping at half speed: each frame is read twice, then it starts again.
+    let stereo = Sound { rate: 24000, channels: 2, frames: vec![100, -100, 200, -200, 300, -300] };
+    let (bank, ids) = bank_of(vec![stereo]);
+    let mut pool = VoicePool::new();
+    let p = Params { step: step_for(24000), gain_l: UNITY, gain_r: UNITY, looping: true, priority: 0, bus: Bus::Sfx };
+    let v = pool.play(id(&ids, 0), p);
+    let mut out = vec![0i16; 16];
+    mix(&bank, &mut pool, Buses::full(), &mut out);
+    assert!(out == vec![100, -100, 100, -100, 200, -200, 200, -200, 300, -300, 300, -300, 100, -100, 100, -100]);
+    assert!(pool.is_playing(v));
+    // set changes a live voice; a stopped one refuses.
+    assert!(pool.set(v, 65536, UNITY, 0));
+    assert!(pool.stop(v) && !pool.set(v, 65536, UNITY, 0));
+    assert!(step_for(48000) == 65536 && step_for(44100) == 60211 && step_for(0) == 0);
+}
+
+/// Noise: xorshift32 from `seed`, each sample in -16,384..16,383.
+fn noise(seed: u32, n: usize) -> Sound {
+    let mut x = seed;
+    let mut frames = Vec::new();
+    for _ in 0..n {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        frames.push(((x >> 17) as i32 - 16384) as i16);
+    }
+    mono(frames)
+}
+
+/// The script's sounds: a mono square wave, a stereo saw at 24 kHz, and noise.
+fn script_bank() -> (SoundBank, Vec<SoundId>) {
+    let mut square = Vec::new();
+    for k in 0..1000usize {
+        square.push(if (k / 50) % 2 == 0 { 12000 } else { -12000 });
+    }
+    let mut saw = Vec::new();
+    for k in 0..400i32 {
+        saw.push((k * 160 - 32000) as i16);
+        saw.push((32000 - k * 160) as i16);
+    }
+    bank_of(vec![mono(square), Sound { rate: 24000, channels: 2, frames: saw }, noise(7, 300)])
+}
+
+/// The fixed script: one-shots every 40 and 25 ticks, a looping engine voice from tick 10 that changes pitch and
+/// gains each tick and stops at 400, and the volumes turned down from tick 300. The hash is FNV-1a 64 of every
+/// sample, little-endian.
+#[test]
+#[partial]
+fn a_fixed_script_mixes_to_a_fixed_hash() {
+    let (bank, ids) = script_bank();
+    let mut pool = VoicePool::new();
+    let mut engine: Option<VoiceId> = None;
+    let mut h = Hasher::new();
+    let mut out = vec![0i16; 1600];
+    for t in 0u32..600 {
+        if t % 40 == 0 {
+            let step = 65536 + (t % 7) * 4096;
+            let p = Params { step, gain_l: 20000, gain_r: 12000, looping: false, priority: 2, bus: Bus::Sfx };
+            pool.play(id(&ids, 0), p);
+        }
+        if t == 10 {
+            let p = Params { step: 32768, gain_l: 30000, gain_r: 30000, looping: true, priority: 9, bus: Bus::Engine };
+            engine = Some(pool.play(id(&ids, 1), p));
+        }
+        if let Some(e) = engine {
+            if t < 400 {
+                assert!(pool.set(e, 32768 + t * 40, (30000 - t * 20) as u16, (20000 + t * 10) as u16));
+            } else if t == 400 {
+                assert!(pool.stop(e));
+            }
+        }
+        if t % 25 == 5 {
+            let priority = (t % 3) as u8;
+            let p = Params { step: 98304, gain_l: UNITY, gain_r: UNITY, looping: false, priority, bus: Bus::Sfx };
+            pool.play(id(&ids, 2), p);
+        }
+        let buses = if t < 300 { Buses::full() } else { Buses::from_steps(8, 5, 10) };
+        mix(&bank, &mut pool, buses, &mut out);
+        for s in out.iter() {
+            h.write_bytes(&s.to_le_bytes());
+        }
+    }
+    assert!(h.finish() == SCRIPT_HASH);
+}
+
+const SCRIPT_HASH: u64 = 0xbfe078790e1e22aa;

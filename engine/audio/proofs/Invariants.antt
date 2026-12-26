@@ -7,7 +7,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ◌^◌, ◌*◌, ◌-◌
-from Rattle.audio.crate.given use wav-find-given, wav-samples_of-given
+from Rattle.audio.crate.given use
+    mixer-mix-given, voices-impl-VoicePool-slot-given, wav-find-given, wav-samples_of-given
+from RattleIntegers.Integer use pos, ◌-ℤ◌, ◌≤ℤ◌
+from RattleGenerated.Prelude use ⊤
 use Rattle.audio.specs.Wav as wav
 from std.List use ◌++◌
 from std.Path use ◌≡◌
@@ -28,4 +31,20 @@ wav-samples_of = record {
       × (now.at + 8 * now.left ≤ now.args.at + 8 * now.args.count)
       × (now.step ≡ now.args.it.channels * now.args.it.width)
       × (now.step ≤ 8);
+}
+
+-- After voice i, each sum is at most 32,768 · i in size: no voice adds more than 32,768.
+abbrev pub mixer-mix {𝓁} : mixer-mix-given {𝓁, _}
+mixer-mix = record {
+  loop-f = λ now. ⊤;
+  loop-i = λ now.
+      (pos 0 -ℤ pos (32768 * now.i) ≤ℤ now.sfx_l) × (now.sfx_l ≤ℤ pos (32768 * now.i))
+      × (pos 0 -ℤ pos (32768 * now.i) ≤ℤ now.sfx_r) × (now.sfx_r ≤ℤ pos (32768 * now.i))
+      × (pos 0 -ℤ pos (32768 * now.i) ≤ℤ now.engine_l) × (now.engine_l ≤ℤ pos (32768 * now.i))
+      × (pos 0 -ℤ pos (32768 * now.i) ≤ℤ now.engine_r) × (now.engine_r ≤ℤ pos (32768 * now.i));
+}
+
+abbrev pub voices-impl-VoicePool-slot {𝓁} : voices-impl-VoicePool-slot-given {𝓁, _}
+voices-impl-VoicePool-slot = record {
+  loop-i = λ now. now.pick < 32;
 }
