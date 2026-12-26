@@ -410,32 +410,53 @@ fn field_now(w: &World, c: &Cond) -> Option<Json> {
     Some(element(v, c.index)?.clone())
 }
 
-/// The digits of a JSON number with no exponent: whether it is negative, and its whole and fractional digits with
-/// no leading or trailing zeros, so that equal numbers have equal parts.
-fn parts(s: &[u8]) -> (bool, Vec<u8>, Vec<u8>) {
-    let neg = !s.is_empty() && s[0] == b'-';
-    let mut i: usize = if neg { 1 } else { 0 };
-    while i < s.len() && s[i] == b'0' {
-        i += 1;
-    }
-    let mut whole = Vec::new();
-    while i < s.len() && s[i] != b'.' {
-        whole.push(s[i]);
-        i += 1;
-    }
-    let mut frac = Vec::new();
-    if i < s.len() {
-        i += 1;
-    }
+/// A JSON number as its sign, significant digits and exponent: the value is ±0.d₁d₂… × 10^exp, with no leading or
+/// trailing zero digit, so that equal numbers have equal parts. Zero has no digits and is not negative.
+fn parts(s: &[u8]) -> (bool, Vec<u8>, i64) {
+    let (mut neg, mut point) = (false, false);
+    let mut digits = Vec::new();
+    let mut exp: i64 = 0;
+    let mut i: usize = 0;
     while i < s.len() {
-        frac.push(s[i]);
+        let c = s[i];
+        if c == b'e' || c == b'E' {
+            break;
+        }
+        if c == b'-' {
+            neg = true;
+        } else if c == b'.' {
+            point = true;
+        } else if digits.is_empty() && c == b'0' {
+            // A leading zero after the point moves the value one place down.
+            if point {
+                exp = exp.saturating_sub(1);
+            }
+        } else {
+            digits.push(c);
+            if !point {
+                exp = exp.saturating_add(1);
+            }
+        }
         i += 1;
     }
-    while !frac.is_empty() && frac[frac.len() - 1] == b'0' {
-        frac.pop();
+    let (mut e, mut e_neg): (i64, bool) = (0, false);
+    while i < s.len() {
+        let c = s[i];
+        if c == b'-' {
+            e_neg = true;
+        } else if c >= b'0' && c <= b'9' {
+            e = e.saturating_mul(10).saturating_add((c - b'0') as i64);
+        }
+        i += 1;
     }
-    let zero = whole.is_empty() && frac.is_empty();
-    (neg && !zero, whole, frac)
+    exp = if e_neg { exp.saturating_sub(e) } else { exp.saturating_add(e) };
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        return (false, digits, 0);
+    }
+    (neg, digits, exp)
 }
 
 /// -1, 0 or 1 as the bytes of `a` come before, equal or come after `b`'s, a prefix first.
@@ -456,21 +477,24 @@ fn lex(a: &[u8], b: &[u8]) -> i8 {
     }
 }
 
-/// -1, 0 or 1 as the JSON number `a` is below, equal to or above `b`, neither with an exponent.
-fn compare(a: &[u8], b: &[u8]) -> i8 {
-    let (na, wa, fa) = parts(a);
-    let (nb, wb, fb) = parts(b);
-    if na != nb {
-        return if na { -1 } else { 1 };
+/// -1, 0 or 1 as the JSON number `a` is below, equal to or above `b`.
+pub(crate) fn compare(a: &[u8], b: &[u8]) -> i8 {
+    let (na, da, ea) = parts(a);
+    let (nb, db, eb) = parts(b);
+    let sa: i8 = if da.is_empty() { 0 } else if na { -1 } else { 1 };
+    let sb: i8 = if db.is_empty() { 0 } else if nb { -1 } else { 1 };
+    if sa != sb {
+        return if sa < sb { -1 } else { 1 };
     }
-    let size = if wa.len() != wb.len() {
-        if wa.len() < wb.len() { -1 } else { 1 }
+    let size = if ea != eb {
+        if ea < eb { -1 } else { 1 }
     } else {
-        let w = lex(&wa, &wb);
-        if w != 0 { w } else { lex(&fa, &fb) }
+        lex(&da, &db)
     };
-    if !na {
+    if sa > 0 {
         size
+    } else if sa == 0 {
+        0
     } else if size < 0 {
         1
     } else if size > 0 {

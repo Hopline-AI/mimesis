@@ -31,7 +31,7 @@ pub struct Tool {
 }
 
 /// Every tool, in the order `tools/list` gives them: 0010's.
-pub const TOOLS: [Tool; 13] = [
+pub const TOOLS: [Tool; 14] = [
     tools_scene::SCENE_CREATE,
     tools_scene::SCENE_LOAD,
     tools_scene::SCENE_SAVE,
@@ -45,6 +45,7 @@ pub const TOOLS: [Tool; 13] = [
     tools_sim::REPLAY_PLAY,
     tools_sim::REPLAY_HASH,
     tools_meta::DIAGNOSTICS_LIST,
+    tools_meta::BUDGET_REPORT,
 ];
 
 /// The tools that change the world other than by ticks, or replace it, which a recording replay can't hold.
@@ -306,6 +307,8 @@ impl Server {
                     Err(ds)
                 }
             }
+        } else if name == tools_meta::BUDGET_REPORT.name {
+            tools_meta::budget_report(files, args)
         } else if name == tools_scene::SCENE_CREATE.name {
             tools_scene::scene_create(p, args)
         } else if name == tools_scene::SCENE_LOAD.name {

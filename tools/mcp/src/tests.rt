@@ -316,3 +316,129 @@ fn diagnostics_list_pages_over_1500_diagnostics() {
     let page = obj(&r, "structuredContent");
     assert!(list(page, "diagnostics").len() == 1 && number(page, "next_seq") == 1501);
 }
+
+/// 0012's example budgets, its comments kept, with one budget made required.
+const BUDGETS: &str = "schema = \"mimesis-budgets/1\"\n\
+[[budget]]\nid = \"binary.racer_bytes\"            # joined binary\nmax = 2000000\nenforce = \"gate\"\n\
+[[budget]]\nid = \"unverified.native_lines\"\nmax = 3000\nenforce = \"gate\"\n\
+[[budget]]\nid = \"sim.step_allocations\"\nmax = 0\nenforce = \"gate\"\nrequired = true\n\
+[[budget]]\nid = \"startup.engine_ms\"\nmax = 50\nenforce = \"bench\"\n\
+[[budget]]\nid = \"startup.gpu_init_ms\"           # reported, not budgeted\nenforce = \"report\"\n\
+[[budget]]\nid = \"memory.engine_heap_peak_kb\"\nmax = 32768\nenforce = \"gate\"\n\
+[[budget]]\nid = \"memory.process_rss_kb\"\nenforce = \"report\"\n\
+[[budget]]\nid = \"sim.tick_10k_entities_us\"\nmax = 1000\nenforce = \"bench\"\n\
+[[budget]]\nid = \"build.incremental_s\"\nmax = 2.0\nenforce = \"bench\"\n";
+
+/// budget_report's structured content and whether it failed, given the two files it reads and its arguments.
+fn report(budgets: Option<&str>, measured: Option<&str>, args: &str) -> (Json, bool) {
+    let mut s = initialized("2025-11-25");
+    let mut files = scene::FileMap::new();
+    if let Some(b) = budgets {
+        files.insert("bench/budgets.toml".as_bytes(), b.as_bytes());
+    }
+    if let Some(m) = measured {
+        files.insert("bench/out/measured.json".as_bytes(), m.as_bytes());
+    }
+    let line = request(7, "tools/call", &format!("{{\"name\":\"budget_report\",\"arguments\":{args}}}"));
+    let Some(bytes) = s.answer(line.as_bytes(), &files, &mut Idle {}).line else {
+        panic!("a call is answered");
+    };
+    let Some(a) = json::read(&bytes) else {
+        panic!("an answer is JSON");
+    };
+    let r = obj(&a, "result");
+    (obj(r, "structuredContent").clone(), flag(r, "isError"))
+}
+
+/// Each metric as `name value budget unit ok`, with `-` for null, a line each.
+fn rows(c: &Json) -> String {
+    let mut out = String::new();
+    for m in list(c, "metrics") {
+        let show = |name: &str| match m.get(name) {
+            Some(Json::Null) | None => String::from("-"),
+            Some(v) => String::from_utf8_lossy(&json::write(v)).into_owned(),
+        };
+        out.push_str(&format!("{} {} {} {} {}\n", text(m, "name"), show("value"), show("budget"), text(m, "unit"), flag(m, "ok")));
+    }
+    out
+}
+
+/// The one diagnostic of a failed call: its code, file and line.
+fn refusal(c: &Json) -> (String, String, u64) {
+    let d = list(c, "diagnostics");
+    assert!(d.len() == 1);
+    (String::from(text(&d[0], "code")), String::from(text(&d[0], "file")), number(&d[0], "line"))
+}
+
+#[test]
+fn budget_report_gives_a_metric_per_budget() {
+    let measured = "{\"schema\":\"mimesis-measured/1\",\"values\":{\"binary.racer_bytes\":2000001,\
+                    \"unverified.native_lines\":107,\"sim.step_allocations\":0,\"startup.gpu_init_ms\":12.5,\
+                    \"memory.engine_heap_peak_kb\":3.2768e4,\"sim.tick_10k_entities_us\":1000.5,\
+                    \"build.incremental_s\":2,\"other.unbudgeted\":1}}";
+    let (c, failed) = report(Some(BUDGETS), Some(measured), "{}");
+    assert!(!failed);
+    let want = "binary.racer_bytes 2000001 2000000 bytes false\n\
+                unverified.native_lines 107 3000 lines true\n\
+                sim.step_allocations 0 0 allocations true\n\
+                startup.engine_ms - 50 ms true\n\
+                startup.gpu_init_ms 12.5 - ms true\n\
+                memory.engine_heap_peak_kb 3.2768e4 32768 kb true\n\
+                memory.process_rss_kb - - kb true\n\
+                sim.tick_10k_entities_us 1000.5 1000 us false\n\
+                build.incremental_s 2 2.0 s true\n";
+    assert!(rows(&c) == want);
+    // A suite keeps only the budgets named <suite>.<anything>.
+    let (c, _) = report(Some(BUDGETS), Some(measured), "{\"suite\":\"sim\"}");
+    assert!(rows(&c) == "sim.step_allocations 0 0 allocations true\nsim.tick_10k_entities_us 1000.5 1000 us false\n");
+    for other in ["si", "xim"] {
+        let (c, _) = report(Some(BUDGETS), Some(measured), &format!("{{\"suite\":\"{other}\"}}"));
+        assert!(rows(&c).is_empty());
+    }
+}
+
+#[test]
+fn budget_report_without_measurements_fails_only_the_required_budgets() {
+    let (c, failed) = report(Some(BUDGETS), None, "{\"suite\":\"sim\"}");
+    assert!(!failed);
+    assert!(rows(&c) == "sim.step_allocations - 0 allocations false\nsim.tick_10k_entities_us - 1000 us true\n");
+    // Names without a `_` in their last part have no unit; other tables and keys are skipped; a `#` in a string is
+    // no comment.
+    let budgets = "# budgets\nschema = \"mimesis-budgets/1\"\nnote = 'skipped'\n[meta]\nschema = \"other\"\n\n\
+                   [[budget]]\n  id = \"gate.size\"  \n  max = -1e-3 # below zero\n  enforce = \"gate\"\n  why = [1, 2]\n\
+                   [[budget]]\nid = \"gate.#1 \\\" #_s\" # a comment\nmax = 0.1\nenforce = \"gate\"\n";
+    let measured = "{\"schema\":\"mimesis-measured/1\",\"values\":{\"gate.size\":-0.002,\"gate.#1 \\\" #_s\":0.05}}";
+    let (c, _) = report(Some(budgets), Some(measured), "{}");
+    assert!(rows(&c) == "gate.size -0.002 -1e-3  true\ngate.#1 \" #_s 0.05 0.1 s true\n");
+}
+
+#[test]
+fn budget_report_refuses_files_it_cant_use_and_bad_arguments() {
+    let budgets = "bench/budgets.toml";
+    let (c, failed) = report(None, None, "{}");
+    assert!(failed && refusal(&c) == (String::from("MCP002"), String::from(budgets), 0));
+    let wrong = [
+        ("schema = \"mimesis-budgets/2\"\n", 1),
+        ("[[budget]]\nid = \"a.b\"\nmax = 1\nenforce = \"gate\"\n", 1),
+        ("schema = \"mimesis-budgets/1\"\n[[budget]]\nid = \"a.b_ms\"\nmax = 1_000\nenforce = \"gate\"\n", 4),
+        ("schema = \"mimesis-budgets/1\"\n[[budget]]\nid = \"a.b_ms\"\nmax = 1\nenforce = \"sometimes\"\n", 2),
+        ("schema = \"mimesis-budgets/1\"\n\n[[budget]]\nid = \"a.b_ms\"\nenforce = \"bench\"\n[[budget]]\n", 3),
+        ("schema = \"mimesis-budgets/1\"\n[[budget]]\nmax = 1\nenforce = \"gate\"\n", 2),
+        ("schema = \"mimesis-budgets/1\"\n[[budget]]\nid = a.b\n", 3),
+        ("schema = \"mimesis-budgets/1\"\nid\n", 2),
+        ("schema = \"mimesis-budgets/1\"\n[[budget]]\nid = \"a.b\"\nenforce = \"report\"\nrequired = 1\n", 5),
+    ];
+    for (text, line) in wrong {
+        let (c, failed) = report(Some(text), None, "{}");
+        assert!(failed && refusal(&c) == (String::from("MCP002"), String::from(budgets), line));
+    }
+    for measured in ["{", "{\"schema\":\"mimesis-measured/2\",\"values\":{}}", "{\"schema\":\"mimesis-measured/1\"}",
+                     "{\"schema\":\"mimesis-measured/1\",\"values\":{\"sim.step_allocations\":\"0\"}}"] {
+        let (c, failed) = report(Some(BUDGETS), Some(measured), "{}");
+        assert!(failed && refusal(&c) == (String::from("MCP002"), String::from("bench/out/measured.json"), 0));
+    }
+    for args in ["{\"suite\":1}", "{\"suites\":\"sim\"}"] {
+        let (c, failed) = report(Some(BUDGETS), None, args);
+        assert!(failed && refusal(&c).0 == "MCP001");
+    }
+}

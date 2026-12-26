@@ -76,6 +76,12 @@ pub fn preload(server: &Server, line: &[u8]) -> FileMap {
         if let Some(p) = &server.project {
             queue.push(p.path.clone());
         }
+    } else if name == tools_meta::BUDGET_REPORT.name {
+        for at in [tools_meta::BUDGETS, tools_meta::MEASURED] {
+            if let Some(bytes) = read_file(at.as_bytes()) {
+                files.insert(at.as_bytes(), &bytes);
+            }
+        }
     } else if (name == "replay_play" || name == "replay_hash") && inside(path) {
         let Some(text) = read_file(path.as_bytes()) else {
             return files;
