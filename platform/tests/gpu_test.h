@@ -166,7 +166,7 @@ static inline void finish(frame *f, uint32_t post_flags) {
 static inline int32_t submit(const frame *f) { return plat_gpu_submit(f->b, f->n); }
 
 /* The front-facing (counter-clockwise) triangle over the middle of the target, at depth z. */
-static const float *middle(float z) {
+static inline const float *middle(float z) {
   static float p[9];
   const float corners[9] = {-0.5f, -0.5f, 0, 0.5f, -0.5f, 0, 0, 0.5f, 0};
   for (int i = 0; i < 9; i++) {

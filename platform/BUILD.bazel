@@ -77,6 +77,24 @@ cc_test(
     ],
 )
 
+# POST's copy, dither and palette, and the window blit's letterbox.
+cc_test(
+    name = "gpu_post_test",
+    size = "small",
+    srcs = [
+        "tests/gpu_post_test.c",
+        "tests/gpu_test.h",
+    ],
+    copts = COPTS,
+    env = GPU_TEST_ENV,
+    linkopts = ["-lm"],
+    deps = [
+        ":gpu_cmd",
+        ":shim_sdl3",
+        "@sdl3",
+    ],
+)
+
 # The GPU tests under the Vulkan validation layer, which must load and report nothing.
 sh_test(
     name = "gpu_debug_test",
@@ -85,10 +103,12 @@ sh_test(
     args = [
         "$(rootpath :gpu_draw_test)",
         "$(rootpath :gpu_handles_test)",
+        "$(rootpath :gpu_post_test)",
     ],
     data = [
         ":gpu_draw_test",
         ":gpu_handles_test",
+        ":gpu_post_test",
     ],
     env = GPU_TEST_ENV,
 )
