@@ -1,0 +1,106 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+
+/// The key whose code is `c`, read as a key-down record.
+fn key(c: u32) -> Option<Key> {
+    match decode(1, c, 0, 0) {
+        Some(Event::KeyDown(k)) => Some(k),
+        _ => None,
+    }
+}
+
+#[test]
+#[partial]
+fn every_key_code_decodes_to_its_key_and_others_to_none() {
+    // Spot checks at each end of every group in platform/shim.h.
+    let named = [
+        (1, Key::Left), (4, Key::Down), (5, Key::Space), (7, Key::Escape), (12, Key::LAlt), (13, Key::A),
+        (38, Key::Z), (39, Key::Num0), (48, Key::Num9), (49, Key::F1), (59, Key::F11), (60, Key::F12),
+    ];
+    for (c, k) in named {
+        assert!(key(c) == Some(k));
+        assert!(decode(2, c, 0, 0) == Some(Event::KeyUp(k)));
+    }
+    // Each of the 60 codes is a different key.
+    for c in 1..61u32 {
+        let Some(k) = key(c) else { panic!("a key code didn't decode") };
+        for d in 1..c {
+            assert!(key(d) != Some(k));
+        }
+    }
+    assert!(key(0).is_none() && key(61).is_none() && key(4294967295).is_none());
+}
+
+#[test]
+#[partial]
+fn pad_buttons_and_axes_keep_their_device_and_range() {
+    assert!(decode(3, 1, 0, 9) == Some(Event::PadDown { button: PadButton::South, device: 9 }));
+    assert!(decode(4, 14, 0, 2) == Some(Event::PadUp { button: PadButton::RStick, device: 2 }));
+    assert!(decode(3, 9, 0, 0) == Some(Event::PadDown { button: PadButton::DpadUp, device: 0 }));
+    for c in 1..15u32 {
+        let Some(Event::PadDown { button, .. }) = decode(3, c, 0, 0) else { panic!("a button didn't decode") };
+        assert!(button == PAD_BUTTONS[(c - 1) as usize]);
+    }
+    assert!(decode(3, 0, 0, 0).is_none() && decode(4, 15, 0, 0).is_none());
+    // Values travel as an i32's bits: 4294934528 is -32768.
+    assert!(decode(5, 1, 4294934528, 7) == Some(Event::PadAxis { axis: Axis::LX, value: -32768, device: 7 }));
+    assert!(decode(5, 4, 32767, 7) == Some(Event::PadAxis { axis: Axis::RY, value: 32767, device: 7 }));
+    assert!(decode(5, 6, 0, 1) == Some(Event::PadAxis { axis: Axis::RT, value: 0, device: 1 }));
+    // Out of range: past a stick's ends, or a trigger below 0.
+    assert!(decode(5, 1, 32768, 0).is_none());
+    assert!(decode(5, 1, 4294934527, 0).is_none());
+    assert!(decode(5, 5, 4294967295, 0).is_none());
+    assert!(decode(5, 2, 4294967295, 0) == Some(Event::PadAxis { axis: Axis::LY, value: -1, device: 0 }));
+    assert!(decode(5, 0, 0, 0).is_none() && decode(5, 7, 0, 0).is_none());
+}
+
+#[test]
+#[partial]
+fn every_event_kind_decodes_and_unknown_kinds_are_none() {
+    assert!(decode(6, 0, 0, 5) == Some(Event::PadAdded { device: 5 }));
+    assert!(decode(7, 0, 0, 5) == Some(Event::PadRemoved { device: 5 }));
+    assert!(decode(8, 0, 0, 0) == Some(Event::Quit));
+    assert!(decode(9, 1280, 720, 0) == Some(Event::Resize { width: 1280, height: 720 }));
+    assert!(decode(10, 0, 1, 0) == Some(Event::Focus(true)));
+    assert!(decode(10, 0, 0, 0) == Some(Event::Focus(false)));
+    assert!(decode(10, 0, 2, 0).is_none());
+    assert!(decode(0, 1, 0, 0).is_none() && decode(11, 1, 0, 0).is_none() && decode(4294967295, 1, 0, 0).is_none());
+}
+
+#[test]
+#[partial]
+fn results_map_to_the_errors_of_shim_h() {
+    assert!(result(0) == Ok(()) && result(3) == Ok(()));
+    let all = [
+        PlatError::Arg, PlatError::State, PlatError::Sdl, PlatError::Gpu, PlatError::Handle, PlatError::Cmd,
+        PlatError::Io, PlatError::Full,
+    ];
+    let mut code: i32 = -1;
+    for e in all {
+        assert!(result(code) == Err(e) && e.code() == code);
+        code = code.saturating_sub(1);
+    }
+    assert!(result(-9) == Err(PlatError::Other) && result(-2147483648) == Err(PlatError::Other));
+    assert!(PlatError::Other.code() == -9);
+    assert!(ABI_VERSION == 1 && HEADLESS | NO_AUDIO | VSYNC | GPU_DEBUG == 15 && EVENT_WORDS == 4);
+}
+
+#[test]
+#[partial]
+fn the_soft_stack_limit_is_read_from_proc_self_limits() {
+    let limits = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                  Max cpu time              unlimited            unlimited            seconds   \n\
+                  Max stack size            8388608              unlimited            bytes     \n\
+                  Max core file size        0                    unlimited            bytes     \n";
+    assert!(soft_stack_limit(limits) == Some(8388608));
+    let unlimited = "Max stack size            unlimited            unlimited            bytes\n";
+    assert!(soft_stack_limit(unlimited) == Some(18446744073709551615));
+    assert!(soft_stack_limit("Max stack size            4194304              4194304              bytes") == Some(4194304));
+    // No such line, no value, or a value that doesn't read.
+    assert!(soft_stack_limit("Max cpu time unlimited unlimited seconds\n").is_none());
+    assert!(soft_stack_limit("Max stack size\n").is_none());
+    assert!(soft_stack_limit("Max stack size   lots   bytes\n").is_none());
+    assert!(soft_stack_limit("").is_none());
+}

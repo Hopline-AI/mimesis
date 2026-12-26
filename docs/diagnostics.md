@@ -57,6 +57,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="pak007"></a>PAK007 | error | a texture's pixels don't match its size |
 | <a id="pak008"></a>PAK008 | error | an asset is over its limits |
 | <a id="pak009"></a>PAK009 | error | two assets have the same path hash |
+| <a id="plt001"></a>PLT001 | error | ulimit -s is below 8 MiB, the stack that foreign code needs |
 | <a id="png001"></a>PNG001 | error | not a PNG file |
 | <a id="png002"></a>PNG002 | error | the PNG ends early or has bytes after its end |
 | <a id="png003"></a>PNG003 | error | a PNG chunk's CRC-32 doesn't match |

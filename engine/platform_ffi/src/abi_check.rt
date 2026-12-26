@@ -1,0 +1,21 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The smallest program on the platform: it checks the stack limit, then prints the shim's ABI version. It exits 1
+//! with a PLT001 line on stderr if `ulimit -s` is below 8 MiB, and 2 if the shim's ABI version isn't the one that
+//! engine/platform_types declares.
+
+use std::io::Write;
+
+#[unconfined]
+fn main() -> u8 {
+    if let Some(d) = platform_ffi::check_stack_limit() {
+        let mut line = Vec::new();
+        diag::write_json(&d, &mut line);
+        let _ = std::io::stderr().write_all(line.as_slice());
+        return 1;
+    }
+    let version = platform_ffi::abi_version();
+    let _ = std::io::stdout().write_all(format!("{version}\n").as_bytes());
+    if version == platform_types::ABI_VERSION { 0 } else { 2 }
+}

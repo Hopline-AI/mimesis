@@ -43,6 +43,7 @@ PAK006 error a mesh breaks the mesh invariants
 PAK007 error a texture's pixels don't match its size
 PAK008 error an asset is over its limits
 PAK009 error two assets have the same path hash
+PLT001 error ulimit -s is below 8 MiB, the stack that foreign code needs
 PNG001 error not a PNG file
 PNG002 error the PNG ends early or has bytes after its end
 PNG003 error a PNG chunk's CRC-32 doesn't match

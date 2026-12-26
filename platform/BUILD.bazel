@@ -12,6 +12,7 @@ cc_library(
     srcs = ["shim_null.c"],
     hdrs = ["shim.h"],
     copts = COPTS,
+    visibility = ["//visibility:public"],
 )
 
 # Every shim.h function but plat_gpu_*, on SDL3 (specs/0008-platform.md).

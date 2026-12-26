@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 138] = [
+pub static CODES: [Entry; 139] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -58,6 +58,7 @@ pub static CODES: [Entry; 138] = [
     Entry { code: *b"PAK007", severity: Some(Severity::Error), meaning: "a texture's pixels don't match its size" },
     Entry { code: *b"PAK008", severity: Some(Severity::Error), meaning: "an asset is over its limits" },
     Entry { code: *b"PAK009", severity: Some(Severity::Error), meaning: "two assets have the same path hash" },
+    Entry { code: *b"PLT001", severity: Some(Severity::Error), meaning: "ulimit -s is below 8 MiB, the stack that foreign code needs" },
     Entry { code: *b"PNG001", severity: Some(Severity::Error), meaning: "not a PNG file" },
     Entry { code: *b"PNG002", severity: Some(Severity::Error), meaning: "the PNG ends early or has bytes after its end" },
     Entry { code: *b"PNG003", severity: Some(Severity::Error), meaning: "a PNG chunk's CRC-32 doesn't match" },
