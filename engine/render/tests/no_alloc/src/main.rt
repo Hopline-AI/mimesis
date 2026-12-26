@@ -1,0 +1,146 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Extract over 1,000 entities under a counting allocator (specs/0007-render-audio.md, "Extract and encode"). Each
+//! of 60 frames moves and turns every entity, keeps the tick with `snapshot_tick`, and extracts at four alphas into
+//! a list made once with room for them all. It exits with 0 only if those frames call the allocator not once. A
+//! program, not a `#[test]`, since the compiler ignores `#[global_allocator]` in a crate built with its tests.
+
+#![targets("x86_64-linux")]
+
+use alloc_count::Counting;
+use components::{AssetRef, Camera, DirLight, MeshRenderer, SpotLight, Transform};
+use ecs::{Entity, SparseSet};
+use fixed::{Angle, Fx, Vec3};
+use fixed_geom::Quat;
+use render::{Interp, RenderList, extract, snapshot_tick};
+use std::alloc::Heap;
+use std::sync::atomic::AtomicU64;
+use world::{Capacities, Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+#[global_allocator]
+static HEAP: Counting = Counting(Heap, AtomicU64::new(0));
+
+/// How many entities show a mesh, and how many of them also carry a spot light.
+const MESHES: u32 = 1000;
+const SPOTS: u32 = 8;
+
+/// Inserts `v` if it is in range, replacing the entity's value.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+/// `x` metres from the middle in each axis, turned by `turn` degrees about Y.
+fn pose(x: u32, turn: u32) -> Transform {
+    let m = Fx { raw: ((x % 200) as i32 - 100) * 65536 };
+    let up = Vec3 { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO };
+    let a = Angle::from_deg(Fx { raw: ((turn % 360) as i32) * 65536 });
+    Transform { pos: Vec3 { x: m, y: Fx::ZERO, z: m }, rot: Quat::from_axis_angle(up, a), scale: Fx::ONE }
+}
+
+/// A new entity showing a mesh, with a spot light if `lit`. None if the world is full.
+fn spawn(w: &mut World, k: u32, lit: bool) -> Option<Entity> {
+    let Ok(e) = w.entities.spawn() else {
+        return None;
+    };
+    put(&mut w.transform, e, pose(k, k));
+    let shown = MeshRenderer { mesh: AssetRef(k as u64), material: (k % 7) as u16, tint: 0xFFFF_FFFF };
+    put(&mut w.mesh_renderer, e, shown);
+    if lit {
+        let down = Vec3 { x: Fx::ZERO, y: Fx { raw: -65536 }, z: Fx::ZERO };
+        let range = Fx { raw: 655360 };
+        let s = SpotLight { offset: Vec3::ZERO, dir: down, color: 0xFFFF_FFFF, range, inner_deg: 15, outer_deg: 30 };
+        put(&mut w.spot_light, e, s);
+    }
+    Some(e)
+}
+
+/// The world, with a camera and a sun on two more entities, and the entities that show meshes.
+fn build() -> Option<(World, Vec<Entity>)> {
+    let Ok(mut w) = World::new(&Capacities::new(MESHES + 2)) else {
+        return None;
+    };
+    let mut es = Vec::with_capacity(MESHES as usize);
+    let mut k = 0u32;
+    while k < MESHES {
+        es.push(spawn(&mut w, k, k < SPOTS)?);
+        k += 1;
+    }
+    let Ok(c) = w.entities.spawn() else {
+        return None;
+    };
+    let eye = Vec3 { x: Fx::ZERO, y: Fx { raw: 655360 }, z: Fx { raw: 1966080 } };
+    let fov = Angle::from_deg(Fx { raw: 3932160 });
+    let far = Fx { raw: 58982400 };
+    put(&mut w.camera, c, Camera { pos: eye, target: Vec3::ZERO, fov, near: Fx { raw: 6554 }, far });
+    let Ok(s) = w.entities.spawn() else {
+        return None;
+    };
+    let down = Vec3 { x: Fx::ZERO, y: Fx { raw: -65536 }, z: Fx::ZERO };
+    put(&mut w.dir_light, s, DirLight { dir: down, color: 0xFFFF_FFFF });
+    Some((w, es))
+}
+
+/// Moves `e` to place `k`, turned `3k` degrees.
+fn place(w: &mut World, e: Entity, k: u32) {
+    put(&mut w.transform, e, pose(k, k.wrapping_mul(3)));
+}
+
+/// One tick's move: the `i`th entity to place `i + tick`.
+fn step(w: &mut World, es: &Vec<Entity>, tick: u32) {
+    let mut k = tick;
+    for e in es.iter() {
+        place(w, *e, k);
+        k = k.wrapping_add(1);
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    // The allocator in use is this one: a box is one call.
+    let first = HEAP.calls();
+    let boxed = Box::new(1u32);
+    let counting = HEAP.calls() != first && *boxed == 1;
+    drop(boxed);
+
+    let Some((mut w, es)) = build() else {
+        return 2;
+    };
+    let mut interp = Interp::new(MESHES + 2);
+    let mut out = RenderList::with_capacity(MESHES as usize, SPOTS as usize);
+    snapshot_tick(&w, &mut interp);
+
+    let before = HEAP.calls();
+    let mut drawn: usize = 0;
+    let mut tick = 0u32;
+    while tick < 60 {
+        step(&mut w, &es, tick);
+        snapshot_tick(&w, &mut interp);
+        for q in 0..4 {
+            extract(&w, &interp, Fx { raw: q * 21845 }, &mut out);
+            drawn = drawn.saturating_add(out.meshes.len());
+        }
+        tick += 1;
+    }
+    let calls = HEAP.calls().wrapping_sub(before);
+    // It did the work: every mesh in every extract, the spots, and the camera and sun.
+    let lit = out.spots.len() == SPOTS as usize && out.camera.is_some() && out.sun.is_some();
+    let worked = drawn == 240 * MESHES as usize && lit;
+    let spots = out.spots.len();
+    println!("60 frames of 1,000 entities: {} allocator calls, {} meshes drawn, {} spots", calls, drawn, spots);
+    if !counting {
+        println!("the counting allocator saw no call: it is not the program's");
+        return 1;
+    }
+    if calls != 0 || !worked {
+        return 1;
+    }
+    0
+}

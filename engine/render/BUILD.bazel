@@ -14,10 +14,13 @@ rattle_library(
         "//engine/assets/pack:asset_pack",
         "//engine/components",
         "//engine/diag",
+        "//engine/ecs",
         "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
         "//engine/gpu_cmd",
         "//engine/lanes",
         "//engine/textio",
+        "//engine/world",
         "@rattle//library/std",
     ],
 )
@@ -64,5 +67,6 @@ test_suite(
         ":screenshot_test",
         ":unit",
         ":upload_frame_test",
+        "//engine/render/tests/no_alloc:tests",
     ],
 )

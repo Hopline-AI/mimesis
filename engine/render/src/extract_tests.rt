@@ -1,0 +1,198 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Extract between two ticks: poses at alpha 0, 1 and ½, a turn, entities that are new or reuse an index, and the
+//! camera, lights, fog and sky.
+
+use crate::*;
+use components::{AssetRef, Camera, Fog, MeshRenderer, SpotLight, Transform};
+use ecs::{Entity, SparseSet};
+use engine_lanes::Quad;
+use fixed::{Angle, Fx, Vec3};
+use fixed_geom::Quat;
+use world::{Capacities, Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+fn metres(m: i32) -> Fx {
+    Fx { raw: m.saturating_mul(65536) }
+}
+
+fn at(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: metres(x), y: metres(y), z: metres(z) }
+}
+
+const HALF: Fx = Fx { raw: 32768 };
+
+/// Inserts `v` if it is in range, replacing the entity's value.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+fn place(w: &mut World, e: Entity, pos: Vec3, rot: Quat, scale: i32) {
+    put(&mut w.transform, e, Transform { pos, rot, scale: metres(scale) });
+}
+
+/// A new entity at the origin showing mesh 7 with material 2, if there is room.
+fn spawn_mesh(w: &mut World) -> Option<Entity> {
+    let Ok(e) = w.entities.spawn() else {
+        return None;
+    };
+    place(w, e, at(0, 0, 0), Quat::IDENTITY, 1);
+    put(&mut w.mesh_renderer, e, MeshRenderer { mesh: AssetRef(7), material: 2, tint: 0xFFFF_FFFF });
+    Some(e)
+}
+
+#[partial]
+fn world_with_meshes(n: u32) -> (World, Interp, Vec<Entity>) {
+    let mut w = World::new(&Capacities::new(16)).unwrap();
+    let mut es = Vec::new();
+    for _ in 0..n {
+        es.push(spawn_mesh(&mut w).unwrap());
+    }
+    (w, Interp::new(16), es)
+}
+
+/// Each of `got` within `tolerance` of the same place in `want`. A NaN fails.
+#[partial]
+fn near(got: &[f32], want: &[f32], tolerance: f32) -> bool {
+    if got.len() != want.len() {
+        return false;
+    }
+    for i in 0..got.len() {
+        let miss = Quad::all(got[i]) - Quad::all(want[i]);
+        if (!miss.max(-miss).below(Quad::all(tolerance))).any() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first mesh's scale on the diagonal and its translation.
+#[partial]
+fn scale_and_place(out: &RenderList) -> [f32; 6] {
+    assert!(out.meshes.len() > 0);
+    let m = out.meshes[0].model;
+    [m[0], m[5], m[10], m[12], m[13], m[14]]
+}
+
+#[test]
+#[partial]
+fn alpha_0_1_and_a_half_give_the_previous_pose_the_current_one_and_the_midpoint() {
+    let (mut w, mut interp, es) = world_with_meshes(1);
+    assert!(es.len() == 1);
+    snapshot_tick(&w, &mut interp);
+    place(&mut w, es[0], at(2, 4, -6), Quat::IDENTITY, 3);
+    snapshot_tick(&w, &mut interp);
+    let mut out = RenderList::with_capacity(4, 4);
+
+    extract(&w, &interp, Fx::ZERO, &mut out);
+    assert!(out.meshes.len() == 1 && out.meshes[0].material == 2 && out.meshes[0].mesh == AssetRef(7));
+    assert!(near(&scale_and_place(&out), &[1.0, 1.0, 1.0, 0.0, 0.0, 0.0], 0.000_01));
+    extract(&w, &interp, Fx::ONE, &mut out);
+    assert!(near(&scale_and_place(&out), &[3.0, 3.0, 3.0, 2.0, 4.0, -6.0], 0.000_01));
+    extract(&w, &interp, HALF, &mut out);
+    assert!(near(&scale_and_place(&out), &[2.0, 2.0, 2.0, 1.0, 2.0, -3.0], 0.000_01));
+    // Out of range is clamped, and a list filled again holds one mesh, not two.
+    extract(&w, &interp, Fx { raw: 90000 }, &mut out);
+    assert!(out.meshes.len() == 1 && near(&scale_and_place(&out), &[3.0, 3.0, 3.0, 2.0, 4.0, -6.0], 0.000_01));
+}
+
+#[test]
+#[partial]
+fn a_quarter_turn_is_an_eighth_turn_halfway() {
+    let (mut w, mut interp, es) = world_with_meshes(1);
+    assert!(es.len() == 1);
+    snapshot_tick(&w, &mut interp);
+    let up = Vec3 { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO };
+    place(&mut w, es[0], at(0, 0, 0), Quat::from_axis_angle(up, Angle::from_deg(metres(90))), 1);
+    snapshot_tick(&w, &mut interp);
+    let mut out = RenderList::with_capacity(4, 4);
+    extract(&w, &interp, HALF, &mut out);
+    assert!(out.meshes.len() == 1);
+    let m = out.meshes[0].model;
+    // About Y, 45°: X and Z keep cos 45° on the diagonal, Y stays 1, and X turns half into Z.
+    assert!(near(&[m[0], m[5], m[10]], &[0.707_106_8, 1.0, 0.707_106_8], 0.000_1));
+    assert!(near(&[m[2]], &[0.707_106_8], 0.000_1) || near(&[m[2]], &[-0.707_106_8], 0.000_1));
+}
+
+#[test]
+#[partial]
+fn an_entity_new_since_the_last_tick_or_on_a_reused_index_is_where_it_is_now() {
+    let (mut w, mut interp, es) = world_with_meshes(1);
+    assert!(es.len() == 1);
+    snapshot_tick(&w, &mut interp);
+    // The first entity goes and another takes its index, at (5, 0, 0); a third appears at (0, 7, 0).
+    assert!(w.despawn(es[0]));
+    let b = w.entities.spawn().unwrap();
+    assert!(b.index == es[0].index && b.generation != es[0].generation);
+    place(&mut w, b, at(5, 0, 0), Quat::IDENTITY, 1);
+    put(&mut w.mesh_renderer, b, MeshRenderer { mesh: AssetRef(8), material: 0, tint: 0 });
+    snapshot_tick(&w, &mut interp);
+    let c = w.entities.spawn().unwrap();
+    place(&mut w, c, at(0, 7, 0), Quat::IDENTITY, 1);
+    put(&mut w.mesh_renderer, c, MeshRenderer { mesh: AssetRef(9), material: 0, tint: 0 });
+    let mut out = RenderList::with_capacity(4, 4);
+    extract(&w, &interp, Fx::ZERO, &mut out);
+    assert!(out.meshes.len() == 2);
+    for item in out.meshes.iter() {
+        let p = [item.model[12], item.model[13], item.model[14]];
+        if item.entity.index == b.index {
+            assert!(item.entity.generation == b.generation && near(&p, &[5.0, 0.0, 0.0], 0.000_01));
+        } else {
+            assert!(item.entity.index == c.index && near(&p, &[0.0, 7.0, 0.0], 0.000_01));
+        }
+    }
+}
+
+fn look(pos: Vec3) -> Camera {
+    Camera { pos, target: at(0, 0, 0), fov: Angle::from_deg(metres(60)), near: HALF, far: metres(900) }
+}
+
+#[test]
+#[partial]
+fn the_camera_spots_fog_and_sky_come_from_the_world() {
+    let (mut w, mut interp, es) = world_with_meshes(3);
+    assert!(es.len() == 3);
+    // Cameras on the second and third entities: the second, the lower index, is the one used.
+    put(&mut w.camera, es[2], look(at(50, 50, 50)));
+    put(&mut w.camera, es[1], look(at(0, 2, 10)));
+    put(&mut w.fog, es[2], Fog { color: 0xFF00_0000, start: metres(10), end: metres(20) });
+    put(&mut w.fog, es[0], Fog { color: 0xFF11_2233, start: metres(30), end: metres(90) });
+    // A spot 1 m above its entity, which stands at (10, 0, 0) turned a half turn about Y, shining along +X.
+    let up = Vec3 { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO };
+    place(&mut w, es[2], at(10, 0, 0), Quat::from_axis_angle(up, Angle::from_deg(metres(180))), 1);
+    let along = SpotLight {
+        offset: at(0, 1, 0),
+        dir: Vec3 { x: Fx::ONE, y: Fx::ZERO, z: Fx::ZERO },
+        color: 0xFFFF_FFFF,
+        range: metres(10),
+        inner_deg: 15,
+        outer_deg: 30,
+    };
+    put(&mut w.spot_light, es[2], along);
+    snapshot_tick(&w, &mut interp);
+    put(&mut w.camera, es[1], look(at(4, 2, 10)));
+    snapshot_tick(&w, &mut interp);
+    let mut out = RenderList::with_capacity(4, 4);
+    extract(&w, &interp, HALF, &mut out);
+
+    let cam = out.camera.unwrap();
+    assert!(cam.pos.x.raw == metres(2).raw && cam.pos.y.raw == metres(2).raw && cam.pos.z.raw == metres(10).raw);
+    let fog = out.fog.unwrap();
+    assert!(fog.color == 0xFF11_2233 && out.sun.is_none() && out.sky.is_none() && out.ambient.is_none());
+    assert!(out.singletons == [0, 0, 2, 0]);
+    assert!(out.spots.len() == 1);
+    let s = out.spots[0];
+    assert!(s.entity == es[2].index && s.pos.y.raw == metres(1).raw && s.dir.x.raw < -65000);
+    assert!(s.pos.x.raw > 655_296 && s.pos.x.raw < 655_424);
+    // With no camera, there is none to draw from.
+    let empty = World::new(&Capacities::new(4)).unwrap();
+    extract(&empty, &Interp::new(4), HALF, &mut out);
+    assert!(out.camera.is_none() && out.meshes.len() == 0 && out.spots.len() == 0 && out.fog.is_none());
+}

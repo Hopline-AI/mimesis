@@ -1,0 +1,32 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Extract under a counting allocator: 60 frames of snapshot_tick and extract over a 1,000-entity world must allocate
+# nothing once the lists have room (specs/0007-render-audio.md, "Extract and encode"). It is a program because the
+# compiler ignores `#[global_allocator]` in a crate built for `rattle_test`.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "no_alloc",
+    const_eval = True,
+    deps = [
+        "//engine/app/alloc_count",
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "//engine/render",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "tests",
+    size = "small",
+    srcs = ["no_alloc_test.sh"],
+    data = [":no_alloc"],
+    visibility = ["//engine/render:__pkg__"],
+)
