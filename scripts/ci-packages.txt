@@ -29,3 +29,5 @@ libudev-dev
 libvulkan-dev
 glslang-tools
 spirv-tools
+# platform:gpu_debug_test runs the GPU tests under it
+vulkan-validationlayers

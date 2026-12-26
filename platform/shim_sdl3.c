@@ -2,14 +2,15 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * The SDL3 platform: window, fullscreen, keyboard and gamepad events, time and push-only audio, for every function in
- * platform/shim.h but the plat_gpu_* ones (specs/0008-platform.md). There is no file IO here: the engine reads and
- * watches files with Rattle's std::fs and inotify. State lives in one static, so the engine calls this from one
- * thread.
+ * platform/shim.h but the plat_gpu_* ones, which are in gpu_sdl.c (specs/0008-platform.md). There is no file IO here:
+ * the engine reads and watches files with Rattle's std::fs and inotify. State lives in one static, so the engine calls
+ * this from one thread.
  */
 #include <string.h>
 
 #include <SDL3/SDL.h>
 
+#include "platform/gpu_sdl.h"
 #include "platform/shim.h"
 
 /* Event records are 4 words; at most this many gamepads are open at once. */
@@ -38,12 +39,15 @@ static int32_t fail(int32_t code, const char *message, int sdl) {
   return code;
 }
 
+int32_t plat_sdl_fail(int32_t code, const char *message, int sdl) { return fail(code, message, sdl); }
+
 uint32_t plat_abi_version(void) { return PLAT_ABI_VERSION; }
 
 void plat_shutdown(void) {
   if (!plat.up) {
     return;
   }
+  gpu_sdl_shutdown();
   if (plat.audio) {
     SDL_DestroyAudioStream(plat.audio);
   }
@@ -117,6 +121,7 @@ int32_t plat_init(uint32_t flags, uint32_t width, uint32_t height, const uint8_t
       }
     }
   }
+  gpu_sdl_init(plat.window, flags);
   return PLAT_OK;
 }
 

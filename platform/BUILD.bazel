@@ -16,14 +16,81 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
-# Every shim.h function but plat_gpu_*, on SDL3 (specs/0008-platform.md).
+# Every shim.h function on SDL3, the plat_gpu_* ones on SDL_GPU's Vulkan backend (specs/0008-platform.md).
 cc_library(
     name = "shim_sdl3",
-    srcs = ["shim_sdl3.c"],
-    hdrs = ["shim.h"],
+    srcs = [
+        "gpu_sdl.c",
+        "shim_sdl3.c",
+        "//platform/shaders:spirv_header",
+    ],
+    hdrs = [
+        "gpu_sdl.h",
+        "shim.h",
+    ],
     copts = COPTS,
     visibility = ["//visibility:public"],
-    deps = ["@sdl3"],
+    deps = [
+        ":gpu_cmd",
+        "@sdl3",
+    ],
+)
+
+# The GPU tests render on lavapipe, Mesa's software Vulkan driver (scripts/install-mesa.sh).
+GPU_TEST_ENV = {
+    "SDL_AUDIO_DRIVER": "dummy",
+    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+}
+
+# Zero, unknown, destroyed and stale handles, and every plat_gpu_* function without a GPU.
+cc_test(
+    name = "gpu_handles_test",
+    size = "small",
+    srcs = [
+        "tests/gpu_handles_test.c",
+        "tests/gpu_test.h",
+    ],
+    copts = COPTS,
+    env = GPU_TEST_ENV,
+    deps = [
+        ":gpu_cmd",
+        ":shim_sdl3",
+        "@sdl3",
+    ],
+)
+
+# Frames drawn and read back: lighting, rejection, culling, depth, sky, quads, lines, textures, palette.
+cc_test(
+    name = "gpu_draw_test",
+    size = "small",
+    srcs = [
+        "tests/gpu_draw_test.c",
+        "tests/gpu_test.h",
+    ],
+    copts = COPTS,
+    env = GPU_TEST_ENV,
+    deps = [
+        ":gpu_cmd",
+        ":shim_sdl3",
+        "@sdl3",
+    ],
+)
+
+# The GPU tests under the Vulkan validation layer, which must load and report nothing.
+sh_test(
+    name = "gpu_debug_test",
+    size = "small",
+    srcs = ["tests/gpu_debug_test.sh"],
+    args = [
+        "$(rootpath :gpu_draw_test)",
+        "$(rootpath :gpu_handles_test)",
+    ],
+    data = [
+        ":gpu_draw_test",
+        ":gpu_handles_test",
+    ],
+    env = GPU_TEST_ENV,
 )
 
 # Synthetic events, fullscreen, audio and headless mode under SDL's dummy drivers.
