@@ -1,0 +1,141 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The engine's access to the C platform layer (specs/0008-platform.md): the `extern "C"` block that mirrors
+//! platform/shim.h, and thin wrappers that turn results into `PlatError`s and clamp the counts that C returns to the
+//! buffers they describe. The imports have no contracts, so the `platform_ffi::*` axioms of a binary claim nothing
+//! beyond memory safety. Also `check_stack_limit`, which every binary on the platform calls first.
+
+use diag::{Diagnostic, Severity};
+use platform_types::{result, soft_stack_limit, PlatError, EVENT_WORDS};
+use std::string::String;
+use std::vec::Vec;
+
+// platform/shim.h, function for function; scripts/tests/ffi-sync-test.sh checks that the names match. A slice is the
+// header's pointer and length.
+unsafe extern "C" {
+    safe fn plat_abi_version() -> u32;
+    safe fn plat_init(flags: u32, width: u32, height: u32, title: &[u8]) -> i32;
+    safe fn plat_shutdown();
+    safe fn plat_last_error(dst: &mut [u8]) -> usize;
+    safe fn plat_time_ns() -> u64;
+    safe fn plat_window_size(out: &mut [u32]) -> i32;
+    safe fn plat_poll(out: &mut [u32]) -> usize;
+    safe fn plat_audio_push(samples: &[i16]) -> i32;
+    safe fn plat_audio_queued_frames() -> u32;
+    safe fn plat_set_fullscreen(on: u32) -> i32;
+    safe fn plat_gpu_set_internal_size(w: u32, h: u32) -> i32;
+    safe fn plat_gpu_submit(cmds: &[u8]) -> i32;
+    safe fn plat_gpu_readback(dst: &mut [u8]) -> i32;
+    safe fn plat_gpu_driver_info(dst: &mut [u8]) -> usize;
+    safe fn plat_gpu_init_times(out: &mut [u64]) -> i32;
+}
+
+pub fn abi_version() -> u32 {
+    plat_abi_version()
+}
+
+/// Opens the window, or with `platform_types::HEADLESS` only the offscreen video driver.
+pub fn init(flags: u32, width: u32, height: u32, title: &[u8]) -> Result<(), PlatError> {
+    result(plat_init(flags, width, height, title))
+}
+
+pub fn shutdown() {
+    plat_shutdown();
+}
+
+/// What the last failure was, as UTF-8 (at most 256 bytes); empty if none.
+pub fn last_error() -> String {
+    let mut bytes = [0u8; 256];
+    let n = plat_last_error(&mut bytes).min(bytes.len());
+    String::from_utf8_lossy(bytes.split_at(n).0).into_owned()
+}
+
+/// Nanoseconds since `init`; 0 before it.
+pub fn time_ns() -> u64 {
+    plat_time_ns()
+}
+
+/// The window's width and height in pixels.
+pub fn window_size() -> Result<(u32, u32), PlatError> {
+    let mut out = [0u32; 2];
+    result(plat_window_size(&mut out))?;
+    Ok((out[0], out[1]))
+}
+
+/// Fills `out` with whole event records, as `platform_types::decode` reads them: how many, at most `out.len() / 4`.
+pub fn poll(out: &mut [u32]) -> usize {
+    plat_poll(out).min(out.len() / EVENT_WORDS)
+}
+
+/// Queues interleaved stereo samples at 48 kHz; an odd count is refused.
+pub fn audio_push(samples: &[i16]) -> Result<(), PlatError> {
+    result(plat_audio_push(samples))
+}
+
+/// The stereo frames queued and not yet played; 0 when headless.
+pub fn audio_queued_frames() -> u32 {
+    plat_audio_queued_frames()
+}
+
+/// Borderless desktop fullscreen, or windowed; a no-op headless.
+pub fn set_fullscreen(on: bool) -> Result<(), PlatError> {
+    result(plat_set_fullscreen(if on { 1 } else { 0 }))
+}
+
+/// The size the scene renders at before the retro post-process: 480x270 by default, at most 1920x1080.
+pub fn gpu_set_internal_size(w: u32, h: u32) -> Result<(), PlatError> {
+    result(plat_gpu_set_internal_size(w, h))
+}
+
+/// Validates and runs one command buffer (specs/0007-render-audio.md), then presents.
+pub fn gpu_submit(cmds: &[u8]) -> Result<(), PlatError> {
+    result(plat_gpu_submit(cmds))
+}
+
+/// The last frame after post-processing, as RGBA8 at the internal size, into `dst`.
+pub fn gpu_readback(dst: &mut [u8]) -> Result<(), PlatError> {
+    result(plat_gpu_readback(dst))
+}
+
+/// "driver name; version; info" from the GPU device (at most 256 bytes); empty before `init`.
+pub fn gpu_driver_info() -> String {
+    let mut bytes = [0u8; 256];
+    let n = plat_gpu_driver_info(&mut bytes).min(bytes.len());
+    String::from_utf8_lossy(bytes.split_at(n).0).into_owned()
+}
+
+/// Nanoseconds spent creating the GPU device and claiming the window, then creating pipelines.
+pub fn gpu_init_times() -> Result<(u64, u64), PlatError> {
+    let mut out = [0u64; 2];
+    result(plat_gpu_init_times(&mut out))?;
+    Ok((out[0], out[1]))
+}
+
+/// The least `ulimit -s` that `main`'s 2 MiB of foreign stack leaves enough room in (specs/0008-platform.md).
+pub const MIN_STACK: u64 = 8 * 1024 * 1024;
+
+/// PLT001 if a soft stack limit of `soft` bytes is below `MIN_STACK`.
+pub fn stack_problem(soft: u64) -> Option<Diagnostic> {
+    if soft >= MIN_STACK {
+        return None;
+    }
+    Some(Diagnostic {
+        code: *b"PLT001",
+        severity: Severity::Error,
+        file: String::new(),
+        line: 0,
+        col: 0,
+        message: String::from("ulimit -s is below 8 MiB, and foreign code gets 2 MiB of the main thread's stack"),
+        fix: String::from("run `ulimit -s 16384` in the shell first, as the packaged run.sh does"),
+        edits: Vec::new(),
+    })
+}
+
+/// The soft stack limit, read from `/proc/self/limits`: PLT001 if it is below 8 MiB, `None` if it is enough or can't
+/// be read. Rattle's std doesn't let a program read `RLIMIT_STACK` with prlimit64.
+#[unconfined]
+pub fn check_stack_limit() -> Option<Diagnostic> {
+    let text = std::fs::read_to_string("/proc/self/limits").ok()?;
+    stack_problem(soft_stack_limit(&text)?)
+}

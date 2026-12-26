@@ -1,0 +1,255 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The codes of platform/shim.h as types (specs/0008-platform.md), with no FFI: the init flags, the errors that
+//! `plat_*` functions return, and the keys, pad buttons, axes and events of the 4-word records that `plat_poll`
+//! writes. `decode` checks a record, so nothing that C writes reaches the engine unchecked.
+
+#![total]
+
+/// The ABI version that engine/platform_ffi declares; `plat_abi_version` has to return it.
+pub const ABI_VERSION: u32 = 1;
+
+/// `plat_init`'s flags: no window, rendering offscreen and audio dropped.
+pub const HEADLESS: u32 = 1;
+pub const NO_AUDIO: u32 = 2;
+pub const VSYNC: u32 = 4;
+/// SDL_GPU's debug mode, and Vulkan validation if present.
+pub const GPU_DEBUG: u32 = 8;
+
+/// The words in one record of `plat_poll`: kind, code, value (an `i32`'s bits) and device.
+pub const EVENT_WORDS: usize = 4;
+
+/// What a negative result of a `plat_*` function means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlatError {
+    Arg,
+    State,
+    Sdl,
+    Gpu,
+    Handle,
+    Cmd,
+    Io,
+    Full,
+    /// A negative result that the ABI doesn't name.
+    Other,
+}
+
+impl PlatError {
+    /// The value that `shim.h` gives the error; -9 for `Other`.
+    pub fn code(self) -> i32 {
+        match self {
+            PlatError::Arg => -1,
+            PlatError::State => -2,
+            PlatError::Sdl => -3,
+            PlatError::Gpu => -4,
+            PlatError::Handle => -5,
+            PlatError::Cmd => -6,
+            PlatError::Io => -7,
+            PlatError::Full => -8,
+            PlatError::Other => -9,
+        }
+    }
+}
+
+/// A `plat_*` function's `int32_t` result: `PLAT_OK` (0) or above is success, and a negative one its error.
+pub fn result(code: i32) -> Result<(), PlatError> {
+    match code {
+        -1 => Err(PlatError::Arg),
+        -2 => Err(PlatError::State),
+        -3 => Err(PlatError::Sdl),
+        -4 => Err(PlatError::Gpu),
+        -5 => Err(PlatError::Handle),
+        -6 => Err(PlatError::Cmd),
+        -7 => Err(PlatError::Io),
+        -8 => Err(PlatError::Full),
+        c if c < 0 => Err(PlatError::Other),
+        _ => Ok(()),
+    }
+}
+
+/// The keys that `plat_poll` reports, from SDL scancodes, so they don't depend on the keyboard's layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Left,
+    Right,
+    Up,
+    Down,
+    Space,
+    Return,
+    Escape,
+    Tab,
+    Backspace,
+    LShift,
+    LCtrl,
+    LAlt,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Num0,
+    Num1,
+    Num2,
+    Num3,
+    Num4,
+    Num5,
+    Num6,
+    Num7,
+    Num8,
+    Num9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+/// Every key, key code `c` being `KEYS[c - 1]`.
+pub const KEYS: [Key; 60] = [
+    Key::Left, Key::Right, Key::Up, Key::Down, Key::Space, Key::Return, Key::Escape, Key::Tab, Key::Backspace,
+    Key::LShift, Key::LCtrl, Key::LAlt, Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H, Key::I,
+    Key::J, Key::K, Key::L, Key::M, Key::N, Key::O, Key::P, Key::Q, Key::R, Key::S, Key::T, Key::U, Key::V, Key::W,
+    Key::X, Key::Y, Key::Z, Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7,
+    Key::Num8, Key::Num9, Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10,
+    Key::F11, Key::F12,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PadButton {
+    South,
+    East,
+    West,
+    North,
+    Back,
+    Start,
+    LShoulder,
+    RShoulder,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+    LStick,
+    RStick,
+}
+
+/// Every pad button, code `c` being `PAD_BUTTONS[c - 1]`.
+pub const PAD_BUTTONS: [PadButton; 14] = [
+    PadButton::South, PadButton::East, PadButton::West, PadButton::North, PadButton::Back, PadButton::Start,
+    PadButton::LShoulder, PadButton::RShoulder, PadButton::DpadUp, PadButton::DpadDown, PadButton::DpadLeft,
+    PadButton::DpadRight, PadButton::LStick, PadButton::RStick,
+];
+
+/// The gamepad axes: the sticks from -32768 to 32767, and the triggers from 0 to 32767.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    LX,
+    LY,
+    RX,
+    RY,
+    LT,
+    RT,
+}
+
+/// Every axis, code `c` being `AXES[c - 1]`.
+pub const AXES: [Axis; 6] = [Axis::LX, Axis::LY, Axis::RX, Axis::RY, Axis::LT, Axis::RT];
+
+/// One record of `plat_poll`. A gamepad's device is its SDL joystick id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    KeyDown(Key),
+    KeyUp(Key),
+    PadDown { button: PadButton, device: u32 },
+    PadUp { button: PadButton, device: u32 },
+    PadAxis { axis: Axis, value: i32, device: u32 },
+    PadAdded { device: u32 },
+    PadRemoved { device: u32 },
+    Quit,
+    /// The window's new size in pixels.
+    Resize { width: u32, height: u32 },
+    /// Whether the window has the focus.
+    Focus(bool),
+}
+
+/// The entry for code `c`, counted from 1, of a table, if there is one.
+fn entry<T: Copy>(table: &[T], c: u32) -> Option<T> {
+    if c == 0 || c as usize > table.len() {
+        return None;
+    }
+    Some(table[c as usize - 1])
+}
+
+/// The `i32` whose bits `v` is.
+fn signed(v: u32) -> i32 {
+    if v < 2147483648 { v as i32 } else { -((4294967295 - v) as i32) - 1 }
+}
+
+/// The event that the record `[kind, code, value, device]` is, or `None` if its kind or code is one the ABI doesn't
+/// have, or its value is out of range: an axis outside its range, or a focus other than 0 or 1.
+pub fn decode(kind: u32, code: u32, value: u32, device: u32) -> Option<Event> {
+    match kind {
+        1 => Some(Event::KeyDown(entry(&KEYS, code)?)),
+        2 => Some(Event::KeyUp(entry(&KEYS, code)?)),
+        3 => Some(Event::PadDown { button: entry(&PAD_BUTTONS, code)?, device }),
+        4 => Some(Event::PadUp { button: entry(&PAD_BUTTONS, code)?, device }),
+        5 => {
+            let axis = entry(&AXES, code)?;
+            let v = signed(value);
+            let least = if axis == Axis::LT || axis == Axis::RT { 0 } else { -32768 };
+            if v < least || v > 32767 {
+                return None;
+            }
+            Some(Event::PadAxis { axis, value: v, device })
+        }
+        6 => Some(Event::PadAdded { device }),
+        7 => Some(Event::PadRemoved { device }),
+        8 => Some(Event::Quit),
+        9 => Some(Event::Resize { width: code, height: value }),
+        10 if value <= 1 => Some(Event::Focus(value == 1)),
+        _ => None,
+    }
+}
+
+/// The soft limit on the main thread's stack in the text of `/proc/self/limits`, in bytes, `u64::MAX` for
+/// unlimited; `None` without a "Max stack size" line whose soft limit reads. Rattle's std doesn't let a program read
+/// `RLIMIT_STACK` with prlimit64, so binaries on the platform read it here.
+pub fn soft_stack_limit(limits: &str) -> Option<u64> {
+    for line in limits.split('\n') {
+        if let Some(rest) = line.strip_prefix("Max stack size") {
+            let soft = rest.split_ascii_whitespace().next()?;
+            return if soft == "unlimited" { Some(u64::MAX) } else { soft.parse::<u64>().ok() };
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

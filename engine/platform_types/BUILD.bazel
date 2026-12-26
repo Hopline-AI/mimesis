@@ -1,0 +1,17 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The platform's codes as types, with no FFI: keys, pad buttons, axes, events and errors, and decoding the records that
+# plat_poll writes (specs/0008-platform.md).
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "platform_types",
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":platform_types",
+)

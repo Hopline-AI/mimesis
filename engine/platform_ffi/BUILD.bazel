@@ -1,0 +1,61 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The extern "C" block that mirrors platform/shim.h, its wrappers and the stack-limit check (specs/0008-platform.md).
+# A crate with an extern block names its library in cc_deps, so there are two targets over the same source, both the
+# crate `platform_ffi` (the part of a name before its dot): `platform_ffi` on the null shim, for binaries that need
+# neither SDL3 nor Vulkan, and `platform_ffi.sdl` on SDL3. The aliases are the names that other packages use.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+DEPS = [
+    "//engine/diag",
+    "//engine/platform_types",
+    "@rattle//library/std",
+]
+
+rattle_library(
+    name = "platform_ffi.sdl",
+    cc_deps = ["//platform:shim_sdl3"],
+    root = "src/lib.rt",
+    deps = DEPS,
+)
+
+rattle_library(
+    name = "platform_ffi",
+    cc_deps = ["//platform:shim_null"],
+    root = "src/lib.rt",
+    deps = DEPS,
+)
+
+alias(
+    name = "platform_ffi_sdl",
+    actual = ":platform_ffi.sdl",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "platform_ffi_null",
+    actual = ":platform_ffi",
+    visibility = ["//visibility:public"],
+)
+
+# Prints the ABI version 1, after the stack check.
+rattle_binary(
+    name = "abi_check",
+    axioms = ["platform_ffi::*"],
+    cc_deps = ["//platform:shim_null"],
+    foreign_stack = 2097152,
+    root = "src/abi_check.rt",
+    deps = DEPS + [":platform_ffi"],
+)
+
+# Below 8 MiB of `ulimit -s`, abi_check exits with PLT001; at 8 MiB it prints the version.
+sh_test(
+    name = "stack_limit",
+    size = "small",
+    srcs = ["//scripts/tests:stack-limit-test.sh"],
+    args = ["$(rootpath :abi_check)"],
+    data = [":abi_check"],
+)
