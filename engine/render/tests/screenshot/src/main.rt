@@ -1,0 +1,179 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The screenshot path end to end on the GPU (specs/0007-render-audio.md, "Screenshot request API"): one lit
+//! triangle rendered headless at 64 × 36, marked with `Screenshots::request`, read back after submit, scaled by
+//! `to_image` at 1 and 4, and written as `shot.png` with `shot.png.json` into the directory given.
+//!   shot DIR
+//! Exit codes: 0 the shot checks out, 1 a stack limit below 8 MiB, 2 no DIR, 3 a platform failure, 4 a check failed,
+//! 5 the files could not be written.
+
+#![targets("x86_64-linux")]
+
+use components::Camera;
+use fixed::{Angle, Fx, Vec3};
+use gpu_cmd::format::{DrawMesh, FrameUniforms, MaterialDesc, Spot, Vertex};
+use gpu_cmd::{Fault, Registry, Writer};
+use render::{Image, Screenshots, Sidecar, sidecar_json, to_image};
+use std::io::Write;
+use std::string::String;
+use std::vec::Vec;
+
+const W: u32 = 64;
+const H: u32 = 36;
+const SCALE: u32 = 4;
+/// The clear colour, `0xAABBGGRR`, and its bytes in a readback.
+const CLEAR: u32 = 0xFF40_2010;
+const CLEAR_BYTES: [u8; 4] = [0x10, 0x20, 0x40, 0xFF];
+const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+/// One frame: a triangle facing the sun in the middle of the screen, lit white, then POST as a plain copy.
+fn frame() -> Result<Vec<u8>, Fault> {
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    let normal = [0, 0, 127, 0];
+    let white = [255, 255, 255, 255];
+    let verts = [
+        Vertex { pos: [-0.5, -0.5, 0.5], uv: [0.0, 0.0], normal, color: white },
+        Vertex { pos: [0.5, -0.5, 0.5], uv: [0.0, 0.0], normal, color: white },
+        Vertex { pos: [0.0, 0.5, 0.5], uv: [0.0, 0.0], normal, color: white },
+    ];
+    let mesh = w.mesh_create(&verts, &[0, 1, 2])?;
+    let lit = MaterialDesc { texture: 0, base_color: 0xFFFF_FFFF, emissive: 0, flags: 0 };
+    let material = w.material_set(0, &lit)?;
+    let off = Spot { pos: [0.0; 3], range: 0.0, dir: [0.0; 3], cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+    w.frame_uniforms(&FrameUniforms {
+        view_proj: IDENTITY,
+        inv_view_proj: IDENTITY,
+        camera_pos: [0.0, 0.0, 1.0],
+        time_s: 0.0,
+        ambient: [0.2, 0.2, 0.2],
+        sun_dir: [0.0, 0.0, 1.0],
+        sun_color: [0.6, 0.4, 0.2],
+        fog_color: [0.0; 3],
+        fog_on: false,
+        fog_start: 0.0,
+        fog_end: 0.0,
+        spot_count: 0,
+        spots: [off, off, off, off],
+    })?;
+    w.pass_begin(0, CLEAR, 3)?;
+    let tint = 0xFFFF_FFFF;
+    let draw = DrawMesh { mesh, material, first_index: 0, index_count: 3, tint, flags: 0, model: IDENTITY };
+    w.draw_mesh(&draw)?;
+    w.pass_begin(1, 0, 0)?;
+    w.post(0, 0)?;
+    w.end()?;
+    Ok(w.finish().0)
+}
+
+/// How many pixels of `rgba` are not the clear colour.
+#[partial]
+fn drawn(rgba: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut rest = rgba;
+    while rest.len() >= 4 {
+        let (pixel, more) = rest.split_at(4);
+        if pixel != &CLEAR_BYTES[..] {
+            n = n.saturating_add(1);
+        }
+        rest = more;
+    }
+    n
+}
+
+/// Whether `big` is `small` with every pixel a `SCALE` × `SCALE` block, checked pixel by pixel.
+#[partial]
+fn scaled(small: &Image, big: &Image) -> bool {
+    if big.w != small.w.saturating_mul(SCALE) || big.h != small.h.saturating_mul(SCALE) {
+        return false;
+    }
+    for y in 0..big.h as usize {
+        for x in 0..big.w as usize {
+            let b = y.saturating_mul(big.w as usize).saturating_add(x).saturating_mul(4);
+            let (sx, sy) = (x / SCALE as usize, y / SCALE as usize);
+            let s = sy.saturating_mul(small.w as usize).saturating_add(sx).saturating_mul(4);
+            if big.rgba.get(b..b.saturating_add(4)) != small.rgba.get(s..s.saturating_add(4)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[unconfined]
+fn say(line: String) {
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    if let Some(d) = platform_ffi::check_stack_limit() {
+        let mut line = Vec::new();
+        diag::write_json(&d, &mut line);
+        let _ = std::io::stderr().write_all(line.as_slice());
+        return 1;
+    }
+    let Some(dir) = std::env::args().nth(1) else {
+        say(format!("usage: shot DIR\n"));
+        return 2;
+    };
+    if platform_ffi::init(platform_types::HEADLESS, W, H, b"").is_err() {
+        say(format!("shot: {}\n", platform_ffi::last_error()));
+        return 3;
+    }
+    let mut shots = Screenshots::new();
+    shots.request(1);
+    let Ok(bytes) = frame() else {
+        say(format!("shot: the writer refused the frame\n"));
+        platform_ffi::shutdown();
+        return 4;
+    };
+    if platform_ffi::gpu_submit(&bytes).is_err() {
+        say(format!("shot: plat_gpu_submit: {}\n", platform_ffi::last_error()));
+        platform_ffi::shutdown();
+        return 3;
+    }
+    let mut rgba = Vec::new();
+    rgba.resize((W * H * 4) as usize, 0u8);
+    if shots.take() != Some(1) || platform_ffi::gpu_readback(&mut rgba).is_err() {
+        say(format!("shot: plat_gpu_readback: {}\n", platform_ffi::last_error()));
+        platform_ffi::shutdown();
+        return 3;
+    }
+    platform_ffi::shutdown();
+    let (Some(one), Some(four)) = (to_image(&rgba, W, H, 1), to_image(&rgba, W, H, SCALE)) else {
+        say(format!("shot: to_image refused a {W} x {H} readback\n"));
+        return 4;
+    };
+    let lit = drawn(&one.rgba);
+    let total = (W * H) as usize;
+    let sized = four.w == W * SCALE && four.h == H * SCALE;
+    if one.rgba != rgba || !sized || !scaled(&one, &four) || lit == 0 || lit == total {
+        say(format!("shot: {lit} of {total} pixels drawn, {} x {} at scale {SCALE}\n", four.w, four.h));
+        return 4;
+    }
+    let mut png = Vec::new();
+    let camera = Camera {
+        pos: Vec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ONE },
+        target: Vec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO },
+        fov: Angle { bam: 16384 },
+        near: Fx { raw: 6554 },
+        far: Fx { raw: 100 * 65536 },
+    };
+    let sidecar = Sidecar { tick: 1, camera, scale: SCALE, hud_boxes: Vec::new(), draws: 1, tris: 1 };
+    let mut json = Vec::new();
+    sidecar_json(&sidecar, &mut json);
+    json.push(b'\n');
+    let path = format!("{dir}/shot.png");
+    if pngenc::encode_rgba8(four.w, four.h, &four.rgba, &mut png).is_err()
+        || std::fs::write(&path, &png).is_err()
+        || std::fs::write(format!("{path}.json"), &json).is_err()
+    {
+        say(format!("shot: could not write {path}\n"));
+        return 5;
+    }
+    let done = format!("{lit} of {total} pixels drawn; {path} is {} x {}\n", four.w, four.h);
+    let _ = std::io::stdout().write_all(done.as_bytes());
+    0
+}
