@@ -212,3 +212,102 @@ fn scene_tools_refuse_paths_outside_the_game_directory_and_missing_files() {
     assert!(c.failed && s.project.is_none());
     assert!(inside("scenes/a.scene") && !inside("a\\b") && !inside("./a") && !inside(""));
 }
+
+/// A prefab of three entities, the wheel a child of the bike and the hub of the wheel, and a scene with room for four.
+fn bike_files() -> FileMap {
+    let mut files = FileMap::new();
+    files.insert(b"prefabs/bike.scene", b"mimesis-scene 1\nentity bike\n  Transform pos=(1,0,0) scale=2\n  \
+                                           Name text=\"bike\"\nentity wheel parent bike from \"wheel.scene\"\n");
+    files.insert(b"prefabs/wheel.scene", b"mimesis-scene 1\nentity wheel\n  Transform pos=(0,0.5,0)\n\
+                                            entity hub parent wheel\n  Transform pos=(0,0,0.25)\n");
+    files.insert(b"scenes/four.scene", b"mimesis-scene 1\ncapacity entities 4\nentity marker\n  Transform\n");
+    files
+}
+
+/// Every entity `entity_query` finds, a line each as `index:generation components`.
+fn everything(s: &mut Server) -> String {
+    let out = ok(s, "entity_query", "{\"fields\":[\"Transform\",\"GlobalTransform\",\"Parent\",\"Name\"]}");
+    let Ok(list) = get_array(&out, "", "entities") else {
+        panic!();
+    };
+    let mut rows = String::new();
+    for e in list {
+        let Ok(comps) = get_object(e, "", "components") else {
+            panic!();
+        };
+        rows.push_str(&format!("{} {}\n", text(e, "entity"), String::from_utf8_lossy(&json::write(comps))));
+    }
+    rows
+}
+
+#[test]
+fn entity_spawn_spawns_a_prefab_with_its_parents_under_its_root() {
+    let (mut s, files) = (Server::new("test"), bike_files());
+    assert!(!tool(&mut s, &files, "scene_load", "{\"path\":\"scenes/four.scene\"}").failed);
+    // The root takes the call's components on top of its own; the wheel, from a prefab of its own, keeps its parent.
+    let args = "{\"prefab\":\"prefabs/bike.scene\",\"components\":{\"Transform\":{\"pos\":[0,0,5]}}}";
+    let c = tool(&mut s, &files, "entity_spawn", args);
+    assert!(!c.failed && text(&c.out, "entity") == "1:0");
+    let want = "0:0 {\"Transform\":{\"pos\":[0,0,0],\"rot\":[0,0,0,1],\"scale\":1},\
+                \"GlobalTransform\":{\"pos\":[0,0,0],\"rot\":[0,0,0,1],\"scale\":1}}\n\
+                1:0 {\"Transform\":{\"pos\":[0,0,5],\"rot\":[0,0,0,1],\"scale\":2},\
+                \"GlobalTransform\":{\"pos\":[0,0,5],\"rot\":[0,0,0,1],\"scale\":2},\"Name\":{\"text\":\"bike\"}}\n\
+                2:0 {\"Transform\":{\"pos\":[0,0.5,0],\"rot\":[0,0,0,1],\"scale\":1},\
+                \"GlobalTransform\":{\"pos\":[0,1,5],\"rot\":[0,0,0,1],\"scale\":2},\"Parent\":{\"entity\":\"1:0\"}}\n\
+                3:0 {\"Transform\":{\"pos\":[0,0,0.25],\"rot\":[0,0,0,1],\"scale\":1},\
+                \"GlobalTransform\":{\"pos\":[0,1,5.5],\"rot\":[0,0,0,1],\"scale\":2},\"Parent\":{\"entity\":\"2:0\"}}\n";
+    assert!(everything(&mut s) == want);
+    // Moving the root moves the wheel; removing it removes all three.
+    ok(&mut s, "entity_set", "{\"entity\":\"1:0\",\"components\":{\"Transform\":{\"pos\":[0,0,0]}}}");
+    assert!(everything(&mut s).contains("2:0 {\"Transform\":{\"pos\":[0,0.5,0],\"rot\":[0,0,0,1],\"scale\":1},\
+                                         \"GlobalTransform\":{\"pos\":[0,1,0]"));
+    ok(&mut s, "entity_remove", "{\"entity\":\"1:0\"}");
+    assert!(everything(&mut s).lines().count() == 1);
+    // Without components the prefab's own are kept.
+    let c = tool(&mut s, &files, "entity_spawn", "{\"prefab\":\"prefabs/bike.scene\"}");
+    assert!(!c.failed && everything(&mut s).contains("{\"Transform\":{\"pos\":[1,0,0]"));
+}
+
+#[test]
+fn entity_spawn_refuses_a_prefab_it_cant_use_and_spawns_nothing() {
+    let (mut s, mut files) = (Server::new("test"), bike_files());
+    assert!(!tool(&mut s, &files, "scene_load", "{\"path\":\"scenes/four.scene\"}").failed);
+    files.insert(b"prefabs/broken.scene", b"mimesis-scene 1\nentity a\n  Transform\nentity b from \"none.scene\"\n");
+    files.insert(b"prefabs/capped.scene", b"mimesis-scene 1\ncapacity entities 4\nentity a\n");
+    files.insert(b"prefabs/empty.scene", b"mimesis-scene 1\n");
+    // Each with the code and file of its diagnostic: a problem with the prefab is the prefab's.
+    let cases = [
+        ("{\"prefab\":\"../bike.scene\"}", "MCP001", ""),
+        ("{\"prefab\":\"/prefabs/bike.scene\"}", "MCP001", ""),
+        ("{\"prefab\":\"prefabs/none.scene\"}", "MCP002", "prefabs/none.scene"),
+        ("{\"prefab\":\"prefabs/broken.scene\"}", "SCN014", "prefabs/broken.scene"),
+        ("{\"prefab\":\"prefabs/capped.scene\"}", "SCN019", "prefabs/capped.scene"),
+        ("{\"prefab\":\"prefabs/empty.scene\"}", "SCN018", "prefabs/empty.scene"),
+        ("{\"prefab\":\"prefabs/bike.scene\",\"components\":{\"Camera\":{\"fov\":500}}}", "SCN007", ""),
+        ("{\"prefab\":\"prefabs/bike.scene\",\"components\":[]}", "MCP001", ""),
+        ("{}", "MCP001", ""),
+    ];
+    for (args, code, file) in cases {
+        let c = tool(&mut s, &files, "entity_spawn", args);
+        assert!(c.failed, "{args}");
+        let Ok(ds) = get_array(&c.out, "", "diagnostics") else {
+            panic!();
+        };
+        let got = match ds.first() {
+            Some(d) => (text(d, "code"), text(d, "file")),
+            None => (String::new(), String::new()),
+        };
+        assert!(got.0 == code && got.1 == file, "{args}: {} {}", got.0, got.1);
+        assert!(everything(&mut s).lines().count() == 1, "{args}");
+    }
+    // Three entities fit once, not twice: the second is refused whole.
+    assert!(!tool(&mut s, &files, "entity_spawn", "{\"prefab\":\"prefabs/bike.scene\"}").failed);
+    let c = tool(&mut s, &files, "entity_spawn", "{\"prefab\":\"prefabs/bike.scene\"}");
+    assert!(c.failed && everything(&mut s).lines().count() == 4);
+    // Room for the entities but not their Transforms: the copies made before the full one are taken back too.
+    files.insert(b"scenes/tight.scene", b"mimesis-scene 1\ncapacity entities 8\ncapacity Transform 3\nentity marker\n  \
+                                          Transform\n");
+    assert!(!tool(&mut s, &files, "scene_load", "{\"path\":\"scenes/tight.scene\"}").failed);
+    let c = tool(&mut s, &files, "entity_spawn", "{\"prefab\":\"prefabs/bike.scene\"}");
+    assert!(c.failed && everything(&mut s).lines().count() == 1);
+}

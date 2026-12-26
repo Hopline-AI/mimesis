@@ -322,7 +322,7 @@ impl Server {
                 Err(ds) => Err(ds),
             }
         } else if name == tools_scene::ENTITY_SPAWN.name {
-            tools_scene::entity_spawn(p, args)
+            tools_scene::entity_spawn(p, files, args)
         } else if name == tools_scene::ENTITY_QUERY.name {
             tools_scene::entity_query(p, args)
         } else if name == tools_scene::ENTITY_SET.name {
