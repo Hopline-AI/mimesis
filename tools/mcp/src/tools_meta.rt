@@ -1,13 +1,23 @@
 // Copyright 2026 Hopline Private Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The tools about the server itself (specs/0010-agent-interface.md, "MCP server"): `diagnostics_list`.
+//! The tools about the server itself (specs/0010-agent-interface.md, "MCP server"): `diagnostics_list` and
+//! `budget_report`.
 
 use crate::server::{bad_arguments, entry_json, only, Tool};
+use crate::tools_scene::{one, unusable, Outcome};
+use crate::tools_sim::compare;
 use agent_diag::Ring;
 use diag::{Diagnostic, Severity};
-use json::{get_str, get_u64, present, Json, ObjectBuilder};
+use json::{get_object, get_str, get_u64, present, Json, Number, ObjectBuilder};
+use scene::Files;
+use std::string::String;
 use std::vec::Vec;
+
+/// The budgets, and the values `mimesis bench` last measured (specs/0012-benchmarks.md, "Budgets"), relative to the
+/// directory the server runs in.
+pub const BUDGETS: &str = "bench/budgets.toml";
+pub const MEASURED: &str = "bench/out/measured.json";
 
 pub const DIAGNOSTICS_LIST: Tool = Tool {
     name: "diagnostics_list",
@@ -56,5 +66,321 @@ pub fn diagnostics_list(ring: &Ring, args: &Json) -> Result<Json, Diagnostic> {
     let mut o = ObjectBuilder::new();
     o.value("diagnostics", Json::Array(list));
     o.u64("next_seq", ring.next_seq());
+    Ok(o.finish())
+}
+
+pub const BUDGET_REPORT: Tool = Tool {
+    name: "budget_report",
+    title: "Report budgets",
+    description: "Each budget in bench/budgets.toml, in its order: the value bench/out/measured.json holds for it \
+                  (null if unmeasured), its max (null for a budget that is only reported), the unit its name ends in, \
+                  and whether it is met. Run `mimesis bench` first to measure. Reads both files from the directory the \
+                  server runs in: the repository's root.",
+    input: "{\"type\":\"object\",\"properties\":{\
+            \"suite\":{\"type\":\"string\",\"description\":\"keep only the budgets named <suite>.<anything>, such as \
+            memory; all if not given\"}},\
+            \"additionalProperties\":false}",
+    output: "{\"type\":\"object\",\"properties\":{\
+             \"metrics\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\
+             \"name\":{\"type\":\"string\"},\"value\":{\"type\":[\"number\",\"null\"]},\
+             \"budget\":{\"type\":[\"number\",\"null\"]},\"unit\":{\"type\":\"string\"},\"ok\":{\"type\":\"boolean\"}},\
+             \"required\":[\"name\",\"value\",\"budget\",\"unit\",\"ok\"]}}},\
+             \"required\":[\"metrics\"]}",
+};
+
+/// One `[[budget]]` table, and the line it starts on.
+#[derive(Drop)]
+struct Budget {
+    line: u32,
+    id: Option<String>,
+    max: Option<Number>,
+    enforce: Option<String>,
+    required: bool,
+}
+
+/// A line of budgets.toml without its comment and the spaces around it.
+fn content(line: &[u8]) -> Vec<u8> {
+    let (mut out, mut spaces) = (Vec::new(), Vec::new());
+    let (mut quoted, mut escaped) = (false, false);
+    for &c in line {
+        if !quoted && c == b'#' {
+            break;
+        }
+        if escaped {
+            escaped = false;
+        } else if quoted && c == b'\\' {
+            escaped = true;
+        } else if c == b'"' {
+            quoted = !quoted;
+        }
+        if c == b' ' || c == b'\t' || c == b'\r' {
+            if !out.is_empty() {
+                spaces.push(c);
+            }
+        } else {
+            out.extend_from_slice(&spaces);
+            spaces.clear();
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `key = value`'s key and value, without the spaces around them; `None` without a `=`.
+fn key_value(line: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (mut key, mut value) = (Vec::new(), Vec::new());
+    let mut seen = false;
+    for &c in line {
+        if seen {
+            value.push(c);
+        } else if c == b'=' {
+            seen = true;
+        } else {
+            key.push(c);
+        }
+    }
+    if seen { Some((content(&key), content(&value))) } else { None }
+}
+
+/// What the line that starts a table holds; `None` for a key.
+fn header(line: &[u8]) -> Option<bool> {
+    if line.is_empty() || line[0] != b'[' {
+        None
+    } else {
+        Some(line == "[[budget]]".as_bytes())
+    }
+}
+
+/// The budget's id, enforce and max as `check-budgets.py` requires them: `None` for its max if it is only reported.
+fn checked(b: &Budget) -> Result<(String, Option<Number>, bool), (u32, String)> {
+    let Some(id) = &b.id else {
+        return Err((b.line, String::from("a budget has no id")));
+    };
+    let report = match &b.enforce {
+        Some(e) if e.as_str() == "report" => true,
+        Some(e) if e.as_str() == "gate" || e.as_str() == "bench" => false,
+        Some(e) => return Err((b.line, format!("budget {id}: enforce is \"{e}\", not one of gate, bench, report"))),
+        None => return Err((b.line, format!("budget {id}: it has no enforce"))),
+    };
+    if report {
+        return Ok((id.clone(), None, b.required));
+    }
+    match &b.max {
+        Some(m) => Ok((id.clone(), Some(m.clone()), b.required)),
+        None => Err((b.line, format!("budget {id}: enforce = \"gate\" or \"bench\" needs a numeric max"))),
+    }
+}
+
+/// The budgets in budgets.toml, each as `checked` gives it, in the subset of TOML that 0012's example uses: `#`
+/// comments, `[[budget]]` tables, and `key = value` with a string, number or boolean written as JSON writes it.
+/// Other tables and keys are skipped. Or the line that is wrong and why.
+fn read_budgets(text: &[u8]) -> Result<Vec<(String, Option<Number>, bool)>, (u32, String)> {
+    let mut list = Vec::new();
+    let mut table: Option<Budget> = None;
+    let (mut schema, mut skip) = (false, false);
+    let mut number: u32 = 0;
+    let mut raw = Vec::new();
+    let mut k: usize = 0;
+    while k <= text.len() {
+        if k < text.len() && text[k] != b'\n' {
+            raw.push(text[k]);
+            k += 1;
+            continue;
+        }
+        k = k.saturating_add(1);
+        number = number.saturating_add(1);
+        let line = content(&raw);
+        raw.clear();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(budget) = header(&line) {
+            if let Some(b) = &table {
+                list.push(checked(b)?);
+            }
+            table = if budget { Some(Budget { line: number, id: None, max: None, enforce: None, required: false }) } else { None };
+            skip = !budget;
+            continue;
+        }
+        let Some((key, value)) = key_value(&line) else {
+            return Err((number, String::from("wanted [[budget]] or key = value")));
+        };
+        let known = if skip {
+            false
+        } else if table.is_none() {
+            key == "schema".as_bytes()
+        } else {
+            key == "id".as_bytes() || key == "max".as_bytes() || key == "enforce".as_bytes() || key == "required".as_bytes()
+        };
+        if !known {
+            continue;
+        }
+        let v = json::read(&value);
+        match &mut table {
+            None => match v {
+                Some(Json::String(s)) if s.as_str() == "mimesis-budgets/1" => schema = true,
+                _ => return Err((number, String::from("schema is not \"mimesis-budgets/1\""))),
+            },
+            Some(b) => {
+                if key == "max".as_bytes() {
+                    let Some(Json::Number(n)) = v else {
+                        return Err((number, String::from("max is not a number written as JSON writes it")));
+                    };
+                    b.max = Some(n);
+                } else if key == "required".as_bytes() {
+                    let Some(Json::Bool(r)) = v else {
+                        return Err((number, String::from("required is not true or false")));
+                    };
+                    b.required = r;
+                } else {
+                    let Some(Json::String(s)) = v else {
+                        return Err((number, String::from("wanted a \"string\" without escapes other than JSON's")));
+                    };
+                    if key == "id".as_bytes() {
+                        b.id = Some(s);
+                    } else {
+                        b.enforce = Some(s);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(b) = &table {
+        list.push(checked(b)?);
+    }
+    if !schema {
+        return Err((1, String::from("schema = \"mimesis-budgets/1\" is missing")));
+    }
+    Ok(list)
+}
+
+/// The values in measured.json by name, or why they can't be used.
+fn read_measured(text: &[u8]) -> Result<Vec<(String, Number)>, String> {
+    let Some(doc) = json::read(text) else {
+        return Err(String::from("it isn't JSON"));
+    };
+    match get_str(&doc, "", "schema") {
+        Ok(s) if s == "mimesis-measured/1" => {}
+        _ => return Err(String::from("its schema is not \"mimesis-measured/1\"")),
+    }
+    let values = match get_object(&doc, "", "values") {
+        Ok(v) => v,
+        Err(e) => return Err(e.message()),
+    };
+    let mut out = Vec::new();
+    if let Json::Object(members) = values {
+        for (name, v) in members {
+            let Json::Number(n) = v else {
+                return Err(format!("values.{name} is not a number"));
+            };
+            out.push((name.clone(), n.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// The unit a budget's name ends in, after the last `_` of its last part: `ms` for `startup.engine_ms`; empty if
+/// that part has no `_`.
+fn unit(name: &str) -> String {
+    let (mut unit, mut seen) = (String::new(), false);
+    for c in name.chars() {
+        if c == '.' || c == '_' {
+            unit.clear();
+            seen = c == '_';
+        } else {
+            unit.push(c);
+        }
+    }
+    if seen { unit } else { String::new() }
+}
+
+/// Whether `name` is `<suite>.<anything>`.
+fn in_suite(name: &str, suite: &str) -> bool {
+    let (a, b) = (name.as_bytes(), suite.as_bytes());
+    if a.len() <= b.len() || a[b.len()] != b'.' {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// MCP002 for a file of the budgets that can't be read or used, at `line` if it is known.
+fn unreadable(path: &str, line: u32, why: &str) -> Vec<Diagnostic> {
+    let mut d = unusable(path.as_bytes(), "read");
+    d.line = line;
+    if !why.is_empty() {
+        d.message = format!("can't use {path}: {why}");
+    }
+    d.fix = String::from("run the server from the repository's root, and `mimesis bench` to measure; a missing \
+                          bench/budgets.toml means the owner hasn't committed the budgets yet");
+    one(d)
+}
+
+pub fn budget_report<F: Files>(files: &F, args: &Json) -> Outcome {
+    if let Err(d) = only(args, &["suite"]) {
+        return Err(one(d));
+    }
+    let suite = if present(args, "suite") {
+        match get_str(args, "arguments", "suite") {
+            Ok(s) => Some(s),
+            Err(e) => return Err(one(bad_arguments(e.message()))),
+        }
+    } else {
+        None
+    };
+    let Some(text) = files.read(BUDGETS.as_bytes()) else {
+        return Err(unreadable(BUDGETS, 0, ""));
+    };
+    let budgets = match read_budgets(&text) {
+        Ok(b) => b,
+        Err((line, why)) => return Err(unreadable(BUDGETS, line, &format!("line {line}: {why}"))),
+    };
+    let measured = match files.read(MEASURED.as_bytes()) {
+        None => Vec::new(),
+        Some(text) => match read_measured(&text) {
+            Ok(m) => m,
+            Err(why) => return Err(unreadable(MEASURED, 0, &why)),
+        },
+    };
+    let mut metrics = Vec::new();
+    for (name, max, required) in budgets.iter() {
+        if let Some(s) = suite {
+            if !in_suite(name, s) {
+                continue;
+            }
+        }
+        let mut value: Option<&Number> = None;
+        for (n, v) in measured.iter() {
+            if n == name {
+                value = Some(v);
+            }
+        }
+        let ok = match (value, max) {
+            (_, None) => true,
+            (Some(v), Some(m)) => compare(v.as_str().as_bytes(), m.as_str().as_bytes()) <= 0,
+            (None, Some(_)) => !*required,
+        };
+        let mut o = ObjectBuilder::new();
+        o.str("name", name.as_str());
+        match value {
+            Some(v) => o.value("value", Json::Number(v.clone())),
+            None => o.null("value"),
+        }
+        match max {
+            Some(m) => o.value("budget", Json::Number(m.clone())),
+            None => o.null("budget"),
+        }
+        o.str("unit", unit(name).as_str());
+        o.bool("ok", ok);
+        metrics.push(o.finish());
+    }
+    let mut o = ObjectBuilder::new();
+    o.value("metrics", Json::Array(metrics));
     Ok(o.finish())
 }
