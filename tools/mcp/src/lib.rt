@@ -53,8 +53,9 @@ fn write_file(path: &[u8], bytes: &[u8]) -> bool {
 }
 
 /// The files that the tool `line` calls reads, each once: for `scene_load`, the scene and the prefabs that it and
-/// they name; for `replay_record`, the same for the project's scene; for `replay_play` and `replay_hash`, the replay,
-/// its scene and prefabs, and the files that it pins. A file that can't be read is left out, for the tool to report.
+/// they name; for `entity_spawn`, the same for its prefab; for `replay_record`, the same for the project's scene; for
+/// `replay_play` and `replay_hash`, the replay, its scene and prefabs, and the files that it pins. A file that can't be
+/// read is left out, for the tool to report.
 #[partial]
 #[unconfined]
 pub fn preload(server: &Server, line: &[u8]) -> FileMap {
@@ -70,8 +71,11 @@ pub fn preload(server: &Server, line: &[u8]) -> FileMap {
     }
     let path = get_str(args, "arguments", "path").unwrap_or("");
     let mut queue: Vec<Vec<u8>> = Vec::new();
+    let prefab = get_str(args, "arguments", "prefab").unwrap_or("");
     if name == "scene_load" && inside(path) {
         queue.push(path.as_bytes().to_vec());
+    } else if name == "entity_spawn" && inside(prefab) {
+        queue.push(prefab.as_bytes().to_vec());
     } else if name == "replay_record" {
         if let Some(p) = &server.project {
             queue.push(p.path.clone());

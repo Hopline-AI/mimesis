@@ -15,7 +15,7 @@ use components::default_line;
 use diag::{Diagnostic, Severity};
 use ecs::Entity;
 use json::{get_array, get_object, get_str, get_u64, present, Json, ObjectBuilder};
-use scene::{despawn_recursive, load, propagate, save, CompLine, Files, Hierarchy, RawValue};
+use scene::{despawn_recursive, load, propagate, save, set_parent, CompLine, Files, Hierarchy, RawValue};
 use scene_doc::{line_problem, read, LineProblem};
 use std::string::String;
 use std::vec::Vec;
@@ -87,14 +87,16 @@ pub const SCENE_SAVE: Tool = Tool {
 pub const ENTITY_SPAWN: Tool = Tool {
     name: "entity_spawn",
     title: "Spawn an entity",
-    description: "Spawns an entity with these components; fields left out take their defaults. Only components that \
-                  scene files hold can be given. Nothing is spawned if any component is refused.",
+    description: "Spawns an entity with these components, or a prefab's entities with these components on top of its \
+                  root's; fields left out take their defaults. Only components that scene files hold can be given. \
+                  Answers with the entity, or the prefab's root. Nothing is spawned if any part is refused.",
     input: "{\"type\":\"object\",\"properties\":{\"components\":{\"type\":\"object\",\
             \"description\":\"components by name, each an object of fields as \
             components.schema.json describes them: metres, degrees, vectors as arrays\",\
             \"additionalProperties\":{\"type\":\"object\"}},\
-            \"prefab\":{\"type\":\"string\",\"description\":\"not available yet\"}},\
-            \"required\":[\"components\"],\"additionalProperties\":false}",
+            \"prefab\":{\"type\":\"string\",\"description\":\"a scene file inside the game directory, such as \
+            prefabs/bike.scene: its first entity is the root, and its other entities keep their parents\"}},\
+            \"anyOf\":[{\"required\":[\"components\"]},{\"required\":[\"prefab\"]}],\"additionalProperties\":false}",
     output: ENTITY_OUT,
 };
 
@@ -560,10 +562,146 @@ pub fn scene_save(p: &mut Option<Project>, args: &Json) -> Result<(Json, Vec<u8>
     Ok((o.finish(), path, bytes))
 }
 
-pub fn entity_spawn(p: &mut Option<Project>, args: &Json) -> Outcome {
+/// Where `spawn_prefab` says the scene that names the prefab is: the top of the game directory, so the prefab's path
+/// resolves as given.
+const SPAWNER: &str = "entity_spawn";
+
+/// The entities that `w` holds, by index.
+fn alive(w: &World) -> Vec<Entity> {
+    let mut out = Vec::new();
+    for index in 0..w.entities.capacity() {
+        if let Some((generation, true)) = w.entities.slot(index) {
+            out.push(Entity { index, generation });
+        }
+    }
+    out
+}
+
+/// A new entity in `w`, without components.
+fn spawn_one(w: &mut World) -> Option<Entity> {
+    w.entities.spawn().ok()
+}
+
+/// A copy in `w` of `prefab`'s entity `t`, with the components that scene files hold but without its parent.
+fn copy_of(w: &mut World, prefab: &World, t: Entity) -> Result<Entity, Vec<Diagnostic>> {
+    let Some(e) = spawn_one(w) else {
+        let fix = "raise the scene file's `capacity entities` line and load it again";
+        return Err(refuse_with("the scene has no room for the prefab's entities", fix));
+    };
+    let mut lines = b"mimesis-scene 1\nentity e\n".to_vec();
+    write_entity(prefab, t, &mut lines);
+    let doc = match read(&lines) {
+        Ok(doc) => doc,
+        Err(ds) => {
+            w.despawn(e);
+            return Err(ds);
+        }
+    };
+    for ent in doc.entities {
+        for c in ent.comps {
+            if let Err(d) = apply_comp(w, e, &c) {
+                w.despawn(e);
+                return Err(one(placeless(d)));
+            }
+        }
+    }
+    Ok(e)
+}
+
+/// Makes `parent` the parent of `child`; false if the hierarchy refuses it.
+fn link(tree: &mut Hierarchy, w: &mut World, child: Entity, parent: Entity) -> bool {
+    set_parent(tree, &mut w.parent, child, Some(parent)).is_ok()
+}
+
+/// Gives every `GlobalTransform` of `w` from its `Transform` and parents.
+fn settle(tree: &mut Hierarchy, w: &mut World) {
+    propagate(tree, &w.transform, &w.parent, &mut w.global_transform);
+}
+
+/// Despawns `spawned`'s new entities: what `spawn_prefab` gives back when a later part is refused.
+fn undo(w: &mut World, spawned: &Vec<(Entity, Entity)>, ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    for (_, e) in spawned.iter() {
+        w.despawn(*e);
+    }
+    ds
+}
+
+/// The prefab at `path` spawned into the project as the scene loader would expand it, `comps` on top of its root's
+/// components, with its parents: its root, the first entity it gives. Nothing is spawned if any part is refused.
+fn spawn_prefab<F: Files>(w: &mut World, tree: &mut Hierarchy, files: &F, path: &str, comps: Option<&Json>)
+    -> Result<Entity, Vec<Diagnostic>>
+{
+    if files.read(path.as_bytes()).is_none() {
+        return Err(one(unusable(path.as_bytes(), "read the prefab")));
+    }
+    let cap = w.entities.capacity();
+    let mut text = format!("mimesis-scene 1\ncapacity entities {cap}\nentity root from ").into_bytes();
+    write_string(&mut text, path.as_bytes());
+    text.push(b'\n');
+    let mut prefab = match load(SPAWNER.as_bytes(), &text, files) {
+        Ok(world) => world,
+        Err(ds) => {
+            // A problem with the instance line is the prefab's.
+            let mut out = Vec::new();
+            for mut d in ds {
+                if d.file.as_str() == SPAWNER {
+                    d.file = String::from(path);
+                    d = placeless(d);
+                }
+                out.push(d);
+            }
+            return Err(out);
+        }
+    };
+    let list = alive(&prefab);
+    let Some(root) = list.first() else {
+        return Err(refuse(format!("arguments.prefab: \"{path}\" gives no entity")));
+    };
+    if let Some(c) = comps {
+        apply_all(&mut prefab, *root, c, true)?;
+    }
+    let mut spawned: Vec<(Entity, Entity)> = Vec::new();
+    for t in list.iter() {
+        match copy_of(w, &prefab, *t) {
+            Ok(e) => spawned.push((*t, e)),
+            Err(ds) => return Err(undo(w, &spawned, ds)),
+        }
+    }
+    for (t, e) in spawned.iter() {
+        let Some(p) = prefab.parent.get(*t) else {
+            continue;
+        };
+        let mut parent = None;
+        for (old, new) in spawned.iter() {
+            if *old == p.entity {
+                parent = Some(*new);
+            }
+        }
+        let linked = match parent {
+            Some(to) => link(tree, w, *e, to),
+            None => false,
+        };
+        if !linked {
+            return Err(undo(w, &spawned, refuse(String::from("the prefab's parents can't be kept in this scene"))));
+        }
+    }
+    settle(tree, w);
+    match spawned.first() {
+        Some((_, e)) => Ok(*e),
+        None => Err(refuse(format!("arguments.prefab: \"{path}\" gives no entity"))),
+    }
+}
+
+pub fn entity_spawn<F: Files>(p: &mut Option<Project>, files: &F, args: &Json) -> Outcome {
     known(args, &["components", "prefab"])?;
     if present(args, "prefab") {
-        return Err(refuse(String::from("arguments.prefab: spawning prefabs is not available yet; give components")));
+        let path = path_arg(args, "prefab")?;
+        let comps = if present(args, "components") { Some(object(args, "components")?) } else { None };
+        let project = held(p)?;
+        let root = spawn_prefab(&mut project.world, &mut project.tree, files, path, comps)?;
+        let mut o = ObjectBuilder::new();
+        o.str("entity", entity_text(root).as_str());
+        return Ok(o.finish());
     }
     let comps = object(args, "components")?;
     let project = held(p)?;
