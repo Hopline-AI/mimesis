@@ -1,0 +1,41 @@
+gpu_cmd version 1 total_len 1136 cmd_count 18
+@16 MESH_CREATE handle 0x1 vertices 3 indices 3
+  vertex 0 pos 0 0 -0.5 uv 0 1 normal -90 0 90 0 color 0xFF0000FF
+  vertex 1 pos 1 1 -0.5 uv 0.25 1 normal -90 0 90 0 color 0x00FF0000
+  vertex 2 pos 2 0 -0.5 uv 0.5 1 normal -90 0 90 0 color 0x0000FF00
+  indices 0 1 2
+@128 TEXTURE_CREATE handle 0x1 size 2x2 texels fnv1a64 0xC962D624E53AAFA9
+@160 TEXTURE_CREATE handle 0x2 size 1x1 texels fnv1a64 0x4D25077F9DCD5758
+@180 DESTROY texture 0x2
+@192 MATERIAL_SET handle 0x1 texture 0x1 base_color 0xFFFFFFFF emissive 0x40102030 flags 0x8
+@220 MATERIAL_SET handle 0x1 texture 0x0 base_color 0xFF808080 emissive 0x00000000 flags 0x1
+@248 PALETTE_SET count 4 colors 0xFF000000 0xFF0000FF 0xFF00FF00 0xFFFFFFFF
+@276 FRAME_UNIFORMS
+  view_proj 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1
+  inv_view_proj 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1
+  camera_pos 0 0 5
+  time_s 1234.56775
+  ambient 0.25 0.25 0.25
+  sun_dir 0 1 0
+  sun_color 1 0 0
+  fog_color 0 0 0.5
+  fog_start 10
+  fog_end 100
+  fog_on 1 spot_count 1
+  spot 0 pos 0 0 0 range 20 dir 0 0 -1 cos_outer 0.75 color 1 0 0 cos_inner 0.875
+@732 PASS_BEGIN pass 0 clear_color 0xFF201008 clear_flags 0x3
+@752 DRAW_SKY zenith 0xFF804020 mid 0xFFA06040 horizon 0xFFC08060
+@772 DRAW_MESH mesh 0x1 material 0x1 first_index 0 index_count 3 tint 0xFFFFFFFF flags 0x1
+  model 1 0 0 0 0 1 0 0 0 0 1 0 0 0 -3 1
+@868 DRAW_QUADS texture 0x1 space 0 count 1
+  quad 0 xyz 0 4 0 wh 16 8 uv0 0,0 uv1 2,1 color 0xFF00FFFF
+@920 DRAW_LINES space 0 count 1
+  line 0 a 0 0 0 b 1 0 2.5 color 0xFF00FF00
+@964 PASS_BEGIN pass 1 clear_color 0x00000000 clear_flags 0x0
+@984 DRAW_QUADS texture 0x0 space 1 count 2
+  quad 0 xyz 0 4 0 wh 16 8 uv0 0,0 uv1 2,1 color 0xFF00FFFF
+  quad 1 xyz 8 4 0 wh 16 8 uv0 0,0 uv1 2,1 color 0xFF00FFFF
+@1068 DRAW_LINES space 1 count 1
+  line 0 a 0 0 0 b 1 0 2.5 color 0xFF00FF00
+@1112 POST dither 64 flags 0x3
+@1128 END

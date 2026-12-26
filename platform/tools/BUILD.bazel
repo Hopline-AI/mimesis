@@ -1,0 +1,15 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+# `bazel run //platform/tools:gpu_cmd_dump` prints the accepting fixture; give a file to print another buffer.
+cc_binary(
+    name = "gpu_cmd_dump",
+    srcs = ["gpu_cmd_dump.c"],
+    args = ["$(rootpath //platform:gpu_cmd_accept)"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing"],
+    data = ["//platform:gpu_cmd_accept"],
+    visibility = ["//platform:__pkg__"],
+    deps = ["//platform:gpu_cmd"],
+)
