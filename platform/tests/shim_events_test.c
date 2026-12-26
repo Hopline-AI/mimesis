@@ -186,6 +186,8 @@ static void audio(void) {
 
 static void headless(void) {
   uint32_t size[2] = {0}, out[8];
+  /* This test's SDL_VIDEO_DRIVER is dummy, which has no Vulkan surface for headless rendering. */
+  CHECK(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE));
   CHECK(plat_init(PLAT_HEADLESS, 480, 270, NULL, 0) == PLAT_OK);
   CHECK(strcmp(SDL_GetCurrentVideoDriver(), "offscreen") == 0 && windows() == 0);
   CHECK(plat_window_size(size, 2) == PLAT_OK && size[0] == 480 && size[1] == 270);

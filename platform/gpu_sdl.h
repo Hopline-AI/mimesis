@@ -10,9 +10,10 @@
 
 #include <SDL3/SDL.h>
 
-/* plat_init calls this last, with its window (NULL when headless). It creates the device and the pipelines; when it
- * can't, plat_init still succeeds and every plat_gpu_* function returns PLAT_E_GPU with the reason. */
-void gpu_sdl_init(SDL_Window *window, uint32_t flags);
+/* plat_init calls this last, with its window (NULL when headless) and size. It creates the device, the pipelines and
+ * the targets: at 480x270 for a window, at the init size headless. It returns 0 when it can't; then every plat_gpu_*
+ * function returns PLAT_E_GPU with the reason, which plat_last_error also has. */
+int gpu_sdl_init(SDL_Window *window, uint32_t flags, uint32_t width, uint32_t height);
 /* plat_shutdown calls this first, before it destroys the window. */
 void gpu_sdl_shutdown(void);
 /* Where an internal-size frame (iw × ih) goes in a ww × wh window: out = x, y, w, h. The largest integer scale that

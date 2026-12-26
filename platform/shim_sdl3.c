@@ -18,6 +18,8 @@
 #define MAX_PADS 4
 #define MAX_TITLE 255u
 #define MAX_SIDE 16384u
+#define MAX_HEADLESS_W 1920u /* the largest internal size */
+#define MAX_HEADLESS_H 1080u
 
 static struct {
   int up;
@@ -78,9 +80,13 @@ int32_t plat_init(uint32_t flags, uint32_t width, uint32_t height, const uint8_t
     return fail(PLAT_E_ARG, "plat_init: the title must be at most 255 bytes", 0);
   }
   int headless = (flags & PLAT_HEADLESS) != 0;
-  /* SDL_GPU's Vulkan backend needs a video driver even with no window, so headless runs use the offscreen one. */
+  if (headless && (width > MAX_HEADLESS_W || height > MAX_HEADLESS_H)) {
+    return fail(PLAT_E_ARG, "plat_init: headless renders at its size, which must be at most 1920x1080", 0);
+  }
+  /* SDL_GPU's Vulkan backend needs a video driver even with no window, so headless runs use the offscreen one, unless
+   * SDL_VIDEO_DRIVER names another; then the GPU check below says why that fails. */
   if (headless) {
-    SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);
+    SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_NORMAL);
   }
   SDL_InitFlags want = SDL_INIT_VIDEO | (headless ? 0 : SDL_INIT_GAMEPAD);
   if (!SDL_Init(want)) {
@@ -121,7 +127,18 @@ int32_t plat_init(uint32_t flags, uint32_t width, uint32_t height, const uint8_t
       }
     }
   }
-  gpu_sdl_init(plat.window, flags);
+  /* A window without a GPU still works, as one without sound does; headless runs exist to render, so they fail. */
+  if (!gpu_sdl_init(plat.window, flags, width, height) && headless) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (driver && strcmp(driver, "offscreen") != 0) {
+      char reason[sizeof plat.error];
+      memcpy(reason, plat.error, sizeof reason);
+      SDL_snprintf(plat.error, sizeof plat.error, "plat_init: headless needs SDL_VIDEO_DRIVER=offscreen, not %s; %s",
+                   driver, reason);
+    }
+    plat_shutdown();
+    return PLAT_E_GPU;
+  }
   return PLAT_OK;
 }
 

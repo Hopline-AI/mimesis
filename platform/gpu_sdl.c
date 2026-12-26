@@ -317,7 +317,7 @@ static int make_defaults(void) {
   return finish(cmd);
 }
 
-void gpu_sdl_init(SDL_Window *window, uint32_t flags) {
+int gpu_sdl_init(SDL_Window *window, uint32_t flags, uint32_t width, uint32_t height) {
   memset(&g, 0, sizeof g);
   g.up = 1;
   const char *step = "SDL_CreateGPUDevice";
@@ -346,10 +346,10 @@ void gpu_sdl_init(SDL_Window *window, uint32_t flags) {
       g.times[0] = made - start;
       g.times[1] = SDL_GetTicksNS() - made;
       step = "creating the render targets";
-      if (make_targets(480, 270)) {
+      if (make_targets(window ? 480 : width, window ? 270 : height)) {
         step = "creating the default textures and buffers";
         if (make_defaults()) {
-          return;
+          return 1;
         }
       }
     }
@@ -358,6 +358,7 @@ void gpu_sdl_init(SDL_Window *window, uint32_t flags) {
   gpu_sdl_shutdown();
   g.up = 1;
   plat_sdl_fail(PLAT_OK, g.reason, 0);
+  return 0;
 }
 
 void gpu_sdl_shutdown(void) {

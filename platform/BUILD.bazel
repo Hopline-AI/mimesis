@@ -95,6 +95,39 @@ cc_test(
     ],
 )
 
+# PLAT_HEADLESS with no display: offscreen video driver, init-size frames, readback, driver string, a wrong driver.
+cc_test(
+    name = "headless_test",
+    size = "small",
+    srcs = [
+        "tests/gpu_test.h",
+        "tests/headless_test.c",
+    ],
+    copts = COPTS,
+    env = GPU_TEST_ENV,
+    deps = [
+        ":gpu_cmd",
+        ":shim_sdl3",
+        "@sdl3",
+    ],
+)
+
+# One frame rendered in 20 fresh headless inits reads back byte-identical every time.
+cc_test(
+    name = "headless_determinism_test",
+    size = "small",
+    srcs = [
+        "tests/gpu_test.h",
+        "tests/headless_determinism_test.c",
+    ],
+    copts = COPTS,
+    env = GPU_TEST_ENV,
+    deps = [
+        ":gpu_cmd",
+        ":shim_sdl3",
+    ],
+)
+
 # The GPU tests under the Vulkan validation layer, which must load and report nothing.
 sh_test(
     name = "gpu_debug_test",
@@ -113,16 +146,16 @@ sh_test(
     env = GPU_TEST_ENV,
 )
 
-# Synthetic events, fullscreen, audio and headless mode under SDL's dummy drivers.
+# Synthetic events, fullscreen, audio and headless mode under SDL's dummy drivers; headless renders on lavapipe.
 cc_test(
     name = "shim_events_test",
     size = "small",
     srcs = ["tests/shim_events_test.c"],
     copts = COPTS,
-    env = {
-        "SDL_AUDIO_DRIVER": "dummy",
-        "SDL_VIDEO_DRIVER": "dummy",
-    },
+    env = dict(
+        GPU_TEST_ENV,
+        SDL_VIDEO_DRIVER = "dummy",
+    ),
     deps = [
         ":shim_sdl3",
         "@sdl3",
