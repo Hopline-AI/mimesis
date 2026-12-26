@@ -1,0 +1,88 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Audio output (specs/0007-render-audio.md, "Audio"): 800 stereo frames mixed per fixed tick, pushed to the shim
+//! unless more than three ticks are queued, and in headless runs kept by `Capture` and written as a 16-bit stereo
+//! 48 kHz WAV file.
+
+use std::vec::Vec;
+
+/// Stereo frames per fixed tick: 48,000 / 60.
+pub const TICK_FRAMES: usize = 800;
+/// Samples per fixed tick, left and right: the length of the buffer `mix` fills each tick.
+pub const TICK_SAMPLES: usize = 1600;
+/// More queued frames than this, three ticks, and a tick's push is skipped.
+pub const MAX_QUEUED: u32 = 2400;
+
+/// Whether to push a tick with `queued` frames still waiting to play. Skipping keeps latency near two ticks when
+/// the device falls behind; the mix goes on either way, so the audio stays part of the deterministic replay.
+pub fn should_push(queued: u32) -> bool {
+    queued <= MAX_QUEUED
+}
+
+/// The size of a WAV file's header before its samples.
+pub const WAV_HEADER: usize = 44;
+/// The most sample bytes a WAV file's 32-bit sizes can describe.
+const MAX_DATA: usize = 4294967295 - 36;
+
+/// The samples of a headless run, as the bytes of a WAV file's `data` part.
+#[derive(Drop)]
+pub struct Capture {
+    data: Vec<u8>,
+}
+
+impl Capture {
+    pub fn new() -> Capture {
+        Capture { data: Vec::new() }
+    }
+
+    /// Adds `samples`, interleaved stereo; false, adding nothing, once a WAV file could not hold them.
+    pub fn append(&mut self, samples: &[i16]) -> bool {
+        let Some(bytes) = samples.len().checked_mul(2) else {
+            return false;
+        };
+        let Some(total) = self.data.len().checked_add(bytes) else {
+            return false;
+        };
+        if total > MAX_DATA {
+            return false;
+        }
+        for s in samples {
+            for b in s.to_le_bytes() {
+                self.data.push(b);
+            }
+        }
+        true
+    }
+
+    /// The stereo frames held.
+    pub fn frames(&self) -> usize {
+        self.data.len() / 4
+    }
+
+    /// The whole WAV file: a 44-byte header for PCM, 2 channels, 48,000 frames a second, 16 bits, then the samples.
+    pub fn wav(&self) -> Vec<u8> {
+        let data = self.data.len().min(MAX_DATA) as u32;
+        let mut out: Vec<u8> = Vec::new();
+        push_all(&mut out, b"RIFF");
+        push_all(&mut out, &data.saturating_add(36).to_le_bytes());
+        push_all(&mut out, b"WAVEfmt ");
+        push_all(&mut out, &16u32.to_le_bytes());
+        push_all(&mut out, &1u16.to_le_bytes());
+        push_all(&mut out, &2u16.to_le_bytes());
+        push_all(&mut out, &48000u32.to_le_bytes());
+        push_all(&mut out, &192000u32.to_le_bytes());
+        push_all(&mut out, &4u16.to_le_bytes());
+        push_all(&mut out, &16u16.to_le_bytes());
+        push_all(&mut out, b"data");
+        push_all(&mut out, &data.to_le_bytes());
+        push_all(&mut out, &self.data);
+        out
+    }
+}
+
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    for b in bytes {
+        out.push(*b);
+    }
+}

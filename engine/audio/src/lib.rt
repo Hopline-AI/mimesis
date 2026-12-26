@@ -3,10 +3,12 @@
 
 //! Fixed-point audio (specs/0007-render-audio.md, "Audio"). So far `read_wav`, which turns the bytes of a WAV file
 //! into a `Sound`, `synth`, which renders a `.sfx` text recipe into one, the 32-voice `VoicePool`, `mix`, which
-//! sums the voices into 48 kHz stereo, and `EngineSound` and `pan`.
+//! sums the voices into 48 kHz stereo, `EngineSound` and `pan`, and `Capture`, which keeps a headless run's samples
+//! as a WAV file.
 
 #![targets("x86_64-linux")]
 
+mod capture;
 mod engine_sound;
 mod mixer;
 mod synth;
@@ -15,12 +17,15 @@ mod wav;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod capture_tests;
+#[cfg(test)]
 mod engine_sound_tests;
 #[cfg(test)]
 mod mixer_tests;
 #[cfg(test)]
 mod synth_tests;
 
+pub use capture::{Capture, MAX_QUEUED, TICK_FRAMES, TICK_SAMPLES, WAV_HEADER, should_push};
 pub use engine_sound::{EngineSound, HIGH_RPM, IDLE_RPM, Listener, pan};
 pub use mixer::{Buses, mix};
 pub use synth::{RATE, Recipe, Wave, parse_sfx, render, synth};
