@@ -1,0 +1,63 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Test neutral (specs/0011-quality-guardrails.md): 16 greys, no fog and no dither, so engine golden images don't
+# change when the racer's look does.
+
+mimesis-preset 1
+name "test neutral"
+
+[palette]                       # #000000 to #ffffff in 15 equal steps
+color #000000 grey-0
+color #111111 grey-1
+color #222222 grey-2
+color #333333 grey-3
+color #444444 grey-4
+color #555555 grey-5
+color #666666 grey-6
+color #777777 grey-7
+color #888888 grey-8
+color #999999 grey-9
+color #aaaaaa grey-10
+color #bbbbbb grey-11
+color #cccccc grey-12
+color #dddddd grey-13
+color #eeeeee grey-14
+color #ffffff grey-15
+
+[retro]
+internal 480 270
+dither bayer4 0
+upscale integer
+letterbox p0
+
+[lighting]
+sun dir 0 1 0 color p15 intensity 1
+ambient p15 0.2
+headlight color p15 range 30 inner 15 outer 30
+lamp color p15 range 15 inner 30 outer 60
+
+[sky]
+gradient p4 p8 p12
+
+[camera]
+chase distance 5.2 height 1.9 look_ahead 7 fov 62 lag 0.12
+horizon 0.38
+
+[hud]
+font m5x7 scale 2
+text p15 shadow p0
+accent p12 warn p10
+margin 8
+
+[assets]
+tris vehicle 600 prop 150 track_per_100m 2000 visible 60000
+texture vehicle 128 prop 64 atlas 256
+alpha cutout-only
+
+[review]
+gold_share 0 1
+dark_share 0 1
+highlight_share 0 1
+hud_contrast 4.5
+edge_density 0 1

@@ -1,0 +1,82 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Dusk gold coastal night (specs/0011-quality-guardrails.md): the racer's look. The palette is 0011's default
+# palette, in its order.
+
+mimesis-preset 1
+name "dusk gold coastal night"
+
+[palette]                       # at most 256 entries, order = index
+color #0b0d17 ink-night
+color #141a2e deep-navy
+color #1e2742 night-2
+color #2b3657 night-3
+color #3d4a6e night-4
+color #56628a night-5
+color #0f2a33 sea-0
+color #164552 sea-1
+color #22606b sea-2
+color #3a7f80 sea-3
+color #1c130e umber-0
+color #2e1f15 umber-1
+color #4a3121 umber-2
+color #6b4a2e umber-3
+color #8c6a43 umber-4
+color #a88a5c umber-5
+color #5e3b12 gold-0
+color #8a5a17 gold-1
+color #b8801f gold-2
+color #d9a536 gold-3
+color #f0c75e gold-4
+color #fae3a0 gold-5
+color #7a2a17 warm-0
+color #a8401c warm-1
+color #d2642a warm-2
+color #ee8f45 warm-3
+color #3a3a40 neutral-0
+color #55555c neutral-1
+color #8a8a90 neutral-2
+color #c9c3b4 neutral-3
+color #f4efe2 neutral-4
+color #c23b3b signal-0
+
+[retro]
+internal 480 270
+dither bayer4 96                # strength 0..255, 0007 POST
+upscale integer
+letterbox p0
+
+[lighting]
+sun dir -0.35 0.25 -0.90 color #d9a536 intensity 0.55     # low gold key from the west
+ambient #1e2742 0.65
+headlight color #fae3a0 range 38 inner 14 outer 26
+lamp color #ee8f45 range 14 inner 35 outer 60              # sodium street lamps
+
+[fog]
+color #2b3657 start 60 end 220
+
+[sky]
+gradient #0b0d17 #3d4a6e #b8801f                           # zenith, mid, horizon glow
+
+[camera]
+chase distance 5.2 height 1.9 look_ahead 7 fov 62 lag 0.12
+horizon 0.38                                               # horizon row as a share of height
+
+[hud]
+font m5x7 scale 2
+text #f4efe2 shadow #0b0d17
+accent p19 warn p31
+margin 8
+
+[assets]
+tris vehicle 600 prop 150 track_per_100m 2000 visible 60000
+texture vehicle 128 prop 64 atlas 256
+alpha cutout-only
+
+[review]
+gold_share 0.03 0.18
+dark_share 0.45 0.80
+highlight_share 0.005 0.06
+hud_contrast 4.5
+edge_density 0.04 0.22

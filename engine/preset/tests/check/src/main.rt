@@ -1,0 +1,52 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Reads a preset on stdin. Exits 0 after printing three lines, `palette #rrggbb...`, `fog on|off` and `dither N`;
+//! 1 after printing its diagnostics as JSON lines; and 3 on an IO error.
+
+use preset::parse_preset;
+use std::io::{self, Read, Write};
+use std::vec::Vec;
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// `0xAABBGGRR` as ` #rrggbb`.
+fn colour(out: &mut Vec<u8>, c: u32) {
+    out.extend_from_slice(b" #");
+    for byte in [c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF] {
+        out.push(HEX[((byte >> 4) & 0xF) as usize]);
+        out.push(HEX[(byte & 0xF) as usize]);
+    }
+}
+
+// Reading stdin and writing stdout may do any IO, so `main` has to be unconfined. What it calls is proved.
+#[unconfined]
+fn main() -> u8 {
+    let mut text = Vec::new();
+    if io::stdin().read_to_end(&mut text).is_err() {
+        return 3;
+    }
+    let mut out = Vec::new();
+    let code = match parse_preset(text.as_slice()) {
+        Ok(p) => {
+            out.extend_from_slice(b"palette");
+            for c in p.palette.iter() {
+                colour(&mut out, *c);
+            }
+            out.extend_from_slice(if p.fog.is_some() { b"\nfog on\ndither " } else { b"\nfog off\ndither " });
+            out.extend_from_slice(p.retro.dither.to_string().as_bytes());
+            out.push(b'\n');
+            0
+        }
+        Err(diags) => {
+            for d in diags.iter() {
+                diag::write_json(d, &mut out);
+            }
+            1
+        }
+    };
+    if io::stdout().write_all(out.as_slice()).is_err() {
+        return 3;
+    }
+    code
+}

@@ -1,0 +1,6 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Style presets (specs/0011-quality-guardrails.md): the racer's look, and a neutral one for engine goldens.
+
+exports_files(glob(["*.preset"]))

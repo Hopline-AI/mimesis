@@ -4,6 +4,7 @@
 # Style presets (specs/0011-quality-guardrails.md, "Preset file format"): the `.preset` parser and what it yields.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 rattle_library(
     name = "preset",
@@ -24,7 +25,27 @@ rattle_test(
     crate = ":preset",
 )
 
+# Both presets in presets/ read: dusk_gold with 0011's default palette, test_neutral as 16 greys.
+sh_test(
+    name = "shipped",
+    size = "small",
+    srcs = ["tests/shipped.sh"],
+    args = [
+        "$(rootpath //engine/preset/tests/check:presetcheck)",
+        "$(rootpath //presets:dusk_gold.preset)",
+        "$(rootpath //presets:test_neutral.preset)",
+    ],
+    data = [
+        "//engine/preset/tests/check:presetcheck",
+        "//presets:dusk_gold.preset",
+        "//presets:test_neutral.preset",
+    ],
+)
+
 test_suite(
     name = "tests",
-    tests = [":unit"],
+    tests = [
+        ":shipped",
+        ":unit",
+    ],
 )
