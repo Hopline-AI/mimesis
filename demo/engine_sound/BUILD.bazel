@@ -1,0 +1,41 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# demo/engine_sound: the engine sound revving and passing the listener (specs/0007-render-audio.md, "Audio").
+# `bazel run //demo/engine_sound` plays it in a window; `bazel run //demo/engine_sound -- --headless --capture
+# out/engine.wav` writes 600 ticks of it as a WAV file.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_binary(
+    name = "engine_sound",
+    axioms = ["platform_ffi::*"],
+    cc_deps = ["//platform:shim_sdl3"],
+    foreign_stack = 2097152,
+    deps = [
+        "//engine/app",
+        "//engine/audio",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/gpu_cmd",
+        "//engine/platform_ffi:platform_ffi_sdl",
+        "//engine/platform_types",
+        "@rattle//library/std",
+    ],
+)
+
+sh_test(
+    name = "capture_test",
+    size = "small",
+    srcs = ["capture_test.sh"],
+    args = ["$(rootpath :engine_sound)"],
+    data = [":engine_sound"],
+    # Headless init still opens SDL_GPU, on lavapipe with no display: the environment of scripts/headless-env.sh.
+    env = {
+        "SDL_AUDIO_DRIVER": "dummy",
+        "SDL_VIDEO_DRIVER": "offscreen",
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    },
+)

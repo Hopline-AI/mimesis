@@ -1,0 +1,278 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! demo/engine_sound: a motorcycle engine revving from idle to 12,000 rpm and back every 10 s while it passes the
+//! listener from left to right and back (specs/0007-render-audio.md, "Audio"). Each fixed tick mixes 800 frames;
+//! the window build pushes them to the shim unless more than three ticks are queued, and the headless build keeps
+//! them as a WAV file.
+//!   engine_sound [--ticks N]                       a window, until it is closed, Escape is pressed, or N ticks
+//!   engine_sound --headless [--capture PATH]       600 ticks with no window; with --capture, the WAV at PATH
+//! Both print `ticks N`, `pushed N`, `skipped N` and `fnv1a64 0x…` of every sample mixed. A relative PATH is
+//! taken from the workspace under `bazel run`. Exit codes: 0 done, 1 a stack limit below 8 MiB (a PLT001 line on
+//! stderr), 2 bad arguments, 3 a platform failure, 4 the WAV could not be written.
+
+#![targets("x86_64-linux")]
+
+use app::Stepper;
+use audio::{
+    Capture, EngineSound, Listener, Sound, SoundBank, SoundId, TICK_SAMPLES, VoicePool, mix, pan, should_push,
+};
+use fixed::{Fx, Hasher, Vec3};
+use gpu_cmd::format::{FrameUniforms, Spot};
+use gpu_cmd::{Registry, Writer};
+use platform_types::{Event, Key};
+use std::io::Write;
+use std::string::String;
+use std::vec::Vec;
+
+const W: u32 = 480;
+const H: u32 = 270;
+/// Ticks the headless build mixes.
+const TICKS: u32 = 600;
+/// One rev up and back down, in ticks.
+const PERIOD: u32 = 600;
+
+/// The idle loop, one period of a 50 Hz saw, and the high loop, a 100 Hz square under a 200 Hz saw, both at 48 kHz.
+fn loops() -> Option<(SoundBank, SoundId, SoundId)> {
+    let mut idle = Vec::new();
+    for k in 0..960i32 {
+        idle.push((k * 30 - 14400) as i16);
+    }
+    let mut high = Vec::new();
+    for k in 0..480i32 {
+        let square = if k < 240 { 6000 } else { -6000 };
+        high.push((square + (k % 240) * 60 - 7200) as i16);
+    }
+    let mut bank = SoundBank::new();
+    let idle = bank.add(Sound { rate: 48000, channels: 1, frames: idle })?;
+    let high = bank.add(Sound { rate: 48000, channels: 1, frames: high })?;
+    Some((bank, idle, high))
+}
+
+/// How far tick `t` is into its rev, 0 at idle to 65,536 at the top, and whether the throttle is open (on the way
+/// up).
+fn rev(t: u32) -> (i32, bool) {
+    let phase = t % PERIOD;
+    let half = PERIOD / 2;
+    if phase < half {
+        ((phase * 65536 / half) as i32, true)
+    } else {
+        (((PERIOD - phase) * 65536 / half) as i32, false)
+    }
+}
+
+/// Plays tick `t` into `out`: rpm from 1,000 to 12,000, the bike from 12 m left to 12 m right, 4 m ahead.
+fn tick(t: u32, bank: &SoundBank, pool: &mut VoicePool, engine: &mut EngineSound, out: &mut [i16]) {
+    let (along, open) = rev(t);
+    let along = (along as i64).clamp(0, 65536);
+    let rpm = Fx { raw: ((1000 + 11000 * along / 65536) * 65536).clamp(0, 2147483647) as i32 };
+    let throttle = if open { Fx::ONE } else { Fx::ZERO };
+    let origin = Vec3::new(Fx::ZERO, Fx::ZERO, Fx::ZERO);
+    let listener = Listener { pos: origin, right: Vec3::new(Fx::ONE, Fx::ZERO, Fx::ZERO) };
+    let x = (along * 24 - 12 * 65536).clamp(-2147483648, 2147483647) as i32;
+    let bike = Vec3::new(Fx { raw: x }, Fx::ZERO, Fx { raw: -4 * 65536 });
+    engine.update(bank, pool, rpm, throttle, pan(listener, bike));
+    mix(bank, pool, audio::Buses::full(), out);
+}
+
+/// A frame that clears to a grey as bright as the rpm is high.
+fn frame(buf: Vec<u8>, reg: Registry, along: i32) -> Option<(Vec<u8>, Registry)> {
+    let v = (16 + 96 * (along as i64).clamp(0, 65536) / 65536).clamp(0, 255) as u32;
+    let clear = 0xFF00_0000 | (v << 16) | (v << 8) | v;
+    let mut w = Writer::begin(buf, reg);
+    w.frame_uniforms(&uniforms()).ok()?;
+    w.pass_begin(0, clear, 3).ok()?;
+    w.pass_begin(1, 0, 0).ok()?;
+    w.post(0, 0).ok()?;
+    w.end().ok()?;
+    Some(w.finish())
+}
+
+/// Nothing is drawn, so the uniforms only have to be valid.
+fn uniforms() -> FrameUniforms {
+    let mut identity = [0f32; 16];
+    identity[0] = 1.0;
+    identity[5] = 1.0;
+    identity[10] = 1.0;
+    identity[15] = 1.0;
+    let dir = [0.0, 0.0, 1.0];
+    let spot = Spot { pos: [0.0; 3], range: 0.0, dir, cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+    FrameUniforms {
+        view_proj: identity,
+        inv_view_proj: identity,
+        camera_pos: [0.0; 3],
+        time_s: 0.0,
+        ambient: [0.0; 3],
+        sun_dir: [0.0, 1.0, 0.0],
+        sun_color: [0.0; 3],
+        fog_color: [0.0; 3],
+        fog_on: false,
+        fog_start: 0.0,
+        fog_end: 1.0,
+        spot_count: 0,
+        spots: [spot; 4],
+    }
+}
+
+/// Whether the events waiting ask to quit: the window closed, or Escape pressed.
+fn quit_asked() -> bool {
+    let mut words = [0u32; 64];
+    let n = platform_ffi::poll(&mut words);
+    let mut quit = false;
+    for i in 0..n.min(16) {
+        let e = platform_types::decode(words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]);
+        if e == Some(Event::Quit) || e == Some(Event::KeyDown(Key::Escape)) {
+            quit = true;
+        }
+    }
+    quit
+}
+
+/// Where `--capture` writes: a relative path is taken from the workspace under `bazel run`.
+#[unconfined]
+fn out_path(arg: &str) -> String {
+    match std::env::var("BUILD_WORKSPACE_DIRECTORY") {
+        Ok(root) if !arg.starts_with('/') => format!("{root}/{arg}"),
+        _ => arg.to_string(),
+    }
+}
+
+/// Writes `bytes` to `path`, making the directories above it. False if that fails.
+#[partial]
+#[unconfined]
+fn write_file(path: &str, bytes: &[u8]) -> bool {
+    if let Some(cut) = path.rfind('/') {
+        if cut > 0 && std::fs::create_dir_all(&path[..cut]).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(path, bytes).is_ok()
+}
+
+#[unconfined]
+fn fail(what: &str) -> u8 {
+    let _ = std::io::stderr().write_all(format!("engine_sound: {what}: {}\n", platform_ffi::last_error()).as_bytes());
+    platform_ffi::shutdown();
+    3
+}
+
+#[unconfined]
+fn usage() -> u8 {
+    let _ = std::io::stderr().write_all(b"usage: engine_sound [--ticks N] | --headless [--capture PATH]\n");
+    2
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    if let Some(d) = platform_ffi::check_stack_limit() {
+        let mut line = Vec::new();
+        diag::write_json(&d, &mut line);
+        let _ = std::io::stderr().write_all(line.as_slice());
+        return 1;
+    }
+    let mut headless = false;
+    let mut capture_to: Option<String> = None;
+    let mut limit: Option<u32> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--headless" {
+            headless = true;
+        } else if a == "--capture" && capture_to.is_none() {
+            let Some(p) = args.next() else { return usage() };
+            capture_to = Some(out_path(&p));
+        } else if a == "--ticks" && limit.is_none() {
+            let Some(n) = args.next() else { return usage() };
+            let Ok(n) = n.parse::<u32>() else { return usage() };
+            limit = Some(n);
+        } else {
+            return usage();
+        }
+    }
+    if (capture_to.is_some() && !headless) || (limit.is_some() && headless) {
+        return usage();
+    }
+    let flags = if headless { platform_types::HEADLESS } else { platform_types::VSYNC };
+    if platform_ffi::init(flags, W, H, b"mimesis engine sound").is_err() {
+        let _ = std::io::stderr().write_all(format!("engine_sound: {}\n", platform_ffi::last_error()).as_bytes());
+        return 3;
+    }
+    let Some((bank, idle, high)) = loops() else {
+        return fail("the sound bank");
+    };
+    let mut pool = VoicePool::new();
+    let mut engine = EngineSound::new(idle, high);
+    let mut out = [0i16; TICK_SAMPLES];
+    let mut capture = Capture::new();
+    let mut h = Hasher::new();
+    let (mut ticks, mut pushed, mut skipped) = (0u32, 0u32, 0u32);
+    if headless {
+        while ticks < TICKS {
+            tick(ticks, &bank, &mut pool, &mut engine, &mut out);
+            for s in out.iter() {
+                h.write_bytes(&s.to_le_bytes());
+            }
+            if !capture.append(&out) {
+                return fail("the capture is full");
+            }
+            ticks += 1;
+        }
+    } else {
+        // Two ticks of silence first, the latency 0007 keeps, so the first tick's samples never run dry.
+        if platform_ffi::audio_push(&[0i16; 2 * TICK_SAMPLES]).is_err() {
+            return fail("plat_audio_push");
+        }
+        let mut stepper = Stepper::new();
+        let mut last = platform_ffi::time_ns();
+        let mut buf = Vec::new();
+        let mut reg = Registry::new();
+        let limit = match limit {
+            Some(n) => n,
+            None => u32::MAX,
+        };
+        while !quit_asked() && ticks < limit {
+            let now = platform_ffi::time_ns();
+            let (steps, _) = stepper.advance(now.saturating_sub(last));
+            last = now;
+            for _ in 0..steps {
+                if ticks >= limit {
+                    break;
+                }
+                tick(ticks, &bank, &mut pool, &mut engine, &mut out);
+                for s in out.iter() {
+                    h.write_bytes(&s.to_le_bytes());
+                }
+                if should_push(platform_ffi::audio_queued_frames()) {
+                    if platform_ffi::audio_push(&out).is_err() {
+                        return fail("plat_audio_push");
+                    }
+                    pushed = pushed.saturating_add(1);
+                } else {
+                    skipped = skipped.saturating_add(1);
+                }
+                ticks = ticks.saturating_add(1);
+            }
+            let Some((bytes, next)) = frame(buf, reg, rev(ticks).0) else {
+                let _ = std::io::stderr().write_all(b"engine_sound: the frame was refused by the writer\n");
+                platform_ffi::shutdown();
+                return 3;
+            };
+            if platform_ffi::gpu_submit(&bytes).is_err() {
+                return fail("plat_gpu_submit");
+            }
+            buf = bytes;
+            reg = next;
+        }
+    }
+    platform_ffi::shutdown();
+    if let Some(path) = capture_to {
+        if !write_file(&path, &capture.wav()) {
+            let _ = std::io::stderr().write_all(format!("engine_sound: could not write {path}\n").as_bytes());
+            return 4;
+        }
+    }
+    let hash = h.finish();
+    let lines = format!("ticks {ticks}\npushed {pushed}\nskipped {skipped}\nfnv1a64 0x{hash:016x}\n");
+    let _ = std::io::stdout().write_all(lines.as_bytes());
+    0
+}

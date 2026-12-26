@@ -192,40 +192,59 @@ fn script_bank() -> (SoundBank, Vec<SoundId>) {
 }
 
 /// The fixed script: one-shots every 40 and 25 ticks, a looping engine voice from tick 10 that changes pitch and
-/// gains each tick and stops at 400, and the volumes turned down from tick 300. The hash is FNV-1a 64 of every
-/// sample, little-endian.
-#[test]
-#[partial]
-fn a_fixed_script_mixes_to_a_fixed_hash() {
-    let (bank, ids) = script_bank();
-    let mut pool = VoicePool::new();
-    let mut engine: Option<VoiceId> = None;
-    let mut h = Hasher::new();
-    let mut out = vec![0i16; 1600];
-    for t in 0u32..600 {
+/// gains each tick and stops at 400, and the volumes turned down from tick 300.
+#[derive(Drop)]
+pub(crate) struct Script {
+    bank: SoundBank,
+    ids: Vec<SoundId>,
+    pool: VoicePool,
+    engine: Option<VoiceId>,
+}
+
+impl Script {
+    pub(crate) fn new() -> Script {
+        let (bank, ids) = script_bank();
+        Script { bank, ids, pool: VoicePool::new(), engine: None }
+    }
+
+    /// Plays tick `t`'s voices and mixes it into `out`.
+    #[partial]
+    pub(crate) fn tick(&mut self, t: u32, out: &mut [i16]) {
         if t % 40 == 0 {
             let step = 65536 + (t % 7) * 4096;
             let p = Params { step, gain_l: 20000, gain_r: 12000, looping: false, priority: 2, bus: Bus::Sfx };
-            pool.play(id(&ids, 0), p);
+            self.pool.play(id(&self.ids, 0), p);
         }
         if t == 10 {
             let p = Params { step: 32768, gain_l: 30000, gain_r: 30000, looping: true, priority: 9, bus: Bus::Engine };
-            engine = Some(pool.play(id(&ids, 1), p));
+            self.engine = Some(self.pool.play(id(&self.ids, 1), p));
         }
-        if let Some(e) = engine {
+        if let Some(e) = self.engine {
             if t < 400 {
-                assert!(pool.set(e, 32768 + t * 40, (30000 - t * 20) as u16, (20000 + t * 10) as u16));
+                assert!(self.pool.set(e, 32768 + t * 40, (30000 - t * 20) as u16, (20000 + t * 10) as u16));
             } else if t == 400 {
-                assert!(pool.stop(e));
+                assert!(self.pool.stop(e));
             }
         }
         if t % 25 == 5 {
             let priority = (t % 3) as u8;
             let p = Params { step: 98304, gain_l: UNITY, gain_r: UNITY, looping: false, priority, bus: Bus::Sfx };
-            pool.play(id(&ids, 2), p);
+            self.pool.play(id(&self.ids, 2), p);
         }
         let buses = if t < 300 { Buses::full() } else { Buses::from_steps(8, 5, 10) };
-        mix(&bank, &mut pool, buses, &mut out);
+        mix(&self.bank, &mut self.pool, buses, out);
+    }
+}
+
+/// The script mixed for 600 ticks of 800 frames. The hash is FNV-1a 64 of every sample, little-endian.
+#[test]
+#[partial]
+fn a_fixed_script_mixes_to_a_fixed_hash() {
+    let mut script = Script::new();
+    let mut h = Hasher::new();
+    let mut out = vec![0i16; 1600];
+    for t in 0u32..600 {
+        script.tick(t, &mut out);
         for s in out.iter() {
             h.write_bytes(&s.to_le_bytes());
         }
@@ -233,4 +252,4 @@ fn a_fixed_script_mixes_to_a_fixed_hash() {
     assert!(h.finish() == SCRIPT_HASH);
 }
 
-const SCRIPT_HASH: u64 = 0xbfe078790e1e22aa;
+pub(crate) const SCRIPT_HASH: u64 = 0xbfe078790e1e22aa;

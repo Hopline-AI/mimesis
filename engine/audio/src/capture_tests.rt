@@ -1,0 +1,88 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The headless capture: the mixer's fixed script written to a WAV file and read back, and when a push is skipped.
+
+use fixed::Hasher;
+use std::vec::Vec;
+
+use crate::mixer_tests::{SCRIPT_HASH, Script};
+use crate::{Capture, MAX_QUEUED, TICK_FRAMES, TICK_SAMPLES, WAV_HEADER, WavError, read_wav, should_push};
+
+/// 600 ticks captured, written to a file, read back with `read_wav`: 480,000 stereo frames at 48 kHz whose samples
+/// hash to the mixer's fixed hash.
+#[test]
+#[partial]
+#[unconfined]
+fn a_600_tick_capture_is_the_mix_as_a_wav_file() {
+    let mut script = Script::new();
+    let mut capture = Capture::new();
+    let mut out = vec![0i16; TICK_SAMPLES];
+    for t in 0u32..600 {
+        script.tick(t, &mut out);
+        assert!(capture.append(&out));
+    }
+    assert!(capture.frames() == 600 * TICK_FRAMES && capture.frames() == 480000);
+    let Ok(tmp) = std::env::var("TEST_TMPDIR") else {
+        panic!("bazel test sets TEST_TMPDIR");
+    };
+    let path = format!("{tmp}/capture.wav");
+    assert!(std::fs::write(&path, capture.wav()).is_ok());
+    let Ok(bytes) = std::fs::read(&path) else {
+        panic!("the capture reads back");
+    };
+    assert!(bytes.len() == WAV_HEADER + 480000 * 4);
+    let Ok(sound) = read_wav(&bytes) else {
+        panic!("the capture decodes");
+    };
+    assert!(sound.rate == 48000 && sound.channels == 2 && sound.frames.len() == 960000);
+    let mut h = Hasher::new();
+    for s in sound.frames.iter() {
+        h.write_bytes(&s.to_le_bytes());
+    }
+    assert!(h.finish() == SCRIPT_HASH);
+}
+
+#[test]
+#[partial]
+fn the_header_names_the_format_and_the_sizes() {
+    let mut capture = Capture::new();
+    assert!(capture.append(&[1, -1, 32767, -32768]));
+    let wav = capture.wav();
+    let mut want: Vec<u8> = Vec::new();
+    for b in b"RIFF" {
+        want.push(*b);
+    }
+    for b in [44u8, 0, 0, 0] {
+        want.push(b);
+    }
+    for b in b"WAVEfmt " {
+        want.push(*b);
+    }
+    let fields: [u8; 20] = [16, 0, 0, 0, 1, 0, 2, 0, 0x80, 0xBB, 0, 0, 0, 0xEE, 2, 0, 4, 0, 16, 0];
+    for b in fields {
+        want.push(b);
+    }
+    for b in b"data" {
+        want.push(*b);
+    }
+    let rest: [u8; 12] = [8, 0, 0, 0, 1, 0, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0x80];
+    for b in rest {
+        want.push(b);
+    }
+    assert!(wav == want);
+    // An empty capture is the header alone, which read_wav calls a file with no sound.
+    let empty = Capture::new().wav();
+    assert!(empty.len() == WAV_HEADER);
+    assert!(match read_wav(&empty) {
+        Err(WavError::NoSound) => true,
+        _ => false,
+    });
+}
+
+#[test]
+fn a_push_is_skipped_past_three_ticks_queued() {
+    assert!(should_push(0) && should_push(1600) && should_push(2400));
+    assert!(!should_push(2401) && !should_push(u32::MAX));
+    assert!(MAX_QUEUED == 3 * TICK_FRAMES as u32);
+}
