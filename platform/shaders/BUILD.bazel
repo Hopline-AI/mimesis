@@ -1,0 +1,75 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The GLSL 450 shaders of specs/0008-platform.md, compiled to SPIR-V for Vulkan 1.0 and embedded in a generated
+# header. No SPIR-V is committed. Needs glslangValidator and spirv-val (scripts/ci-packages.txt).
+
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Samplers and uniform buffers of each, for SDL_GPUShaderCreateInfo: mesh.vert 0/2, lit.frag 1/2, unlit.frag 1/2,
+# sky.vert 0/0, sky.frag 0/2, lines.vert 0/2, lines.frag 0/0, quads.vert 0/2, quads.frag 1/2 (slot 0 unused),
+# fullscreen.vert 0/0, post.frag 2/1. Uniform slot 0 is the frame, slot 1 the draw; post.frag's slot 0 is its own.
+SHADERS = [
+    "mesh.vert",
+    "lit.frag",
+    "unlit.frag",
+    "sky.vert",
+    "sky.frag",
+    "lines.vert",
+    "lines.frag",
+    "quads.vert",
+    "quads.frag",
+    "fullscreen.vert",
+    "post.frag",
+]
+
+INCLUDES = [
+    "bayer.glsl",
+    "frame.glsl",
+    "mesh.glsl",
+    "shade.glsl",
+    "space.glsl",
+]
+
+# glslangValidator prints its errors on stdout, and the file name on success.
+[genrule(
+    name = shader.replace(".", "_"),
+    srcs = [shader] + INCLUDES,
+    outs = [shader + ".spv"],
+    cmd = ("log=$$(glslangValidator -V --target-env vulkan1.0 -o $@ $(location %s) 2>&1) " +
+           "|| { echo \"$$log\" >&2; exit 1; }") % shader,
+) for shader in SHADERS]
+
+# spirv.h: mesh_vert_spv and the others, and spirv_modules[]. A C target lists it in srcs or hdrs and includes
+# "platform/shaders/spirv.h".
+genrule(
+    name = "spirv_header",
+    srcs = [shader + ".spv" for shader in SHADERS],
+    outs = ["spirv.h"],
+    cmd = "bash $(location embed.sh) $(SRCS) > $@",
+    tools = ["embed.sh"],
+    visibility = ["//platform:__pkg__"],
+)
+
+cc_binary(
+    name = "spirv_dump",
+    srcs = [
+        "spirv_dump.c",
+        ":spirv_header",
+    ],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+)
+
+sh_test(
+    name = "spirv_val_test",
+    size = "small",
+    srcs = ["spirv_val_test.sh"],
+    args = ["$(rootpath :spirv_dump)"] + ["$(rootpath %s.spv)" % shader for shader in SHADERS],
+    data = [":spirv_dump"] + [shader + ".spv" for shader in SHADERS],
+)
