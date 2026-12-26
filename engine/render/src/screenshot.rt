@@ -1,0 +1,202 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Screenshots (specs/0007-render-audio.md, "Screenshot request API"). The app marks a frame with `request`, takes
+//! the mark after `plat_gpu_submit`, reads the frame back at the internal size, and `to_image` scales it up by an
+//! integer with nearest sampling, as the window's blit does inside its letterbox. `engine/pngenc` writes the PNG, and
+//! `sidecar_json` the `<png>.json` beside it for review (specs/0011-quality-guardrails.md).
+
+use components::Camera;
+use fixed::Fx;
+use std::vec::Vec;
+use textio::{write_fx, write_int};
+
+/// The largest side of an image `to_image` makes, as for `plat_init`'s window.
+pub const MAX_SIDE: u32 = 16384;
+
+/// The screenshot asked for in the frame being built.
+#[derive(Drop)]
+pub struct Screenshots {
+    pending: Option<u32>,
+}
+
+impl Screenshots {
+    pub fn new() -> Screenshots {
+        Screenshots { pending: None }
+    }
+
+    /// Marks the frame being built as screenshot `id`; a later request in the same frame replaces it.
+    pub fn request(&mut self, id: u32) {
+        self.pending = Some(id);
+    }
+
+    /// The id the submitted frame was marked with, once: then read it back with `plat_gpu_readback`.
+    pub fn take(&mut self) -> Option<u32>
+        ensures { self.new.pending ≡ None }
+    {
+        let id = self.pending;
+        self.pending = None;
+        id
+    }
+}
+
+/// RGBA8 pixels, row by row from the top.
+#[derive(Drop)]
+pub struct Image {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// `rgba`, a `w` × `h` readback, with each pixel made a `scale` × `scale` block; `None` unless `rgba` holds exactly
+/// `w · h` pixels and the image has sides from 1 to `MAX_SIDE`.
+pub fn to_image(rgba: &[u8], w: u32, h: u32, scale: u32) -> Option<Image> {
+    let out_w = w.checked_mul(scale)?;
+    let out_h = h.checked_mul(scale)?;
+    if out_w == 0 || out_h == 0 || out_w > MAX_SIDE || out_h > MAX_SIDE {
+        return None;
+    }
+    let row_bytes = w as usize * 4;
+    let mut rest = rgba;
+    let mut out = Vec::new();
+    for _ in 0..h {
+        if rest.len() < row_bytes {
+            return None;
+        }
+        let (row, tail) = rest.split_at(row_bytes);
+        rest = tail;
+        let mut line = Vec::new();
+        let mut pixels = row;
+        for _ in 0..w {
+            if pixels.len() < 4 {
+                return None;
+            }
+            let (pixel, more) = pixels.split_at(4);
+            pixels = more;
+            for _ in 0..scale {
+                line.extend_from_slice(pixel);
+            }
+        }
+        for _ in 0..scale {
+            out.extend_from_slice(&line);
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(Image { w: out_w, h: out_h, rgba: out })
+}
+
+/// A HUD box in internal pixels, with its text colour as `0xAABBGGRR`, for review's contrast check.
+#[derive(Clone, Copy)]
+pub struct HudBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub color: u32,
+}
+
+/// What a screenshot's `<png>.json` records.
+#[derive(Drop)]
+pub struct Sidecar {
+    pub tick: u64,
+    pub camera: Camera,
+    pub scale: u32,
+    pub hud_boxes: Vec<HudBox>,
+    pub draws: u32,
+    pub tris: u32,
+}
+
+fn key(out: &mut Vec<u8>, name: &[u8]) {
+    out.push(b'"');
+    out.extend_from_slice(name);
+    out.extend_from_slice(b"\":");
+}
+
+fn fx3(out: &mut Vec<u8>, x: Fx, y: Fx, z: Fx) {
+    out.push(b'[');
+    write_fx(out, x);
+    out.push(b',');
+    write_fx(out, y);
+    out.push(b',');
+    write_fx(out, z);
+    out.push(b']');
+}
+
+const HEX: [u8; 16] = *b"0123456789abcdef";
+
+/// `0xAABBGGRR` as `"#rrggbbaa"`.
+fn color(out: &mut Vec<u8>, c: u32) {
+    out.extend_from_slice(b"\"#");
+    for byte in c.to_le_bytes() {
+        out.push(HEX[(byte / 16) as usize]);
+        out.push(HEX[(byte % 16) as usize]);
+    }
+    out.push(b'"');
+}
+
+/// The sidecar as one line of JSON:
+///   {"tick":…,"camera":{"pos":[…],"target":[…],"fov":…,"near":…,"far":…},"scale":…,
+///    "hud_boxes":[{"x":…,"y":…,"w":…,"h":…,"color":"#rrggbbaa"},…],"draws":…,"tris":…}
+/// Lengths are in metres and the field of view in degrees, as scene text writes them; boxes are in internal pixels,
+/// before `scale`.
+pub fn sidecar_json(s: &Sidecar, out: &mut Vec<u8>) {
+    out.push(b'{');
+    key(out, b"tick");
+    // 2^63 ticks at 60 Hz is longer than the sun lasts.
+    write_int(out, s.tick.min(9223372036854775807) as i64);
+    out.push(b',');
+    key(out, b"camera");
+    out.push(b'{');
+    key(out, b"pos");
+    fx3(out, s.camera.pos.x, s.camera.pos.y, s.camera.pos.z);
+    out.push(b',');
+    key(out, b"target");
+    fx3(out, s.camera.target.x, s.camera.target.y, s.camera.target.z);
+    out.push(b',');
+    key(out, b"fov");
+    write_fx(out, s.camera.fov.to_deg());
+    out.push(b',');
+    key(out, b"near");
+    write_fx(out, s.camera.near);
+    out.push(b',');
+    key(out, b"far");
+    write_fx(out, s.camera.far);
+    out.extend_from_slice(b"},");
+    key(out, b"scale");
+    write_int(out, s.scale as i64);
+    out.push(b',');
+    key(out, b"hud_boxes");
+    out.push(b'[');
+    let mut first = true;
+    for b in &s.hud_boxes {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'{');
+        key(out, b"x");
+        write_int(out, b.x as i64);
+        out.push(b',');
+        key(out, b"y");
+        write_int(out, b.y as i64);
+        out.push(b',');
+        key(out, b"w");
+        write_int(out, b.w as i64);
+        out.push(b',');
+        key(out, b"h");
+        write_int(out, b.h as i64);
+        out.push(b',');
+        key(out, b"color");
+        color(out, b.color);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"],");
+    key(out, b"draws");
+    write_int(out, s.draws as i64);
+    out.push(b',');
+    key(out, b"tris");
+    write_int(out, s.tris as i64);
+    out.push(b'}');
+}

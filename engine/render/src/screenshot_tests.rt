@@ -1,0 +1,106 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use components::Camera;
+use fixed::{Angle, Fx, Vec3};
+use std::vec::Vec;
+
+/// A 3 × 2 readback whose every byte differs: pixel (x, y) is `[16y + 4x, +1, +2, +3]`.
+fn source() -> Vec<u8> {
+    let mut v = Vec::new();
+    for b in 0u8..24 {
+        v.push(b);
+    }
+    v
+}
+
+/// Byte `c` of pixel (x, y) of an image `w` pixels wide.
+#[partial]
+fn at(rgba: &[u8], w: usize, x: usize, y: usize, c: usize) -> u8 {
+    match rgba.get(y.saturating_mul(w).saturating_add(x).saturating_mul(4).saturating_add(c)) {
+        Some(b) => *b,
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn scale_1_is_the_readback() {
+    let src = source();
+    let Some(img) = to_image(&src, 3, 2, 1) else { panic!() };
+    assert!(img.w == 3 && img.h == 2);
+    assert!(img.rgba == src);
+}
+
+#[test]
+#[partial]
+fn scale_4_repeats_each_pixel_4_by_4() {
+    let src = source();
+    let Some(one) = to_image(&src, 3, 2, 1) else { panic!() };
+    let Some(four) = to_image(&src, 3, 2, 4) else { panic!() };
+    assert!(four.w == 12 && four.h == 8 && four.rgba.len() == 12 * 8 * 4);
+    for y in 0..8 {
+        for x in 0..12 {
+            for c in 0..4 {
+                assert!(at(&four.rgba, 12, x, y, c) == at(&one.rgba, 3, x / 4, y / 4, c));
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn refuses_what_does_not_fit() {
+    let src = source();
+    // Too few bytes, too many, no scale, no width.
+    assert!(to_image(&[0u8; 20], 3, 2, 1).is_none());
+    let mut more = source();
+    more.push(0);
+    assert!(to_image(&more, 3, 2, 1).is_none());
+    assert!(to_image(&src, 3, 2, 0).is_none());
+    assert!(to_image(&src, 0, 2, 1).is_none());
+    // Sides above MAX_SIDE, and a scale whose product overflows a u32.
+    assert!(to_image(&src, 3, 2, 5462).is_none());
+    assert!(to_image(&src, 3, 2, 4294967295).is_none());
+    assert!(to_image(&[1, 2, 3, 4], 1, 1, 16385).is_none());
+}
+
+#[test]
+#[partial]
+fn a_request_is_taken_once() {
+    let mut shots = Screenshots::new();
+    assert!(shots.take().is_none());
+    shots.request(7);
+    shots.request(9);
+    assert!(shots.take() == Some(9));
+    assert!(shots.take().is_none());
+}
+
+#[test]
+#[partial]
+fn sidecar_lines_up() {
+    let camera = Camera {
+        pos: Vec3 { x: Fx { raw: 3 * 65536 }, y: Fx { raw: 32768 }, z: Fx { raw: -65536 } },
+        target: Vec3 { x: Fx::ZERO, y: Fx::ZERO, z: Fx::ZERO },
+        fov: Angle { bam: 16384 },
+        near: Fx { raw: 6554 },
+        far: Fx { raw: 100 * 65536 },
+    };
+    let mut boxes = Vec::new();
+    boxes.push(HudBox { x: 4, y: -2, w: 60, h: 12, color: 0xFF20_40F0 });
+    boxes.push(HudBox { x: 400, y: 250, w: 76, h: 16, color: 0x80FF_FFFF });
+    let s = Sidecar { tick: 600, camera, scale: 4, hud_boxes: boxes, draws: 12, tris: 3400 };
+    let mut out = Vec::new();
+    sidecar_json(&s, &mut out);
+    let want: &[u8] = b"{\"tick\":600,\
+\"camera\":{\"pos\":[3,0.5,-1],\"target\":[0,0,0],\"fov\":90,\"near\":0.1,\"far\":100},\
+\"scale\":4,\"hud_boxes\":[{\"x\":4,\"y\":-2,\"w\":60,\"h\":12,\"color\":\"#f04020ff\"},\
+{\"x\":400,\"y\":250,\"w\":76,\"h\":16,\"color\":\"#ffffff80\"}],\"draws\":12,\"tris\":3400}";
+    assert!(out == want);
+    // No boxes.
+    let s = Sidecar { tick: 0, camera, scale: 1, hud_boxes: Vec::new(), draws: 0, tris: 0 };
+    let mut out = Vec::new();
+    sidecar_json(&s, &mut out);
+    assert!(out.ends_with(b"\"scale\":1,\"hud_boxes\":[],\"draws\":0,\"tris\":0}"));
+}
