@@ -8,6 +8,7 @@
 # Build outputs and captured frames
 /out/
 /bench/out/
+/demo/cube/golden/*.png
 __pycache__/
 *.ppm
 # Editors / OS
