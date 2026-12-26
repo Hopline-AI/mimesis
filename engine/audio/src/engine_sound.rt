@@ -1,0 +1,156 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Engine sound and panning (specs/0007-render-audio.md, "Audio"). `EngineSound` keeps two looping voices, an idle
+//! loop and a high loop, pitched by rpm and crossfaded by rpm and throttle at constant power. `pan` gives the gains
+//! of a sound at a position: constant-power stereo from a 64-entry quarter-sine table, then `1 / (1 + d / 8 m)`.
+
+use fixed::{Fx, Vec3, isqrt_u64};
+
+use crate::voices::{Bus, Params, SoundBank, SoundId, UNITY, VoiceId, VoicePool, step_for};
+
+/// `sin(i/63 · π/2)` in Q1.15: the right gain of position `i`, from hard left (0) to hard right (63).
+const QUARTER_SINE: [u16; 64] = [
+    0, 817, 1633, 2449, 3263, 4074, 4884, 5690,
+    6493, 7292, 8086, 8875, 9659, 10436, 11207, 11971,
+    12728, 13477, 14218, 14949, 15671, 16384, 17086, 17778,
+    18459, 19128, 19785, 20431, 21063, 21682, 22288, 22880,
+    23458, 24021, 24569, 25102, 25619, 26120, 26606, 27074,
+    27526, 27961, 28378, 28778, 29159, 29523, 29868, 30195,
+    30503, 30792, 31062, 31312, 31543, 31755, 31946, 32118,
+    32270, 32402, 32514, 32605, 32676, 32727, 32758, 32768,
+];
+/// The last position, 63, in Q16.16.
+const LAST: i64 = 63 * 65536;
+
+/// The rpm the idle loop is recorded at, and the high loop: each plays at its pitch there.
+pub const IDLE_RPM: i32 = 1000;
+pub const HIGH_RPM: i32 = 8000;
+const RPM_MAX: i32 = 30000;
+
+/// The quarter sine at position `p` (Q16.16, taken into 0..=63), interpolated between the table's entries.
+fn sine_at(p: i64) -> u16 {
+    let p = p.clamp(0, LAST);
+    let i = (p >> 16) as usize;
+    let frac = p & 0xFFFF;
+    let a = QUARTER_SINE[i.min(63)] as i64;
+    let b = QUARTER_SINE[(i + 1).min(63)] as i64;
+    (a + ((b - a) * frac >> 16)).clamp(0, UNITY as i64) as u16
+}
+
+/// Left and right gains at position `p` (Q16.16, 0 hard left to 63 hard right): their squares sum to about 1.
+fn constant_power(p: i64) -> (u16, u16) {
+    let p = p.clamp(0, LAST);
+    (sine_at(LAST - p), sine_at(p))
+}
+
+/// `a · b` in Q1.15.
+fn q15_mul(a: u16, b: u16) -> u16 {
+    ((a.min(UNITY) as u32 * b.min(UNITY) as u32) >> 15) as u16
+}
+
+/// Where sounds are heard from: `right` points to the listener's right and has length `Fx::ONE`.
+#[derive(Clone, Copy)]
+pub struct Listener {
+    pub pos: Vec3,
+    pub right: Vec3,
+}
+
+/// The gains, left then right, of a sound at `pos`: panned by its direction from the listener at constant power,
+/// and scaled by `1 / (1 + d / 8 m)`. A sound on the listener is centred at full distance gain.
+pub fn pan(listener: Listener, pos: Vec3) -> (u16, u16) {
+    let delta = pos.sub_sat(listener.pos);
+    let (left, right) = match delta.normalize() {
+        None => constant_power(LAST / 2),
+        Some(n) => {
+            // The cosine between the direction and `right`, Q16.16, from -1 (left) to 1 (right).
+            let side = (n.x.raw as i64).saturating_mul(listener.right.x.raw as i64)
+                .saturating_add((n.y.raw as i64).saturating_mul(listener.right.y.raw as i64))
+                .saturating_add((n.z.raw as i64).saturating_mul(listener.right.z.raw as i64));
+            let cos = (side >> 16).clamp(-65536, 65536);
+            constant_power((cos + 65536) * 63 / 2)
+        }
+    };
+    // 8 / (8 + d) in Q1.15, with d in Q16.16: at most 32,768, since d is never negative.
+    let d = isqrt_u64(delta.length_sq());
+    let near = 8u64 << 16;
+    let gain = ((32768u64 * near) / (near + d)).min(UNITY as u64) as u16;
+    (q15_mul(left, gain), q15_mul(right, gain))
+}
+
+/// A motorcycle engine: its idle and high loops, and the voices playing them once `update` has started them.
+#[derive(Clone, Copy)]
+pub struct EngineSound {
+    pub idle: SoundId,
+    pub high: SoundId,
+    voices: Option<(VoiceId, VoiceId)>,
+}
+
+/// `step_for(rate) · rpm / at_rpm`, the step that plays a loop recorded at `at_rpm` at `rpm`.
+fn pitched(bank: &SoundBank, sound: SoundId, rpm: Fx, at_rpm: i32) -> u32 {
+    let rate = match bank.get(sound) {
+        Some(s) => s.rate,
+        None => 48000,
+    };
+    let rpm = rpm.raw.clamp(0, RPM_MAX << 16) as u64;
+    let step = step_for(rate) as u64 * rpm / ((at_rpm.max(1) as u64) << 16);
+    step.min(4294967295) as u32
+}
+
+/// The crossfade position, Q16.16 from 0 (all idle) to 63 (all high): how far rpm is from `IDLE_RPM` to
+/// `HIGH_RPM`, weighted by half plus half the throttle, so an open throttle brings the high loop in sooner.
+fn blend(rpm: Fx, throttle: Fx) -> i64 {
+    let span = ((HIGH_RPM - IDLE_RPM) as i64) << 16;
+    let along = ((rpm.raw as i64) - ((IDLE_RPM as i64) << 16)).clamp(0, span);
+    let throttle = (throttle.raw as i64).clamp(0, 65536);
+    // along / span · (1 + throttle) / 2 · 63, in Q16.16.
+    along * LAST / span * (65536 + throttle) / 131072
+}
+
+/// A loop on the engine bus at `step`, its crossfade gain times the pan gains. Its priority is high, so one-shots
+/// steal other voices first.
+fn engine_params(step: u32, gain: u16, gains: (u16, u16)) -> Params {
+    Params {
+        step,
+        gain_l: q15_mul(gain, gains.0),
+        gain_r: q15_mul(gain, gains.1),
+        looping: true,
+        priority: 200,
+        bus: Bus::Engine,
+    }
+}
+
+impl EngineSound {
+    pub fn new(idle: SoundId, high: SoundId) -> EngineSound {
+        EngineSound { idle, high, voices: None }
+    }
+
+    /// Sets both loops for `rpm` and `throttle` (0 to 1) at `gains` from `pan`, starting them first if they are
+    /// not playing, as before the first update or once a voice was stolen.
+    pub fn update(&mut self, bank: &SoundBank, pool: &mut VoicePool, rpm: Fx, throttle: Fx, gains: (u16, u16)) {
+        let (idle_gain, high_gain) = constant_power(blend(rpm, throttle));
+        let idle_step = pitched(bank, self.idle, rpm, IDLE_RPM);
+        let high_step = pitched(bank, self.high, rpm, HIGH_RPM);
+        if let Some((idle, high)) = self.voices {
+            if pool.is_playing(idle) && pool.is_playing(high) {
+                pool.set(idle, idle_step, q15_mul(idle_gain, gains.0), q15_mul(idle_gain, gains.1));
+                pool.set(high, high_step, q15_mul(high_gain, gains.0), q15_mul(high_gain, gains.1));
+                return;
+            }
+            pool.stop(idle);
+            pool.stop(high);
+        }
+        let idle = pool.play(self.idle, engine_params(idle_step, idle_gain, gains));
+        let high = pool.play(self.high, engine_params(high_step, high_gain, gains));
+        self.voices = Some((idle, high));
+    }
+
+    /// Stops both loops.
+    pub fn stop(&mut self, pool: &mut VoicePool) {
+        if let Some((idle, high)) = self.voices {
+            pool.stop(idle);
+            pool.stop(high);
+        }
+        self.voices = None;
+    }
+}

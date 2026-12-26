@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Fixed-point audio (specs/0007-render-audio.md, "Audio"). So far the WAV reader, ported from
-# IndyWH/music-box-tracker, the .sfx synth, the voice pool and the mixer.
+# IndyWH/music-box-tracker, the .sfx synth, the voice pool, the mixer, the engine sound and panning.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
