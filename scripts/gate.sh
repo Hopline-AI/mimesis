@@ -20,6 +20,9 @@ scripts/check-racer.sh
 echo "== simulation collections"
 scripts/check-sim-collections.sh
 
+echo "== gpu_cmd header"
+scripts/check-gpu-cmd-header.sh
+
 echo "== shell scripts"
 if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh scripts/tests/*.sh bench/*.sh; else echo "shellcheck not installed, skipped"; fi
 for t in scripts/tests/*-test.sh; do bash "$t"; done

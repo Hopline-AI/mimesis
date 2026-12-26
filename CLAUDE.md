@@ -32,6 +32,7 @@ Every correction becomes a deterministic check; prose is for judgement calls onl
 | Specs keep their required headers and sections | `scripts/check-specs.sh` in the gate |
 | Diagnostic codes are sorted, unique and the same in `codes.txt`, `codes.rt` and `docs/diagnostics.md` | `scripts/check-diag.sh` in the gate |
 | Simulation crates use no `HashMap`, `HashSet` or `RandomState` | `scripts/check-sim-collections.sh` in the gate |
+| `platform/gpu_cmd.h` agrees with `engine/gpu_cmd`'s constants, vertex layout and FRAME_UNIFORMS words | `scripts/check-gpu-cmd-header.sh` in the gate |
 | Issues follow the contract | `select.mjs --lint`; file them with `issue-create` |
 
 Exceptions go on the offending line: `guard: <reason> until <YYYY-MM-DD>`.
