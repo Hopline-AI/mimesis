@@ -112,6 +112,11 @@ sh_binary(
 )
 
 test_suite(
+    name = "reload_tests",
+    tests = [":unit"],
+)
+
+test_suite(
     name = "replay_tests",
     tests = [
         ":replay_fixtures",

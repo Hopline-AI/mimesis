@@ -1,0 +1,276 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use components::Transform;
+use diag::{Diagnostic, Severity};
+use ecs::{Entity, Frame, SparseSet};
+use fixed::Fx;
+use std::string::String;
+use std::vec::Vec;
+use world::{Capacities, Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+/// Sets `e`'s value in `set` to `v` if `v` is in range, keeping the `World`'s invariant.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        world::stored::remove(set, e);
+        let _ = set.insert(e, v);
+    }
+}
+
+/// Moves entity `index`'s x by `by` raw, if it has a `Transform`.
+fn nudge(w: &mut World, index: u32, by: i32) {
+    let e = Entity { index, generation: 0 };
+    if let Some(t) = w.transform.get(e) {
+        let mut t = *t;
+        t.pos.x = Fx { raw: t.pos.x.raw.saturating_add(by) };
+        put(&mut w.transform, e, t);
+    }
+}
+
+/// A game whose data is a speed, its tuning, and a number of entities, its scene: each tick it moves the first three
+/// entities' x by the steer times the speed, and a metre more on each tap of its one action.
+#[derive(Drop)]
+struct Mover {
+    speed: i32,
+    scene: u32,
+}
+
+impl Game for Mover {
+    fn step(&mut self, w: &mut World, input: &Actions, _f: &Frame) {
+        let tap = if input.pressed & 1 != 0 { 65536 } else { 0 };
+        let by = (input.steer.raw / 64).saturating_mul(self.speed).saturating_add(tap);
+        nudge(w, 0, by);
+        nudge(w, 1, by);
+        nudge(w, 2, by);
+    }
+}
+
+/// The decimal number that is all of `text`, up to 1,000.
+fn number(text: &[u8]) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for b in text {
+        if *b < b'0' || *b > b'9' || n > 100 {
+            return None;
+        }
+        n = n * 10 + (*b - b'0') as u32;
+    }
+    Some(n)
+}
+
+/// A new entity at x = `metres`; false if there is no room.
+fn add(w: &mut World, metres: u32) -> bool {
+    let Ok(e) = w.entities.spawn() else {
+        return false;
+    };
+    let mut t = Transform::default();
+    let x: i32 = if metres > 1000 { 1000 } else { metres as i32 };
+    t.pos.x = Fx { raw: x.saturating_mul(65536) };
+    put(&mut w.transform, e, t);
+    true
+}
+
+/// A world at tick 0 with `n` entities, entity `i` at x = `i` metres.
+fn scene(n: u32) -> Option<World> {
+    let mut w = World::new(&Capacities::new(8)).ok()?;
+    let mut i: u32 = 0;
+    while i < n {
+        if !add(&mut w, i) {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    Some(w)
+}
+
+fn problem(code: [u8; 6]) -> Vec<Diagnostic> {
+    let code = if code == *b"TUN002" { *b"TUN002" } else { *b"SCN001" };
+    let mut ds = Vec::new();
+    ds.push(Diagnostic {
+        code,
+        severity: Severity::Error,
+        file: String::new(),
+        line: 1,
+        col: 1,
+        message: String::from("not a number"),
+        fix: String::from("write a number"),
+        edits: Vec::new(),
+    });
+    ds
+}
+
+impl Reload for Mover {
+    fn take(&mut self, kind: FileKind, _path: &[u8], text: &[u8]) -> Result<Option<World>, Vec<Diagnostic>> {
+        let Some(n) = number(text) else {
+            return Err(problem(if kind == FileKind::Tuning { *b"TUN002" } else { *b"SCN001" }));
+        };
+        if kind == FileKind::Tuning {
+            self.speed = if n > 1000 { 1000 } else { n as i32 };
+            return Ok(None);
+        }
+        let Some(w) = scene(n) else {
+            return Err(problem(*b"SCN001"));
+        };
+        self.scene = n;
+        Ok(Some(w))
+    }
+}
+
+const MAP: &[u8] = b"mimesis-input 1\naction go tap Up\n";
+
+/// `n` ticks of input: the steer swings, and Up is tapped on every seventh tick.
+fn frames(n: u32) -> Vec<InputFrame> {
+    let mut v = Vec::new();
+    for t in 0..n {
+        let steer = ((t % 9) as i8).wrapping_mul(13).wrapping_sub(50);
+        let keys = if t % 7 == 0 { 1 } else { 0 };
+        v.push(InputFrame { keys, steer, throttle: 0, brake: 0 });
+    }
+    v
+}
+
+fn mapper() -> InputMapper {
+    match read_map(MAP) {
+        Ok(m) => InputMapper::with_map(m),
+        Err(_) => panic!("the map reads"),
+    }
+}
+
+/// `game` from `world` over `frames[from..to]`.
+fn run(game: &mut Mover, world: &mut World, mapper: &mut InputMapper, frames: &[InputFrame], from: usize, to: usize) {
+    let mut k = from;
+    while k < to {
+        if let Some(f) = frames.get(k) {
+            tick(game, world, mapper, *f);
+        }
+        k = k.saturating_add(1);
+    }
+}
+
+#[test]
+fn plan_reload_swaps_data_and_rebuilds_the_world_for_what_it_is_made_of() {
+    let want = [ReloadPlan::Rebuild, ReloadPlan::Rebuild, ReloadPlan::Swap, ReloadPlan::Swap, ReloadPlan::Rebuild];
+    for (kind, plan) in FILE_KINDS.iter().zip(want.iter()) {
+        assert!(plan_reload(*kind) == *plan);
+    }
+    assert!(changed_path(FileKind::Scene, b"a.scene") == Some(b"scenes/a.scene".to_vec()));
+    assert!(changed_path(FileKind::Prefab, b"bike.scene") == Some(b"prefabs/bike.scene".to_vec()));
+    assert!(changed_path(FileKind::Track, b"lantern_point.track") == Some(b"tracks/lantern_point.track".to_vec()));
+    assert!(changed_path(FileKind::Tuning, b"bike.tuning") == Some(b"tuning/bike.tuning".to_vec()));
+    assert!(changed_path(FileKind::InputMap, b"input.actions") == Some(b"input.actions".to_vec()));
+    assert!(changed_path(FileKind::Scene, b"a.track").is_none() && changed_path(FileKind::Scene, b".scene").is_none());
+    assert!(changed_path(FileKind::InputMap, b"BUILD.bazel").is_none());
+}
+
+#[test]
+fn events_reads_each_name_and_stops_at_one_cut_short() {
+    let mut buf = Vec::new();
+    // Watch 1, a 16-byte name field holding "a.scene" and its padding; watch 2, no name; then a cut event.
+    buf.extend_from_slice(&[1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0]);
+    buf.extend_from_slice(b"a.scene\0\0\0\0\0\0\0\0\0");
+    buf.extend_from_slice(&[2, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    buf.extend_from_slice(&[3, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, b'x']);
+    let got = events(&buf);
+    assert!(got.len() == 2);
+    assert!(got[0] == (1, b"a.scene".to_vec()) && got[1] == (2, Vec::new()));
+    assert!(events(&[1, 0, 0]).is_empty());
+}
+
+#[test]
+fn a_rebuild_reaches_the_state_of_a_run_with_the_new_scene_from_tick_0() {
+    let all = frames(120);
+    // Two entities for 99 ticks, then the scene changes to three. Up is held on tick 98, so the mapper must forget
+    // it before the run again from tick 0, whose first frame taps Up.
+    let mut a = Mover { speed: 2, scene: 2 };
+    let (mut wa, mut ma) = (scene(2).unwrap(), mapper());
+    run(&mut a, &mut wa, &mut ma, &all, 0, 99);
+    let before = state_hash(&wa);
+    let mut out = Vec::new();
+    assert!(reload(&mut a, &mut wa, &mut ma, &frames(99), FileKind::Scene, b"scenes/a.scene", b"3", &mut out));
+    assert!(out.is_empty() && wa.tick == 99 && a.scene == 3 && state_hash(&wa) != before);
+    // Three entities from tick 0, uninterrupted.
+    let mut b = Mover { speed: 2, scene: 2 };
+    let mut wb = match b.take(FileKind::Scene, b"scenes/a.scene", b"3") {
+        Ok(Some(w)) => w,
+        _ => panic!("the scene builds"),
+    };
+    let mut mb = mapper();
+    run(&mut b, &mut wb, &mut mb, &all, 0, 99);
+    assert!(state_hash(&wa) == state_hash(&wb));
+    // The mappers agree too, so the runs go on alike.
+    run(&mut a, &mut wa, &mut ma, &all, 99, 120);
+    run(&mut b, &mut wb, &mut mb, &all, 99, 120);
+    assert!(state_hash(&wa) == state_hash(&wb) && wa.tick == 120);
+}
+
+#[test]
+fn a_broken_file_changes_nothing_and_reports_a_json_line() {
+    let all = frames(120);
+    let mut g = Mover { speed: 2, scene: 2 };
+    let (mut w, mut m) = (scene(2).unwrap(), mapper());
+    run(&mut g, &mut w, &mut m, &all, 0, 30);
+    let before = state_hash(&w);
+    let mut out = Vec::new();
+    assert!(!reload(&mut g, &mut w, &mut m, &all, FileKind::Scene, b"scenes/a.scene", b"three", &mut out));
+    assert!(state_hash(&w) == before && w.tick == 30 && g.scene == 2);
+    let line = String::from_utf8(out.clone()).unwrap();
+    assert!(line.starts_with("{\"code\":\"SCN001\",\"severity\":\"error\",\"file\":\"scenes/a.scene\",\"line\":1,"));
+    assert!(line.ends_with("}\n") && line.matches('\n').count() == 1);
+    // Tuning swaps in place and keeps the world; broken, it is kept as it was.
+    out.clear();
+    assert!(reload(&mut g, &mut w, &mut m, &all, FileKind::Tuning, b"tuning/bike.tuning", b"5", &mut out));
+    assert!(g.speed == 5 && state_hash(&w) == before && out.is_empty());
+    assert!(!reload(&mut g, &mut w, &mut m, &all, FileKind::Tuning, b"tuning/bike.tuning", b"x", &mut out));
+    assert!(g.speed == 5 && String::from_utf8(out.clone()).unwrap().starts_with("{\"code\":\"TUN002\""));
+    // A broken input map keeps the old one: Up still presses the action.
+    out.clear();
+    assert!(!reload(&mut g, &mut w, &mut m, &all, FileKind::InputMap, b"input.actions", b"mimesis-input 2\n", &mut out));
+    assert!(String::from_utf8(out.clone()).unwrap().starts_with("{\"code\":\"INP001\""));
+    let up = InputFrame { keys: 1, steer: 0, throttle: 0, brake: 0 };
+    let _ = m.update(InputFrame::NONE);
+    assert!(m.update(up).pressed == 1);
+    // A new one replaces it: Up now does nothing, and Space presses the action.
+    let map = b"mimesis-input 1\naction go tap Space\n";
+    assert!(reload(&mut g, &mut w, &mut m, &all, FileKind::InputMap, b"input.actions", map, &mut out));
+    assert!(m.update(up).pressed == 0);
+    assert!(m.update(InputFrame { keys: 16, steer: 0, throttle: 0, brake: 0 }).pressed == 1);
+    assert!(state_hash(&w) == before);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn the_watcher_reports_each_changed_data_file_once() {
+    let Ok(tmp) = std::env::var("TEST_TMPDIR") else {
+        panic!("bazel test sets TEST_TMPDIR");
+    };
+    let game = format!("{tmp}/watched_game");
+    assert!(std::fs::create_dir_all(format!("{game}/scenes")).is_ok());
+    assert!(std::fs::create_dir_all(format!("{game}/tuning")).is_ok());
+    assert!(std::env::set_current_dir(&game).is_ok());
+    let Some(mut watcher) = Watcher::new() else {
+        panic!("inotify works");
+    };
+    assert!(watcher.changed().is_empty());
+    assert!(std::fs::write("scenes/a.scene", b"one").is_ok());
+    assert!(std::fs::write("scenes/notes.txt", b"not data").is_ok());
+    // A scene in the tuning directory isn't data of either kind.
+    assert!(std::fs::write("tuning/stray.scene", b"misplaced").is_ok());
+    assert!(std::fs::write("input.actions", b"mimesis-input 1\n").is_ok());
+    assert!(std::fs::write("scenes/a.scene", b"two").is_ok());
+    assert!(std::fs::write("tuning/bike.tuning", b"three").is_ok());
+    let got = watcher.changed();
+    assert!(got.len() == 3);
+    assert!(got[0].0 == FileKind::Scene && got[0].1 == b"scenes/a.scene");
+    assert!(got[1].0 == FileKind::InputMap && got[1].1 == b"input.actions");
+    assert!(got[2].0 == FileKind::Tuning && got[2].1 == b"tuning/bike.tuning");
+    assert!(watcher.changed().is_empty());
+}

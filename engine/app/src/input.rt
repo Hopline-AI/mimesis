@@ -202,6 +202,14 @@ impl InputMapper {
         InputMapper { map, was: 0, armed: 0, since: [0; 32] }
     }
 
+    /// Back as it was before its first tick, its map kept: no keys held and no double tap waiting.
+    #[total]
+    pub fn reset(&mut self) {
+        self.was = 0;
+        self.armed = 0;
+        self.since = [0; 32];
+    }
+
     /// This tick's actions. The axes are `steer / 127`, `throttle / 255` and `brake / 255`, rounded toward zero, with
     /// a steer of -128 read as -127. A held arrow key overrides its axis: Left -1 and Right 1 for steer (both, 0), Up 1
     /// for throttle and Down 1 for brake.
