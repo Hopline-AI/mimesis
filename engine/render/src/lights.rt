@@ -1,0 +1,180 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Lights, fog and sky (specs/0007-render-audio.md, "Camera, resources, lights, fog"). `DirLight`, `Ambient`,
+//! `SpotLight`, `Fog` and `Sky` are schema components (engine/schema/render.txt). `frame_uniforms` turns the camera,
+//! the lights and the fog into the frame's `FrameUniforms`, which gpu_cmd's Writer packs into the 112 words of
+//! FRAME_UNIFORMS: at most four spots, the nearest the camera, ties to the lower entity index.
+
+use components::{Ambient, Camera, DirLight, Fog};
+use diag::{Diagnostic, Severity};
+use engine_lanes::{Quad, quad_from_fx};
+use fixed::{Angle, Fx, Vec3, Vec4};
+use gpu_cmd::format::{FrameUniforms, Spot};
+use std::string::String;
+use std::vec::Vec;
+
+use crate::camera::{inverse_view_proj, point, view_proj};
+
+/// The spots FRAME_UNIFORMS holds.
+pub const SPOTS: usize = 4;
+
+/// A spot light as it is this frame: `pos` and `dir` in the world, from its entity's transform and its `SpotLight`'s
+/// `offset` and `dir`. `entity` is the entity's index, which breaks ties between spots as near as each other.
+#[derive(Clone, Copy)]
+pub struct WorldSpot {
+    pub entity: u32,
+    pub pos: Vec3,
+    pub dir: Vec3,
+    pub color: u32,
+    pub range: Fx,
+    pub inner_deg: u8,
+    pub outer_deg: u8,
+}
+
+/// The scene's lights, or the preset's where the scene has none (0007).
+#[derive(Clone, Copy)]
+pub struct Lights {
+    pub sun: DirLight,
+    pub ambient: Ambient,
+    pub fog: Option<Fog>,
+}
+
+/// `v` as a float.
+fn float(v: Fx) -> f32 {
+    quad_from_fx(Vec4 { x: v, y: Fx::ZERO, z: Fx::ZERO, w: Fx::ZERO }).get(0)
+}
+
+/// Byte `shift / 8` of `c` as a raw `Fx`.
+fn byte(c: u32, shift: u32) -> Fx {
+    Fx { raw: ((c >> (shift & 31)) & 0xFF) as i32 }
+}
+
+/// The red, green and blue of an 0xAABBGGRR colour, each 0 to 1.
+fn rgb(c: u32) -> [f32; 3] {
+    let raw = Vec4 { x: byte(c, 0), y: byte(c, 8), z: byte(c, 16), w: Fx::ZERO };
+    // 65,536 / 255: a raw byte over 65,536 times this is the byte over 255.
+    let q = quad_from_fx(raw) * Quad::all(257.003_92);
+    [q.get(0), q.get(1), q.get(2)]
+}
+
+/// The cosine of `deg` degrees.
+fn cos_deg(deg: u8) -> f32 {
+    float(Angle::from_deg(Fx { raw: (deg as i32) * 65536 }).cos())
+}
+
+/// Whether `a` is nearer `eye` than `b`, or as near with a lower entity index.
+fn nearer(eye: Vec3, a: &WorldSpot, b: &WorldSpot) -> bool {
+    let (da, db) = (eye.sub_sat(a.pos).length_sq(), eye.sub_sat(b.pos).length_sq());
+    da < db || (da == db && a.entity < b.entity)
+}
+
+/// The indices into `spots` of the `SPOTS` nearest `eye`, nearest first: distances are fixed point, so the choice is
+/// the same on every machine.
+pub fn nearest_spots(eye: Vec3, spots: &[WorldSpot]) -> [Option<usize>; SPOTS] {
+    let mut chosen: [Option<usize>; SPOTS] = [None; SPOTS];
+    for k in 0..SPOTS {
+        let mut best: Option<usize> = None;
+        for i in 0..spots.len() {
+            if taken(&chosen, i) {
+                continue;
+            }
+            let better = match best {
+                Some(b) => match spots.get(b) {
+                    Some(held) => nearer(eye, &spots[i], held),
+                    None => true,
+                },
+                None => true,
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+        chosen[k] = best;
+    }
+    chosen
+}
+
+fn taken(chosen: &[Option<usize>; SPOTS], i: usize) -> bool {
+    for c in chosen {
+        if *c == Some(i) {
+            return true;
+        }
+    }
+    false
+}
+
+fn spot(s: &WorldSpot) -> Spot {
+    Spot {
+        pos: point(s.pos),
+        range: float(s.range),
+        dir: point(s.dir),
+        cos_outer: cos_deg(s.outer_deg),
+        color: rgb(s.color),
+        cos_inner: cos_deg(s.inner_deg),
+    }
+}
+
+const NO_SPOT: Spot =
+    Spot { pos: [0.0; 3], range: 0.0, dir: [0.0, 0.0, 1.0], cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+
+/// The frame's uniforms for `camera` on a viewport `aspect` times as wide as it is high, at `time_s` seconds.
+pub fn frame_uniforms(
+    camera: &Camera,
+    aspect: f32,
+    lights: &Lights,
+    spots: &[WorldSpot],
+    time_s: f32,
+) -> FrameUniforms {
+    let mut packed = [NO_SPOT; SPOTS];
+    let mut count = 0u32;
+    for slot in nearest_spots(camera.pos, spots) {
+        if let Some(i) = slot {
+            if i < spots.len() && count < 4 {
+                packed[count as usize] = spot(&spots[i]);
+                count += 1;
+            }
+        }
+    }
+    let (fog_color, fog_on, fog_start, fog_end) = match lights.fog {
+        Some(f) => (rgb(f.color), true, float(f.start), float(f.end)),
+        None => ([0.0; 3], false, 0.0, 1.0),
+    };
+    FrameUniforms {
+        view_proj: view_proj(camera, aspect).to_array(),
+        inv_view_proj: inverse_view_proj(camera, aspect).to_array(),
+        camera_pos: point(camera.pos),
+        time_s,
+        ambient: rgb(lights.ambient.color),
+        sun_dir: point(lights.sun.dir),
+        sun_color: rgb(lights.sun.color),
+        fog_color,
+        fog_on,
+        fog_start,
+        fog_end,
+        spot_count: count,
+        spots: packed,
+    }
+}
+
+/// RND001 for each singleton the scene holds more than one of, given how many `DirLight`, `Ambient`, `Fog` and `Sky`
+/// components it has.
+pub fn singletons(dir_lights: usize, ambients: usize, fogs: usize, skies: usize) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let counts = [(dir_lights, "DirLight"), (ambients, "Ambient"), (fogs, "Fog"), (skies, "Sky")];
+    for (n, name) in counts {
+        if n > 1 {
+            out.push(Diagnostic {
+                code: *b"RND001",
+                severity: Severity::Error,
+                file: String::new(),
+                line: 0,
+                col: 0,
+                message: format!("the scene has {n} {name} components; a scene has at most one"),
+                fix: format!("remove all but one {name}"),
+                edits: Vec::new(),
+            });
+        }
+    }
+    out
+}

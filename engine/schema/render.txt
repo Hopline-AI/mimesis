@@ -1,0 +1,32 @@
+mimesis-schema 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The lights, fog and sky (specs/0007-render-audio.md, "Camera, resources, lights, fog"). Colours are 0xAABBGGRR,
+# R in the low byte, as gpu_cmd's are. DirLight, Ambient, Fog and Sky are one per scene: a second is RND001, so
+# their sets hold a few to let render report it. Ids 12 to 19 belong to this file.
+
+# The sun: `dir` points towards the light.
+component DirLight 12 cap=4
+  dir   vec3 range=unit
+  color u32
+component Ambient 13 cap=4
+  color u32
+# A spot light on its entity: `offset` and `dir` are in the entity's frame, `range` in metres, the cone in degrees.
+component SpotLight 14 cap=32
+  offset    vec3 range=world
+  dir       vec3 range=unit
+  color     u32
+  range     fx   range=0..1000 default=10
+  inner_deg u8   range=0..90 default=15
+  outer_deg u8   range=0..90 default=30
+# Linear fog from `start` to `end` metres from the eye.
+component Fog 15 cap=4
+  color u32
+  start fx range=0..4000 default=60
+  end   fx range=0..4000 default=220
+# The sky gradient over the view ray's elevation.
+component Sky 16 cap=4
+  zenith  u32
+  mid     u32
+  horizon u32

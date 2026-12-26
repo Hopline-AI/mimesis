@@ -6,7 +6,7 @@
 //! engine_lanes' exact conversion, and `cot(fov / 2)` comes from fixed-point trigonometry.
 
 use components::Camera;
-use engine_lanes::{Mat4, quad_from_fx};
+use engine_lanes::{Mat4, Quad, quad_from_fx};
 use fixed::{Angle, Fx, Vec3, Vec4};
 
 /// A quarter turn, in BAM.
@@ -19,7 +19,7 @@ pub fn cot_half_fovy(fov: Angle) -> Fx {
 }
 
 /// `v` as three floats.
-fn point(v: Vec3) -> [f32; 3] {
+pub(crate) fn point(v: Vec3) -> [f32; 3] {
     let q = quad_from_fx(Vec4 { x: v.x, y: v.y, z: v.z, w: Fx::ZERO });
     [q.get(0), q.get(1), q.get(2)]
 }
@@ -30,4 +30,46 @@ pub fn view_proj(c: &Camera, aspect: f32) -> Mat4 {
     let lens = quad_from_fx(Vec4 { x: cot_half_fovy(c.fov), y: c.near, z: c.far, w: Fx::ZERO });
     let view = Mat4::look_at(point(c.pos), point(c.target), [0.0, 1.0, 0.0]);
     Mat4::perspective(lens.get(0), aspect, lens.get(1), lens.get(2)).mul(&view)
+}
+
+/// The inverse of `view_proj(c, aspect)`, for the sky's view rays. Built from the parts, not by elimination: the view's
+/// rotation transposed with the eye put back, after the projection's closed-form inverse.
+pub fn inverse_view_proj(c: &Camera, aspect: f32) -> Mat4 {
+    let lens = quad_from_fx(Vec4 { x: cot_half_fovy(c.fov), y: c.near, z: c.far, w: Fx::ZERO });
+    let view = Mat4::look_at(point(c.pos), point(c.target), [0.0, 1.0, 0.0]);
+    let proj = Mat4::perspective(lens.get(0), aspect, lens.get(1), lens.get(2));
+    // The projection takes (x, y, z, 1) to (a x, b y, c z + d, -z).
+    let (a, b) = (proj.cols[0].get(0), proj.cols[1].get(1));
+    let (c3, d) = (proj.cols[2].get(2), proj.cols[3].get(2));
+    let q = Quad::from_array([1.0, 1.0, 1.0, c3]) / Quad::from_array([a, b, d, d]);
+    let inv_proj = Mat4 {
+        cols: [
+            Quad::from_array([q.get(0), 0.0, 0.0, 0.0]),
+            Quad::from_array([0.0, q.get(1), 0.0, 0.0]),
+            Quad::from_array([0.0, 0.0, 0.0, q.get(2)]),
+            Quad::from_array([0.0, 0.0, -1.0, q.get(3)]),
+        ],
+    };
+    // The view is the rotation R, whose rows are its first three columns' entries, then -R·eye: so column j of the
+    // inverse is row j of R, and its last column is the eye, -Rᵀ times the view's last column.
+    let (r, t) = (view.cols, view.cols[3]);
+    let (e0, e1, e2) = (neg_dot3(r[0], t), neg_dot3(r[1], t), neg_dot3(r[2], t));
+    let inv_view = Mat4 {
+        cols: [
+            Quad::from_array([r[0].get(0), r[1].get(0), r[2].get(0), 0.0]),
+            Quad::from_array([r[0].get(1), r[1].get(1), r[2].get(1), 0.0]),
+            Quad::from_array([r[0].get(2), r[1].get(2), r[2].get(2), 0.0]),
+            Quad::from_array([e0, e1, e2, 1.0]),
+        ],
+    };
+    inv_view.mul(&inv_proj)
+}
+
+/// `-(a · b)` over the first three lanes, in lanes as every float here is.
+fn neg_dot3(a: Quad, b: Quad) -> f32 {
+    let p = a * b;
+    let x = Quad::from_array([p.get(0), 0.0, 0.0, 0.0]);
+    let y = Quad::from_array([p.get(1), 0.0, 0.0, 0.0]);
+    let z = Quad::from_array([p.get(2), 0.0, 0.0, 0.0]);
+    (-(x + y + z)).get(0)
 }
