@@ -4,6 +4,7 @@
 # The C platform layer behind platform/shim.h (specs/0008-platform.md). Needs scripts/fetch-sdl3.sh first.
 
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 COPTS = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing"]
 
@@ -55,4 +56,59 @@ cc_binary(
     srcs = ["tests/sdl3_link_test.c"],
     copts = COPTS,
     deps = ["@sdl3"],
+)
+
+# The render command buffer: gpu_cmd.h mirrors spec 0007's format, and gpu_cmd_validate checks a buffer against it.
+cc_library(
+    name = "gpu_cmd",
+    srcs = ["gpu_cmd_validate.c"],
+    hdrs = ["gpu_cmd.h"],
+    copts = COPTS,
+    visibility = ["//platform/tools:__pkg__"],
+)
+
+# The accepting frame and one variant per rule of spec 0007, each with its fault.
+cc_test(
+    name = "gpu_cmd_validate_test",
+    size = "small",
+    srcs = [
+        "tests/gpu_cmd_frame.h",
+        "tests/gpu_cmd_validate_test.c",
+    ],
+    copts = COPTS,
+    deps = [":gpu_cmd"],
+)
+
+cc_binary(
+    name = "gpu_cmd_accept_gen",
+    srcs = [
+        "tests/gpu_cmd_frame.h",
+        "tests/gpu_cmd_accept_gen.c",
+    ],
+    copts = COPTS,
+    deps = [":gpu_cmd"],
+)
+
+genrule(
+    name = "gpu_cmd_accept",
+    outs = ["gpu_cmd_accept.bin"],
+    cmd = "$(execpath :gpu_cmd_accept_gen) > $@",
+    tools = [":gpu_cmd_accept_gen"],
+    visibility = ["//platform/tools:__pkg__"],
+)
+
+sh_test(
+    name = "gpu_cmd_dump_test",
+    size = "small",
+    srcs = ["tests/gpu_cmd_dump_test.sh"],
+    args = [
+        "$(rootpath //platform/tools:gpu_cmd_dump)",
+        "$(rootpath :gpu_cmd_accept)",
+        "$(rootpath tests/gpu_cmd_accept.expected)",
+    ],
+    data = [
+        "tests/gpu_cmd_accept.expected",
+        ":gpu_cmd_accept",
+        "//platform/tools:gpu_cmd_dump",
+    ],
 )
