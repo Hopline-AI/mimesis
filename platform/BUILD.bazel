@@ -14,6 +14,32 @@ cc_library(
     copts = COPTS,
 )
 
+# Every shim.h function but plat_gpu_*, on SDL3 (specs/0008-platform.md).
+cc_library(
+    name = "shim_sdl3",
+    srcs = ["shim_sdl3.c"],
+    hdrs = ["shim.h"],
+    copts = COPTS,
+    visibility = ["//visibility:public"],
+    deps = ["@sdl3"],
+)
+
+# Synthetic events, fullscreen, audio and headless mode under SDL's dummy drivers.
+cc_test(
+    name = "shim_events_test",
+    size = "small",
+    srcs = ["tests/shim_events_test.c"],
+    copts = COPTS,
+    env = {
+        "SDL_AUDIO_DRIVER": "dummy",
+        "SDL_VIDEO_DRIVER": "dummy",
+    },
+    deps = [
+        ":shim_sdl3",
+        "@sdl3",
+    ],
+)
+
 cc_test(
     name = "abi_test",
     size = "small",
