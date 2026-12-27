@@ -1,0 +1,284 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Text fonts (specs/0007-render-audio.md, "HUD, sprites, billboards, debug draw"). A font is text, one block per
+//! glyph: a header such as `glyph 0x41 advance 6`, then `ROWS` rows of `#` (ink) and `.` (none), each as wide as the
+//! advance. The first 7 rows stand on the baseline and the last 2 hold descenders. Between blocks, blank lines and
+//! lines starting with `# ` are comments. Glyphs are printable ASCII, 0x20 to 0x7E.
+//!
+//! Parsing rasterises the atlas as it goes: an `ATLAS_W` × `ATLAS_H` RGBA8 texture of `CELL` × `ROWS` cells,
+//! `COLUMNS` to a row in byte order, white where a glyph has ink and clear elsewhere, so a quad's colour tints it.
+//! A row of the wrong width, or a glyph with too few or too many rows, is RND010; a bad header is RND012.
+
+use diag::{Diagnostic, Severity};
+use std::string::String;
+use std::vec::Vec;
+
+/// The first and last bytes a font can hold, and how many there are.
+pub const FIRST: u8 = 0x20;
+pub const LAST: u8 = 0x7E;
+pub const GLYPHS: usize = 95;
+/// Each glyph's rows: 7 above the baseline and 2 below.
+pub const ROWS: u32 = 9;
+/// The widest advance, which is also the width of a glyph's cell in the atlas.
+pub const CELL: u32 = 8;
+/// Cells to a row of the atlas.
+pub const COLUMNS: u32 = 16;
+/// The atlas's size in texels: 16 × 6 cells fit, and both sides are powers of two, as TEXTURE_CREATE requires.
+pub const ATLAS_W: u32 = 128;
+pub const ATLAS_H: u32 = 64;
+
+/// A parsed font: each glyph's advance and the atlas.
+#[derive(Drop)]
+pub struct Font {
+    /// Each glyph's advance in pixels, by `byte - FIRST`; 0 for a glyph the font lacks.
+    advance: [u8; GLYPHS],
+    /// `ATLAS_W * ATLAS_H` texels of RGBA8, row by row from the top.
+    atlas: Vec<u8>,
+}
+
+impl Font {
+    /// The advance of byte `c` in pixels, or 0 if the font has no glyph for it.
+    pub fn advance(&self, c: u8) -> u8 {
+        advance_of(&self.advance, c)
+    }
+
+    /// Every glyph's advance, by `byte - FIRST`.
+    pub fn advances(&self) -> [u8; GLYPHS] {
+        self.advance
+    }
+
+    /// How many glyphs the font has.
+    pub fn glyph_count(&self) -> usize {
+        let mut n = 0usize;
+        for a in self.advance {
+            if a != 0 {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// The atlas's texels, for TEXTURE_CREATE at `ATLAS_W` × `ATLAS_H`.
+    pub fn atlas(&self) -> &[u8] {
+        &self.atlas
+    }
+
+    /// Marks texel `x` of row `row` in byte `c`'s cell as ink.
+    fn ink(&mut self, c: u8, row: u32, x: u32) {
+        let (cx, cy) = cell(c);
+        let at = (cy.saturating_add(row) as usize)
+            .saturating_mul(ATLAS_W as usize)
+            .saturating_add(cx.saturating_add(x) as usize)
+            .saturating_mul(4);
+        for k in 0..4 {
+            if let Some(texel) = self.atlas.get_mut(at.saturating_add(k)) {
+                *texel = 255;
+            }
+        }
+    }
+}
+
+/// The advance of byte `c` in `advance` (by `byte - FIRST`), or 0 outside printable ASCII.
+pub fn advance_of(advance: &[u8; GLYPHS], c: u8) -> u8 {
+    if c < FIRST || c > LAST {
+        return 0;
+    }
+    match advance.get((c - FIRST) as usize) {
+        Some(a) => *a,
+        None => 0,
+    }
+}
+
+/// The top-left texel of byte `c`'s cell in the atlas.
+pub fn cell(c: u8) -> (u32, u32) {
+    let g = c.saturating_sub(FIRST) as u32;
+    ((g % COLUMNS).saturating_mul(CELL), (g / COLUMNS).saturating_mul(ROWS))
+}
+
+/// The glyph being read: its byte and advance, how many of its rows have been read, and its header's line.
+#[derive(Clone, Copy)]
+struct Block {
+    code: u8,
+    advance: u8,
+    rows: u32,
+    line: u32,
+}
+
+/// RND010 at `line`: a glyph's rows are the wrong width or the wrong number.
+fn ragged(line: u32, message: String, fix: &str) -> Diagnostic {
+    Diagnostic {
+        code: *b"RND010",
+        severity: Severity::Error,
+        file: String::new(),
+        line,
+        col: 1,
+        message,
+        fix: String::from(fix),
+        edits: Vec::new(),
+    }
+}
+
+/// RND012 at `line`: a bad glyph header.
+fn bad_header(line: u32, message: String, fix: &str) -> Diagnostic {
+    Diagnostic {
+        code: *b"RND012",
+        severity: Severity::Error,
+        file: String::new(),
+        line,
+        col: 1,
+        message,
+        fix: String::from(fix),
+        edits: Vec::new(),
+    }
+}
+
+/// Whether `line` is a row: one or more `#` and `.`.
+fn is_row(line: &[u8]) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    for b in line {
+        if *b != b'#' && *b != b'.' {
+            return false;
+        }
+    }
+    true
+}
+
+fn hex(b: u8) -> Option<u32> {
+    if b >= b'0' && b <= b'9' {
+        Some((b - b'0') as u32)
+    } else if b >= b'A' && b <= b'F' {
+        Some((b - b'A') as u32 + 10)
+    } else if b >= b'a' && b <= b'f' {
+        Some((b - b'a') as u32 + 10)
+    } else {
+        None
+    }
+}
+
+/// A header's byte and advance. It is exactly `glyph 0x`, two hex digits, ` advance ` and one digit.
+fn header(line: &[u8]) -> Result<(u8, u8), String> {
+    let shape = String::from("a glyph starts with a header such as `glyph 0x41 advance 6`");
+    if line.len() != 20 {
+        return Err(shape);
+    }
+    let (Some(head), Some(digits), Some(mid), Some(adv)) = (line.get(..8), line.get(8..10), line.get(10..19), line.get(19))
+    else {
+        return Err(shape);
+    };
+    if head != b"glyph 0x" || mid != b" advance " {
+        return Err(shape);
+    }
+    let (Some(hi), Some(lo)) = (digits.first(), digits.last()) else {
+        return Err(shape);
+    };
+    let (Some(hi), Some(lo)) = (hex(*hi), hex(*lo)) else {
+        return Err(shape);
+    };
+    let code = hi.saturating_mul(16).saturating_add(lo);
+    if code < FIRST as u32 || code > LAST as u32 {
+        return Err(format!("glyph {code:#04x} is not printable ASCII, 0x20 to 0x7e"));
+    }
+    if *adv < b'1' || *adv > b'8' {
+        return Err(format!("glyph {code:#04x}'s advance is not a digit from 1 to {CELL}"));
+    }
+    Ok((code as u8, *adv - b'0'))
+}
+
+/// RND010 for a glyph that ended after `b.rows` rows, at line `line`.
+fn short(b: Block, line: u32) -> Diagnostic {
+    ragged(
+        line,
+        format!("glyph {:#04x} (line {}) has {} rows, not {ROWS}", b.code, b.line, b.rows),
+        "give every glyph 7 rows above the baseline and 2 below",
+    )
+}
+
+/// Parses a `.glyphs` font and rasterises its atlas, or gives every error in it.
+pub fn parse_glyphs(bytes: &[u8]) -> Result<Font, Vec<Diagnostic>> {
+    let mut font = Font { advance: [0u8; GLYPHS], atlas: Vec::new() };
+    font.atlas.resize((ATLAS_W * ATLAS_H * 4) as usize, 0u8);
+    let mut diags = Vec::new();
+    let mut open: Option<Block> = None;
+    // After a bad header, its rows are skipped rather than each reported.
+    let mut skipping = false;
+    let mut number: u32 = 0;
+    let mut start = 0;
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] != b'\n' {
+            continue;
+        }
+        let raw = match bytes.get(start..i) {
+            Some(raw) => raw,
+            None => &bytes[..0],
+        };
+        start = i + 1;
+        number = number.saturating_add(1);
+        let line = match raw.split_last() {
+            Some((last, rest)) => {
+                if *last == b'\r' { rest } else { raw }
+            }
+            None => raw,
+        };
+        if let Some(b) = open {
+            if is_row(line) {
+                if line.len() == b.advance as usize {
+                    for x in 0..line.len() {
+                        if line.get(x) == Some(&b'#') {
+                            font.ink(b.code, b.rows, x as u32);
+                        }
+                    }
+                } else {
+                    diags.push(ragged(
+                        number,
+                        format!("row {} of glyph {:#04x} is {} wide, not its advance {}", b.rows.saturating_add(1), b.code, line.len(), b.advance),
+                        "make every row of a glyph as wide as its advance",
+                    ));
+                }
+                let rows = b.rows.saturating_add(1);
+                open = if rows >= ROWS { None } else { Some(Block { rows, ..b }) };
+                continue;
+            }
+            diags.push(short(b, number));
+            open = None;
+        }
+        if line.is_empty() || line.starts_with(b"# ") {
+            continue;
+        }
+        if is_row(line) {
+            if skipping {
+                continue;
+            }
+            diags.push(ragged(
+                number,
+                String::from("a row outside a glyph: the glyph above already has its 9 rows"),
+                "give every glyph 7 rows above the baseline and 2 below",
+            ));
+            continue;
+        }
+        skipping = false;
+        match header(line) {
+            Ok((code, advance)) => {
+                let g = code.saturating_sub(FIRST) as usize;
+                if font.advance.get(g) != Some(&0u8) {
+                    diags.push(bad_header(number, format!("glyph {code:#04x} is defined twice"), "remove one of the two"));
+                }
+                if let Some(a) = font.advance.get_mut(g) {
+                    *a = advance;
+                }
+                // Its rows are read either way, so that they are checked and not reported as stray.
+                open = Some(Block { code, advance, rows: 0, line: number });
+            }
+            Err(message) => {
+                diags.push(bad_header(number, message, "write the header as `glyph 0x41 advance 6`"));
+                skipping = true;
+            }
+        }
+    }
+    if let Some(b) = open {
+        diags.push(short(b, number));
+    }
+    if diags.is_empty() { Ok(font) } else { Err(diags) }
+}

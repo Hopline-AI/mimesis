@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 143] = [
+pub static CODES: [Entry; 145] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -75,6 +75,8 @@ pub static CODES: [Entry; 143] = [
     Entry { code: *b"RND004", severity: Some(Severity::Error), meaning: "upload data malformed" },
     Entry { code: *b"RND010", severity: Some(Severity::Error), meaning: "ragged glyph rows in a font" },
     Entry { code: *b"RND011", severity: Some(Severity::Warning), meaning: "debug line limit reached" },
+    Entry { code: *b"RND012", severity: Some(Severity::Error), meaning: "bad glyph header in a font" },
+    Entry { code: *b"RND013", severity: Some(Severity::Warning), meaning: "HUD quad limit reached" },
     Entry { code: *b"RPL001", severity: Some(Severity::Error), meaning: "replay header is not mimesis-replay 1" },
     Entry { code: *b"RPL002", severity: Some(Severity::Error), meaning: "replay syntax error" },
     Entry { code: *b"RPL003", severity: Some(Severity::Error), meaning: "replay runs or hash lines don't fit its ticks" },

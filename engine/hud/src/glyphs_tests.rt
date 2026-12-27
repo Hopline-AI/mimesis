@@ -1,0 +1,116 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use diag::Diagnostic;
+use std::vec::Vec;
+
+/// A comment, then `A` three wide with ink in its first and last rows, and a blank space.
+const SMALL: &str = "# a test font\n\nglyph 0x41 advance 3\n.#.\n#.#\n###\n#.#\n#.#\n#.#\n#.#\n...\n..#\n\nglyph 0x20 advance 2\n..\n..\n..\n..\n..\n..\n..\n..\n..\n";
+
+/// Whether texel `(x, y)` of the atlas is ink: white and opaque.
+#[partial]
+fn ink(font: &Font, x: u32, y: u32) -> bool {
+    let at = (y as usize).saturating_mul(ATLAS_W as usize).saturating_add(x as usize).saturating_mul(4);
+    font.atlas().get(at..at.saturating_add(4)) == Some(&[255u8, 255, 255, 255][..])
+}
+
+/// Whether texel `(x, y)` is clear.
+#[partial]
+fn clear(font: &Font, x: u32, y: u32) -> bool {
+    let at = (y as usize).saturating_mul(ATLAS_W as usize).saturating_add(x as usize).saturating_mul(4);
+    font.atlas().get(at..at.saturating_add(4)) == Some(&[0u8, 0, 0, 0][..])
+}
+
+#[partial]
+fn errors(text: &str) -> Vec<Diagnostic> {
+    match parse_glyphs(text.as_bytes()) {
+        Ok(_) => panic!(),
+        Err(d) => d,
+    }
+}
+
+#[test]
+#[partial]
+fn a_font_parses_and_its_glyphs_land_in_their_cells() {
+    let Ok(font) = parse_glyphs(SMALL.as_bytes()) else {
+        panic!();
+    };
+    assert!(font.glyph_count() == 2 && font.advance(b'A') == 3 && font.advance(b' ') == 2);
+    assert!(font.advance(b'B') == 0 && font.advance(0x7F) == 0 && font.advance(0x1F) == 0);
+    assert!(font.atlas().len() == (ATLAS_W * ATLAS_H * 4) as usize);
+    // 0x41 is glyph 33: column 1, row 2 of the atlas, so its cell starts at texel (8, 18).
+    assert!(cell(b'A') == (8, 18) && cell(b' ') == (0, 0) && cell(b'~') == (112, 45));
+    assert!(clear(&font, 8, 18) && ink(&font, 9, 18) && clear(&font, 10, 18));
+    assert!(ink(&font, 8, 20) && ink(&font, 9, 20) && ink(&font, 10, 20));
+    // The descender rows: row 7 blank, row 8 ink at its right.
+    assert!(clear(&font, 10, 25) && clear(&font, 8, 26) && ink(&font, 10, 26));
+    // Nothing spills into the neighbouring cells, and the space has no ink.
+    assert!(clear(&font, 7, 18) && clear(&font, 11, 26) && clear(&font, 8, 27) && clear(&font, 8, 17));
+    let mut inked = 0u32;
+    for k in 0..(ATLAS_W * ATLAS_H) as usize {
+        if font.atlas().get(k * 4) == Some(&255u8) {
+            inked = inked.saturating_add(1);
+        }
+    }
+    assert!(inked == 1 + 2 + 3 + 2 * 4 + 1);
+}
+
+#[test]
+#[partial]
+fn crlf_line_ends_parse_the_same() {
+    let mut text = Vec::new();
+    for b in SMALL.as_bytes() {
+        if *b == b'\n' {
+            text.push(b'\r');
+        }
+        text.push(*b);
+    }
+    let (Ok(a), Ok(b)) = (parse_glyphs(&text), parse_glyphs(SMALL.as_bytes())) else {
+        panic!();
+    };
+    assert!(a.atlas() == b.atlas() && a.glyph_count() == 2);
+}
+
+#[test]
+#[partial]
+fn a_ragged_row_is_rnd010_at_its_line() {
+    let d = errors("glyph 0x41 advance 3\n.#.\n#.#\n##\n#.#\n#.#\n#.#\n#.#\n...\n...\n");
+    assert!(d.len() == 1 && &d[0].code == b"RND010" && d[0].line == 4 && d[0].severity == diag::Severity::Error);
+    assert!(d[0].message.as_bytes().starts_with(b"row 3 of glyph 0x41 is 2 wide, not its advance 3"));
+}
+
+#[test]
+#[partial]
+fn rows_too_few_or_too_many_are_rnd010() {
+    // Eight rows: the next header ends the glyph, and is still read.
+    let d = errors("glyph 0x41 advance 1\n#\n#\n#\n#\n#\n#\n#\n#\nglyph 0x42 advance 1\n#\n#\n#\n#\n#\n#\n#\n#\n#\n");
+    assert!(d.len() == 1 && &d[0].code == b"RND010" && d[0].line == 10);
+    assert!(d[0].message.as_bytes().starts_with(b"glyph 0x41 (line 1) has 8 rows, not 9"));
+    // Ten rows: one row too many.
+    let d = errors("glyph 0x41 advance 1\n#\n#\n#\n#\n#\n#\n#\n#\n#\n#\n");
+    assert!(d.len() == 1 && &d[0].code == b"RND010" && d[0].line == 11);
+    // The file ends inside a glyph.
+    let d = errors("glyph 0x41 advance 1\n#\n#\n");
+    assert!(d.len() == 1 && &d[0].code == b"RND010");
+    assert!(d[0].message.as_bytes().starts_with(b"glyph 0x41 (line 1) has 2 rows"));
+}
+
+#[test]
+#[partial]
+fn bad_headers_are_rnd012_and_their_rows_are_not_reported_again() {
+    let rows = "#\n#\n#\n#\n#\n#\n#\n#\n#\n";
+    let text = format!(
+        "glyph 0x7f advance 1\n{rows}glyph 0x41 advance 9\n{rows}glyph 41 advance 1\n{rows}glyph 0x41 advance 1\n{rows}glyph 0x41 advance 1\n{rows}"
+    );
+    let d = errors(&text);
+    assert!(d.len() == 4);
+    for x in &d {
+        assert!(&x.code == b"RND012");
+    }
+    assert!(d[0].line == 1 && d[0].message.as_bytes().starts_with(b"glyph 0x7f is not printable ASCII"));
+    assert!(d[1].line == 11 && d[1].message.as_bytes().starts_with(b"glyph 0x41's advance is not a digit"));
+    assert!(d[2].line == 21 && d[2].message.as_bytes().starts_with(b"a glyph starts with a header"));
+    // The fourth block is the first good 0x41; the fifth defines it again.
+    assert!(d[3].line == 41 && d[3].message.as_bytes().starts_with(b"glyph 0x41 is defined twice"));
+}

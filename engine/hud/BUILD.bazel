@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # The HUD (specs/0007-render-audio.md, "HUD, sprites, billboards, debug draw"): what is drawn over and into the
-# scene besides meshes. So far debug draw.
+# scene besides meshes: text fonts, HUD widgets, sprites, billboards and debug draw.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# m5x7 by Daniel Linssen (CC0), for games to load.
+exports_files(["fonts/m5x7.glyphs"])
 
 rattle_library(
     name = "hud",
@@ -26,7 +30,34 @@ rattle_test(
     crate = ":hud",
 )
 
+# m5x7 parses to 95 glyphs; a frame of text, a bar, a sprite and a billboard passes the C validator, and rendered
+# headless on lavapipe it matches the same quads painted on the CPU, pixel for pixel.
+sh_test(
+    name = "frame_test",
+    size = "small",
+    srcs = ["tests/frame_test.sh"],
+    args = [
+        "$(rootpath //engine/hud/tests/frame:hudframe)",
+        "$(rootpath //platform/tools:gpu_cmd_dump)",
+        "$(rootpath fonts/m5x7.glyphs)",
+    ],
+    data = [
+        "fonts/m5x7.glyphs",
+        "//engine/hud/tests/frame:hudframe",
+        "//platform/tools:gpu_cmd_dump",
+    ],
+    env = {
+        "SDL_AUDIO_DRIVER": "dummy",
+        "SDL_VIDEO_DRIVER": "offscreen",
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    },
+)
+
 test_suite(
     name = "tests",
-    tests = [":unit"],
+    tests = [
+        ":frame_test",
+        ":unit",
+    ],
 )

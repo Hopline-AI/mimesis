@@ -4,7 +4,8 @@ mimesis-schema 1
 #
 # The lights, fog and sky (specs/0007-render-audio.md, "Camera, resources, lights, fog"). Colours are 0xAABBGGRR,
 # R in the low byte, as gpu_cmd's are. DirLight, Ambient, Fog and Sky are one per scene: a second is RND001, so
-# their sets hold a few to let render report it. Ids 12 to 19 belong to this file.
+# their sets hold a few to let render report it. Sprite and Billboard are what engine/hud draws as DRAW_QUADS. Ids 12
+# to 19 belong to this file.
 
 # The sun: `dir` points towards the light.
 component DirLight 12 cap=4
@@ -30,3 +31,21 @@ component Sky 16 cap=4
   zenith  u32
   mid     u32
   horizon u32
+# A picture on the screen, in internal pixels: `x y` is its top-left corner and `w h` its size; `uv0` and `uv1` are the
+# texture's top-left and bottom-right texels, each `u | v << 16`; `color` multiplies the texels.
+component Sprite 17 cap=256
+  texture asset
+  x       i16
+  y       i16
+  w       u16
+  h       u16
+  uv0     u32
+  uv1     u32
+  color   u32 default=4294967295
+# A picture that faces the camera, centred on its entity and `size` metres wide and high. Texels as for Sprite.
+component Billboard 18 cap=256
+  texture asset
+  uv0     u32
+  uv1     u32
+  size    vec2 range=0..1000 default=(1,1)
+  color   u32  default=4294967295

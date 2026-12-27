@@ -1,0 +1,26 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The program behind //engine/hud:frame_test: m5x7 parsed and a HUD frame written, validated and rendered on the GPU.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "hudframe",
+    axioms = ["platform_ffi::*"],
+    cc_deps = ["//platform:shim_sdl3"],
+    foreign_stack = 2097152,
+    visibility = ["//engine/hud:__pkg__"],
+    deps = [
+        "//engine/components",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/gpu_cmd",
+        "//engine/hud",
+        "//engine/platform_ffi:platform_ffi_sdl",
+        "//engine/platform_types",
+        "//engine/pngenc",
+        "//engine/render",
+        "@rattle//library/std",
+    ],
+)

@@ -74,6 +74,8 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="rnd004"></a>RND004 | error | upload data malformed |
 | <a id="rnd010"></a>RND010 | error | ragged glyph rows in a font |
 | <a id="rnd011"></a>RND011 | warning | debug line limit reached |
+| <a id="rnd012"></a>RND012 | error | bad glyph header in a font |
+| <a id="rnd013"></a>RND013 | warning | HUD quad limit reached |
 | <a id="rpl001"></a>RPL001 | error | replay header is not mimesis-replay 1 |
 | <a id="rpl002"></a>RPL002 | error | replay syntax error |
 | <a id="rpl003"></a>RPL003 | error | replay runs or hash lines don't fit its ticks |

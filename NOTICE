@@ -78,3 +78,9 @@ This repository includes third-party material:
   a15e2fa904eef734eace1bb0db968fdb5a3ce51b), Copyright 2026 Herath M W I Herath,
   licensed under the GNU Affero General Public License v3.0 or later
   (third_party/music-box-tracker/LICENSE). Modified by Hopline Private Limited.
+
+- engine/hud/fonts/m5x7.glyphs: the m5x7 font by Daniel Linssen
+  (https://managore.itch.io/m5x7), converted to text from m5x7.ttf in the
+  m5x7 crate 1.0.0 by sampling each pixel's centre. Dedicated to the public
+  domain under CC0 1.0 Universal; the author appreciates credit.
+  https://creativecommons.org/publicdomain/zero/1.0/
