@@ -1,0 +1,202 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Screenshots from the command line (specs/0007-render-audio.md, "Screenshot request API"; 0010's `screenshot`
+//! and `headless --screenshot`). The world at a tick is extracted, encoded to one gpu_cmd frame, rendered and read
+//! back by the binary's `Gpu`, scaled, and written as a PNG with its sidecar JSON. Only the GPU itself is outside
+//! this crate, so a binary with none still parses every screenshot flag and reports that it can't render.
+//!
+//! Until presets reach the renderer (#152) every frame has the engine's default look: `RetroParams::new()` and
+//! `DEFAULTS`' camera and lights, under the scene's own camera, lights, fog and sky. Meshes draw once an asset pack
+//! binds them; until then a frame shows the sky and fog.
+
+use components::{Ambient, Camera, DirLight};
+use fixed::{Angle, Fx, Vec3};
+use render::{
+    extract, sidecar_json, to_image, Bindings, Defaults, Encoder, Interp, Lights, RenderList, Resources, Retro,
+    RetroParams, Sidecar,
+};
+use std::string::String;
+use std::vec::Vec;
+use textio::Lexer;
+use world::World;
+
+/// One frame on a GPU: what a binary that renders lends the command line. A binary without a GPU passes `NoGpu`.
+pub trait Gpu {
+    /// Whether this binary renders at all.
+    fn renders(&self) -> bool;
+    /// Renders the gpu_cmd frame `cmds` at the internal size `w` × `h` and reads it back: `w × h × 4` bytes of RGBA8,
+    /// rows top first. The error says what failed.
+    fn frame(&mut self, w: u32, h: u32, cmds: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+/// The GPU of a binary that has none, such as a game's headless binary.
+#[derive(Drop)]
+pub struct NoGpu;
+
+impl Gpu for NoGpu {
+    fn renders(&self) -> bool {
+        false
+    }
+
+    fn frame(&mut self, _w: u32, _h: u32, _cmds: &[u8]) -> Result<Vec<u8>, String> {
+        Err(String::from("this binary has no GPU"))
+    }
+}
+
+/// Where a screenshot looks from: `--camera game`, `orbit` or `<px,py,pz:tx,ty,tz>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// The scene's camera, or `DEFAULTS`' when it has none.
+    Game,
+    /// Over every entity with a transform, from the south and above.
+    Orbit,
+    /// From `pos` toward `target`, with the default lens.
+    At(Vec3, Vec3),
+}
+
+const M: i32 = 65536;
+
+/// The width of `RetroParams::new()`'s 480 × 270 frame over its height. Presets set the internal size with #152.
+const ASPECT: f32 = 16.0 / 9.0;
+
+/// The camera and lights a frame has when the scene gives none: from 8 m up and 40 m south of the origin, toward it,
+/// under a white sun straight down and a dim ambient.
+pub const DEFAULTS: Defaults = Defaults {
+    camera: Camera {
+        pos: Vec3 { x: Fx { raw: 0 }, y: Fx { raw: 8 * M }, z: Fx { raw: 40 * M } },
+        target: Vec3 { x: Fx { raw: 0 }, y: Fx { raw: 0 }, z: Fx { raw: 0 } },
+        // 60°, as `Angle::from_deg` gives it.
+        fov: Angle { bam: 10923 },
+        near: Fx { raw: 6554 },
+        far: Fx { raw: 900 * M },
+    },
+    lights: Lights {
+        sun: DirLight { dir: Vec3 { x: Fx { raw: 0 }, y: Fx { raw: -M }, z: Fx { raw: 0 } }, color: 0xFFFF_FFFF },
+        ambient: Ambient { color: 0xFF20_2020 },
+        fog: None,
+    },
+    sky: None,
+};
+
+/// A decimal as `Fx`, the whole of `b`.
+fn decimal(b: &[u8]) -> Option<Fx> {
+    let mut lexer = Lexer::new(b);
+    let mut line = lexer.next_line()?;
+    let v = line.fx().ok()?;
+    line.end().ok()?;
+    Some(v)
+}
+
+/// Three decimals separated by commas.
+fn point(b: &[u8]) -> Option<Vec3> {
+    let mut parts = b.split(|c| *c == b',');
+    let x = decimal(parts.next()?)?;
+    let y = decimal(parts.next()?)?;
+    let z = decimal(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Vec3 { x, y, z })
+}
+
+/// `--camera`'s value, or `None` if it is none of the three forms.
+pub fn view(b: &[u8]) -> Option<View> {
+    if b == b"game" {
+        return Some(View::Game);
+    }
+    if b == b"orbit" {
+        return Some(View::Orbit);
+    }
+    let colon = b.iter().position(|c| *c == b':')?;
+    let pos = point(b.get(..colon)?)?;
+    let target = point(b.get(colon.saturating_add(1)..)?)?;
+    if pos == target {
+        return None;
+    }
+    Some(View::At(pos, target))
+}
+
+/// `v` as `Fx`, clamped to ±30,000 m.
+fn clamp_fx(v: i64) -> Fx {
+    Fx { raw: v.clamp(-30000 * M as i64, 30000 * M as i64) as i32 }
+}
+
+/// The orbit camera over `w`: toward the middle of every transform's box, from as far south and as high above it as
+/// the box is wide or deep, plus 10 m. An empty world is seen as the origin is.
+pub fn orbit(w: &World) -> Camera {
+    let n = w.transform.len();
+    let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
+    for i in 0..n {
+        let p = w.transform.value_at(i).pos;
+        let raw = [p.x.raw as i64, p.y.raw as i64, p.z.raw as i64];
+        for k in 0..3 {
+            lo[k] = lo[k].min(raw[k]);
+            hi[k] = hi[k].max(raw[k]);
+        }
+    }
+    if n == 0 {
+        lo = [0; 3];
+        hi = [0; 3];
+    }
+    let mid = |k: usize| lo[k].saturating_add(hi[k]) / 2;
+    let span = |k: usize| hi[k].saturating_sub(lo[k]);
+    let reach = span(0).max(span(2)).min(8000 * M as i64).saturating_add(10 * M as i64);
+    let target = Vec3 { x: clamp_fx(mid(0)), y: clamp_fx(mid(1)), z: clamp_fx(mid(2)) };
+    let pos = Vec3 { x: target.x, y: clamp_fx(mid(1).saturating_add(reach)), z: clamp_fx(mid(2).saturating_add(reach)) };
+    let far = clamp_fx(reach.saturating_mul(4).saturating_add(100 * M as i64));
+    Camera { pos, target, fov: DEFAULTS.camera.fov, near: DEFAULTS.camera.near, far }
+}
+
+/// A rendered screenshot: the PNG's bytes and its sidecar's.
+#[derive(Drop)]
+pub struct Shot {
+    pub png: Vec<u8>,
+    pub sidecar: Vec<u8>,
+}
+
+/// `w` rendered from `v` by `gpu`, scaled `scale` times (1 to 8), as a PNG and its sidecar. The error says what
+/// failed.
+pub fn shoot<Gp: Gpu>(gpu: &mut Gp, w: &World, v: View, scale: u32) -> Result<Shot, String> {
+    let cap = w.entities.capacity();
+    let mut list = RenderList::with_capacity(cap as usize, 32);
+    extract(w, &Interp::new(cap), Fx::ONE, &mut list);
+    match v {
+        View::Game => {}
+        View::Orbit => list.camera = Some(orbit(w)),
+        View::At(pos, target) => {
+            let d = DEFAULTS.camera;
+            list.camera = Some(Camera { pos, target, fov: d.fov, near: d.near, far: d.far });
+        }
+    }
+    let params = RetroParams::new();
+    let (iw, ih) = (params.internal_w as u32, params.internal_h as u32);
+    let mut retro = Retro::new(params);
+    let mut res = Resources::new();
+    let mut enc = Encoder::with_capacity(list.meshes.len(), cap as usize);
+    let (mut writer, diags) = res.begin(Vec::new());
+    if let Some(d) = diags.first() {
+        return Err(format!("the frame's uploads failed: {}", d.message));
+    }
+    let tick = w.tick.min(1 << 24) as u32;
+    let time_s = tick as f32 / 60.0;
+    let done = match enc.encode(&list, &res, &Bindings::new(), &DEFAULTS, &mut retro, ASPECT, time_s, &mut writer) {
+        Ok(done) => done,
+        Err(_) => return Err(String::from("the frame doesn't fit the gpu_cmd buffer")),
+    };
+    let cmds = res.end(writer);
+    let rgba = gpu.frame(iw, ih, &cmds)?;
+    let Some(image) = to_image(&rgba, iw, ih, scale) else {
+        return Err(format!("a {iw} x {ih} frame doesn't scale {scale} times"));
+    };
+    let mut png = Vec::new();
+    if pngenc::encode_rgba8(image.w, image.h, &image.rgba, &mut png).is_err() {
+        return Err(String::from("the frame doesn't encode as a PNG"));
+    }
+    let camera = list.camera.unwrap_or(DEFAULTS.camera);
+    let sidecar = Sidecar { tick: w.tick, camera, scale, hud_boxes: Vec::new(), draws: done.draws, tris: done.tris };
+    let mut json = Vec::new();
+    sidecar_json(&sidecar, &mut json);
+    json.push(b'\n');
+    Ok(Shot { png, sidecar: json })
+}

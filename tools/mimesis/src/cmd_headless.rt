@@ -5,29 +5,139 @@
 //! world's tick and state hash. The world comes from the game's scene (`GameInfo::scene`, inside `<game-dir>`),
 //! seeded with `--seed` (0 if it isn't given), and steps with no input; or, with `--replay`, from the scene and seed
 //! the replay pins, stepping with its input until it runs out and with none after. `--hash-out` also writes the hash
-//! to a file. Nothing is rendered yet, so `--no-render` changes nothing, and `--screenshot` and the capture flags
-//! report CLI003 until rendering arrives.
+//! to a file. Each `--screenshot <tick>:<path>` renders the world after that many ticks (0 is before the first) to a
+//! PNG at `path` with its sidecar at `path.json`, which needs a binary that renders. Without one, or with
+//! `--no-render`, nothing is rendered; the capture flags report CLI003 until C-71.
 
-use crate::cmd_replay::{hex, joined, line, load_scene, number, open, text};
-use crate::{report, Code, GameInfo, Outcome, ERROR, USAGE};
 use crate::args::{Command, Parsed};
-use app::{state_hash, tick, Game, InputFrame, InputMapper};
+use crate::cmd_replay::{hex, joined, line, load_scene, number, open, text, Line};
+use crate::shot::{shoot, Gpu, View};
+use crate::{report, Code, GameInfo, Outcome, ERROR, FAULT, USAGE};
+use app::{state_hash, tick, Game, InputFrame, InputMapper, Replay};
 use fixed::Rng;
 use scene::{FileMap, Files};
 use std::string::String;
 use std::vec::Vec;
+use world::World;
 
-/// The flags that render, which arrive with rendering.
-const RENDERING: [&str; 7] = ["--screenshot", "--capture-rgb", "--capture-y4m", "--capture-wav", "--shots", "--from", "--to"];
+/// The capture flags, which arrive with C-71.
+const CAPTURE: [&str; 6] = ["--capture-rgb", "--capture-y4m", "--capture-wav", "--shots", "--from", "--to"];
 
 fn synopsis(binary: &str) -> String {
-    format!("`{binary} headless <game-dir> --ticks <n> [--replay <file>] [--seed <n>] [--hash-out <file>]`")
+    format!(
+        "`{binary} headless <game-dir> --ticks <n> [--replay <file>] [--seed <n>] [--hash-out <file>] \
+         [--screenshot <tick>:<path>]...`"
+    )
 }
 
-/// `headless`, with the files it reads from `files`.
-pub(crate) fn headless<G: Game>(
+/// The world a game command starts from: the scene and seed the replay at `replay_path` pins, or else the game's
+/// scene inside `dir` seeded with `seed`. `None` once the reason is reported.
+pub(crate) fn start(
+    o: &mut Outcome,
+    info: &GameInfo,
+    p: &Parsed,
+    files: &FileMap,
+    binary: &str,
+    dir: &[u8],
+    replay_path: Option<&[u8]>,
+    seed: u64,
+) -> Option<(Option<Replay>, World)> {
+    if let Some(path) = replay_path {
+        let (r, w) = open(o, p.json, path, files)?;
+        return Some((Some(r), w));
+    }
+    if info.scene.is_empty() {
+        let message = format!("`{binary}` names no scene to start from");
+        let fix = format!("give a replay with `--replay`, which pins its scene, or set the scene in {binary}'s GameInfo");
+        report(o, p.json, Code::Usage, 0, message, fix);
+        o.status = USAGE;
+        return None;
+    }
+    let path = joined(dir, info.scene.as_bytes());
+    let Some(scene_text) = files.read(&path) else {
+        let message = format!("can't read the game's scene `{}`", text(&path));
+        let fix = format!("`<game-dir>` is the directory holding `{}`, relative to the current directory", info.scene);
+        report(o, p.json, Code::Unreadable, 0, message, fix);
+        o.status = ERROR;
+        return None;
+    };
+    let mut w = load_scene(o, p.json, &path, &scene_text, files)?;
+    w.rng = Rng::from_seed(seed);
+    Some((None, w))
+}
+
+/// One tick of `world`, with the replay's next input or none.
+pub(crate) fn step<G: Game>(game: &mut G, world: &mut World, mapper: &mut InputMapper, replay: &mut Option<Replay>) {
+    let f = match replay.as_mut() {
+        Some(r) => r.player.next().unwrap_or(InputFrame::NONE),
+        None => InputFrame::NONE,
+    };
+    tick(game, world, mapper, f);
+}
+
+/// Renders `world` from `v` at `scale` with `gpu`, and queues the PNG at `path` and its sidecar at `path.json`.
+/// False once a failure is reported.
+pub(crate) fn shoot_to<Gp: Gpu>(o: &mut Outcome, json: bool, gpu: &mut Gp, world: &World, v: View, scale: u32, path: &[u8]) -> bool {
+    match shoot(gpu, world, v, scale) {
+        Ok(shot) => {
+            let mut sidecar = path.to_vec();
+            sidecar.extend_from_slice(b".json");
+            o.writes.push((path.to_vec(), shot.png));
+            o.writes.push((sidecar, shot.sidecar));
+            true
+        }
+        Err(why) => {
+            let message = format!("can't render `{}`: {why}", text(path));
+            let fix = "check the GPU driver; headless, the shim renders offscreen, as on lavapipe in CI".to_string();
+            report(o, json, Code::Fault, 0, message, fix);
+            o.status = FAULT;
+            false
+        }
+    }
+}
+
+/// `path` as a JSON string.
+fn quoted(path: &[u8]) -> String {
+    String::from_utf8_lossy(&json::write(&json::string(&text(path)))).into_owned()
+}
+
+/// The message for a binary that can't render, naming the game's windowed binary as the fix.
+pub(crate) fn no_gpu(o: &mut Outcome, json: bool, binary: &str, what: &str) {
+    let message = format!("`{binary}` renders nothing, so it can't {what}");
+    let fix = "run the game's windowed binary, such as `gilt_coast`; it renders offscreen with no window".to_string();
+    report(o, json, Code::Usage, 0, message, fix);
+    o.status = USAGE;
+}
+
+/// The `--screenshot <tick>:<path>` flags of `l`, in order, or the index of the first that isn't one.
+fn screenshots<'a>(l: &Line, argv: &[&'a [u8]]) -> Result<Vec<(u64, &'a [u8])>, usize> {
+    let mut out = Vec::new();
+    for (f, v) in l.flags.iter() {
+        if argv.get(*f).copied() != Some(b"--screenshot".as_slice()) {
+            continue;
+        }
+        let Some(value) = v.and_then(|i| argv.get(i).copied()) else {
+            return Err(*f);
+        };
+        let colon = value.iter().position(|c| *c == b':');
+        let parsed = colon.and_then(|c| {
+            let t = number(value.get(..c)?)?;
+            let path = value.get(c.saturating_add(1)..)?;
+            if path.is_empty() { None } else { Some((t, path)) }
+        });
+        match parsed {
+            Some(s) => out.push(s),
+            None => return Err(*f),
+        }
+    }
+    Ok(out)
+}
+
+/// `headless`, with the files it reads from `files` and the binary's `gpu`.
+pub(crate) fn headless<G: Game, Gp: Gpu>(
     o: &mut Outcome,
     game: &mut G,
+    gpu: &mut Gp,
     info: &GameInfo,
     p: &Parsed,
     argv: &[&[u8]],
@@ -35,10 +145,10 @@ pub(crate) fn headless<G: Game>(
     binary: &str,
 ) {
     let l = line(argv, p, Command::Headless);
-    for name in RENDERING {
+    for name in CAPTURE {
         if l.flag(argv, name).is_some() {
-            let message = format!("`{binary} headless {name}` needs rendering, which isn't in the command line yet");
-            let fix = format!("{} steps the game and gives its state hash now", synopsis(binary));
+            let message = format!("`{binary} headless {name}` captures frames, which isn't in the command line yet");
+            let fix = format!("{} steps the game, renders screenshots and gives its state hash now", synopsis(binary));
             report(o, p.json, Code::NotYet, 0, message, fix);
             o.status = ERROR;
             return;
@@ -74,6 +184,31 @@ pub(crate) fn headless<G: Game>(
         o.status = USAGE;
         return;
     };
+    let shots = match screenshots(&l, argv) {
+        Ok(s) => s,
+        Err(_) => {
+            let message = "`--screenshot` takes `<tick>:<path>`, such as `600:shots/finish.png`".to_string();
+            report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+            o.status = USAGE;
+            return;
+        }
+    };
+    if let Some((t, _)) = shots.iter().find(|(t, _)| *t > ticks) {
+        let message = format!("`--screenshot {t}:…` is after the last tick, {ticks}");
+        report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+        o.status = USAGE;
+        return;
+    }
+    if !shots.is_empty() && l.flag(argv, "--no-render").is_some() {
+        let message = "`--screenshot` and `--no-render` don't go together".to_string();
+        report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+        o.status = USAGE;
+        return;
+    }
+    if !shots.is_empty() && !gpu.renders() {
+        no_gpu(o, p.json, binary, "take `--screenshot`");
+        return;
+    }
     let replay_path = l.flag(argv, "--replay").and_then(|v| v).and_then(|i| argv.get(i).copied());
     if replay_path.is_some() && values[1].is_some() {
         let message = "`--seed` and `--replay` don't go together: a replay pins its own seed".to_string();
@@ -81,44 +216,21 @@ pub(crate) fn headless<G: Game>(
         o.status = USAGE;
         return;
     }
-    let (mut replay, mut world) = match replay_path {
-        Some(path) => {
-            let Some((r, w)) = open(o, p.json, path, files) else {
-                return;
-            };
-            (Some(r), w)
-        }
-        None => {
-            if info.scene.is_empty() {
-                let message = format!("`{binary}` names no scene for `headless` to start from");
-                let fix = format!("give a replay with `--replay`, which pins its scene, or set the scene in {binary}'s GameInfo");
-                report(o, p.json, Code::Usage, 0, message, fix);
-                o.status = USAGE;
-                return;
-            }
-            let path = joined(dir, info.scene.as_bytes());
-            let Some(scene_text) = files.read(&path) else {
-                let message = format!("can't read the game's scene `{}`", text(&path));
-                let fix = format!("`<game-dir>` is the directory holding `{}`, relative to the current directory", info.scene);
-                report(o, p.json, Code::Unreadable, 0, message, fix);
-                o.status = ERROR;
-                return;
-            };
-            let Some(mut w) = load_scene(o, p.json, &path, &scene_text, files) else {
-                return;
-            };
-            w.rng = Rng::from_seed(values[1].unwrap_or(0));
-            (None, w)
-        }
+    let Some((mut replay, mut world)) = start(o, info, p, files, binary, dir, replay_path, values[1].unwrap_or(0)) else {
+        return;
     };
     let mut mapper = InputMapper::new();
     let mut i: u64 = 0;
-    while i < ticks {
-        let f = match replay.as_mut() {
-            Some(r) => r.player.next().unwrap_or(InputFrame::NONE),
-            None => InputFrame::NONE,
-        };
-        tick(game, &mut world, &mut mapper, f);
+    loop {
+        for (t, path) in shots.iter() {
+            if *t == i && !shoot_to(o, p.json, gpu, &world, View::Game, 1, path) {
+                return;
+            }
+        }
+        if i >= ticks {
+            break;
+        }
+        step(game, &mut world, &mut mapper, &mut replay);
         i += 1;
     }
     let hash = hex(state_hash(&world));
@@ -131,11 +243,22 @@ pub(crate) fn headless<G: Game>(
         }
     }
     if !p.quiet {
-        let s = if p.json {
-            format!("{{\"tick\":{},\"state_hash\":\"{hash}\",\"screenshots\":[]}}\n", world.tick)
+        let mut s = String::new();
+        if p.json {
+            s.push_str(&format!("{{\"tick\":{},\"state_hash\":\"{hash}\",\"screenshots\":[", world.tick));
+            for (k, (_, path)) in shots.iter().enumerate() {
+                if k > 0 {
+                    s.push(',');
+                }
+                s.push_str(&quoted(path));
+            }
+            s.push_str("]}\n");
         } else {
-            format!("tick {}\nstate_hash {hash}\n", world.tick)
-        };
+            s.push_str(&format!("tick {}\nstate_hash {hash}\n", world.tick));
+            for (_, path) in shots.iter() {
+                s.push_str(&format!("screenshot {}\n", text(path)));
+            }
+        }
         o.out.extend_from_slice(s.as_bytes());
     }
 }

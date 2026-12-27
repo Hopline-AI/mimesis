@@ -1,0 +1,28 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `shotgame`: the mimesis command line with a game that does nothing and a GPU, so tools/mimesis/gpu's
+//! screenshot_test renders `screenshot` and `headless --screenshot` on lavapipe. Its scene, testdata/shot.scene,
+//! has a camera, lights, fog and a sky.
+
+use mimesis_cli::{run_cli_gpu, GameInfo, NoGame};
+use mimesis_gpu::PlatformGpu;
+use std::string::String;
+use std::vec::Vec;
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    let mut owned: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        owned.push(a);
+    }
+    let mut argv: Vec<&[u8]> = Vec::new();
+    for a in &owned {
+        argv.push(a.as_bytes());
+    }
+    let info = GameInfo { name: "shotgame", input_map: "", presets: &[], scene: "shot.scene" };
+    let status = run_cli_gpu(&mut NoGame {}, &mut PlatformGpu, &info, &argv);
+    if (0..=255).contains(&status) { status as u8 } else { 3 }
+}

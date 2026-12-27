@@ -1,0 +1,52 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The platform's GPU for the command line (specs/0008-platform.md, "Headless mode"), for a binary that links a shim
+//! that renders. Each frame opens the platform headless, renders offscreen, reads the frame back and shuts the
+//! platform down, so a binary holds no GPU between shots.
+
+#![targets("x86_64-linux")]
+
+use mimesis_cli::Gpu;
+use std::string::String;
+use std::vec::Vec;
+
+/// The GPU behind `platform_ffi`.
+#[derive(Drop)]
+pub struct PlatformGpu;
+
+/// `what` failed, with the platform's reason.
+fn failed(what: &str) -> String {
+    format!("{what}: {}", platform_ffi::last_error())
+}
+
+impl Gpu for PlatformGpu {
+    fn renders(&self) -> bool {
+        true
+    }
+
+    #[unconfined]
+    fn frame(&mut self, w: u32, h: u32, cmds: &[u8]) -> Result<Vec<u8>, String> {
+        // ponytail: one platform init per frame; keep it open across a series of shots if they get slow.
+        if let Some(d) = platform_ffi::check_stack_limit() {
+            return Err(d.message);
+        }
+        if platform_ffi::init(platform_types::HEADLESS, w, h, b"").is_err() {
+            return Err(failed("plat_init"));
+        }
+        let n = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let mut rgba: Vec<u8> = Vec::with_capacity(n);
+        rgba.resize(n, 0);
+        let result = if platform_ffi::gpu_set_internal_size(w, h).is_err() {
+            Err(failed("plat_gpu_set_internal_size"))
+        } else if platform_ffi::gpu_submit(cmds).is_err() {
+            Err(failed("plat_gpu_submit"))
+        } else if platform_ffi::gpu_readback(&mut rgba).is_err() {
+            Err(failed("plat_gpu_readback"))
+        } else {
+            Ok(())
+        };
+        platform_ffi::shutdown();
+        result.map(|_| rgba)
+    }
+}

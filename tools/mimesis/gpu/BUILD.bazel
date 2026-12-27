@@ -1,0 +1,54 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The platform's GPU for the mimesis command line, and shotgame, the command line with a GPU and a game that does
+# nothing, whose screenshots screenshot_test renders on lavapipe (specs/0010-agent-interface.md, "CLI").
+
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+rattle_library(
+    name = "mimesis_gpu",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/platform_ffi:platform_ffi_sdl",
+        "//engine/platform_types",
+        "//tools/mimesis:mimesis_cli",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "shotgame",
+    srcs = ["shotgame/main.rt"],
+    axioms = ["platform_ffi::*"],
+    cc_deps = ["//platform:shim_sdl3"],
+    foreign_stack = 2097152,
+    root = "shotgame/main.rt",
+    deps = [
+        ":mimesis_gpu",
+        "//tools/mimesis:mimesis_cli",
+        "@rattle//library/std",
+    ],
+)
+
+# `screenshot` and `headless --screenshot` render shot.scene to PNGs with sidecars, the same bytes run after run.
+sh_test(
+    name = "screenshot_test",
+    size = "small",
+    srcs = ["screenshot_test.sh"],
+    args = [
+        "$(rootpath :shotgame)",
+        "tools/mimesis/gpu/testdata",
+    ],
+    data = [
+        "testdata/shot.scene",
+        ":shotgame",
+    ],
+    env = {
+        "SDL_AUDIO_DRIVER": "dummy",
+        "SDL_VIDEO_DRIVER": "offscreen",
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    },
+)

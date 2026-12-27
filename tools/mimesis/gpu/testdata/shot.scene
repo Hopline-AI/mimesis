@@ -1,0 +1,12 @@
+mimesis-scene 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# shotgame's scene (tools/mimesis/gpu): the frame's singletons and nothing to draw, so a screenshot is the sky over
+# the night palette. Colours are 0xAABBGGRR, in decimal: the sky is #0b0d17, #3d4a6e and #b8801f, zenith to horizon.
+entity look
+  Camera pos=(0,6,30) target=(0,4,0) fov=60deg near=0.1 far=900
+  DirLight dir=(-0.35,0.25,-0.9) color=4281771481
+  Ambient color=4282525470
+  Fog color=4283905579 start=60 end=220
+  Sky zenith=4279700747 mid=4285418045 horizon=4280254648
