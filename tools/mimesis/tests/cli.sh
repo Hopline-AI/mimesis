@@ -45,7 +45,7 @@ expect 2 CLI002 bench --web
 grep -q '`--web` is a flag of `mimesis package`' <<< "$err" || fail "bench --web: doesn't name the flag's command"
 
 # The commands that need no game are stubs for now: CLI003, exit 1, nothing on stdout.
-for c in import bench review timelapse; do
+for c in import bench timelapse; do
   expect 1 CLI003 "$c"
   [[ -z $out ]] || fail "$c: wrote to stdout"
   grep -q "\`mimesis $c\` is not implemented yet" <<< "$err" || fail "$c: no message"
@@ -77,6 +77,44 @@ cp "$cases/bad.golden" "$cases/start.golden"
 expect 1 CLI003 golden check "$cases/start.case" --reference "$cases"
 grep -q 'rendering isn.t in the command line yet' <<< "$err" || fail "golden: CLI003 doesn't say why"
 rm -rf "$cases"
+
+# review (specs/0011, "mimesis review: objective metrics") measures screenshots against the preset at
+# presets/<name>.preset in the project root and prints one JSON object of them; a pixel outside the palette is
+# STY020 and exits 1, a share outside its band is a warning.
+shots=$(mktemp -d)
+mkdir "$shots/presets"
+printf 'mimesis-preset 1\n[palette]\ncolor #000000\ncolor #ffffff\n[camera]\nhorizon 0.5\n[review]\ngold_share 0 1\ndark_share 0 1\nhighlight_share 0 1\nhud_contrast 4.5\nedge_density 0 1\n' > "$shots/presets/bw.preset"
+python3 - "$shots" <<'PY'
+import struct, sys, zlib
+def png(path, rows):
+    raw = b"".join(b"\0" + bytes(c for p in row for c in (p >> 16, p >> 8 & 255, p & 255, 255)) for row in rows)
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    head = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 6, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+png(sys.argv[1] + "/a.png", [[0xFFFFFF] * 4] * 2 + [[0] * 4] * 2)
+png(sys.argv[1] + "/b.png", [[0xFFFFFF] * 4] * 2 + [[0] * 3 + [0x123456]] * 2)
+PY
+expect 2 CLI001 review "$shots/a.png"
+expect 1 CLI004 review "$shots/a.png" --preset bw
+grep -q "can't read the preset \`presets/bw.preset\`" <<< "$err" || fail "review: the missing preset isn't named"
+expect 0 - --root "$shots" review "$shots/a.png" --preset bw
+first=$out
+python3 -c 'import json, sys
+r = json.loads(sys.stdin.read())["reviews"]
+assert len(r) == 1 and r[0]["palette_conformance"] == 1 and r[0]["horizon_row"] == 2 and r[0]["dark_share"] == 0.5, r' \
+  <<< "$out" || fail "review: the metrics are wrong"
+expect 0 - --root "$shots" review "$shots/a.png" --preset bw
+[[ $out == "$first" ]] || fail "review: two runs differ"
+expect 1 STY020 --root "$shots" --json review "$shots/a.png" "$shots/b.png" --preset bw
+python3 -c 'import json, sys
+r = json.loads(sys.stdin.read())["reviews"]
+assert [x["file"].rsplit("/", 1)[1] for x in r] == ["a.png", "b.png"] and r[1]["palette_conformance"] == 0.875, r' \
+  <<< "$out" || fail "review --json: stdout is not one object of both screenshots"
+sed -i.bak 's/dark_share 0 1/dark_share 0 0.25/' "$shots/presets/bw.preset"
+expect 0 STY022 --root "$shots" review "$shots/a.png" --preset bw
+expect 1 CLI003 review --assets "$shots" --preset bw
+rm -rf "$shots"
 
 # A command that steps a game needs that game's binary, which the error names.
 for c in run headless package mcp replay screenshot; do

@@ -1,0 +1,47 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The HUD boxes of a screenshot's 0007 sidecar, `<png>.json`: `{"hud_boxes":[{"x":…,"y":…,"w":…,"h":…,
+//! "color":"#rrggbbaa"}],…}`. Review needs nothing else from it.
+
+use json::{get_array, get_i64, get_str, get_u64, read};
+use std::string::String;
+use std::vec::Vec;
+
+use crate::metrics::HudBox;
+
+/// `#rrggbbaa` as 0xRRGGBB, or `None`.
+fn color(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 8 {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(v >> 8)
+}
+
+/// The sidecar's HUD boxes, or why the bytes aren't a sidecar.
+pub fn hud_boxes(bytes: &[u8]) -> Result<Vec<HudBox>, String> {
+    let Some(doc) = read(bytes) else {
+        return Err(String::from("the sidecar is not JSON"));
+    };
+    let boxes = get_array(&doc, "", "hud_boxes").map_err(|e| e.message())?;
+    let mut out = Vec::new();
+    for (k, b) in boxes.iter().enumerate() {
+        let path = format!("hud_boxes[{k}]");
+        let x = get_i64(b, &path, "x").map_err(|e| e.message())?;
+        let y = get_i64(b, &path, "y").map_err(|e| e.message())?;
+        let w = get_u64(b, &path, "w").map_err(|e| e.message())?;
+        let h = get_u64(b, &path, "h").map_err(|e| e.message())?;
+        let c = get_str(b, &path, "color").map_err(|e| e.message())?;
+        let Some(rgb) = color(c) else {
+            return Err(format!("{path}.color is `#rrggbbaa`, not `{c}`"));
+        };
+        let fits = |v: i64| v >= i32::MIN as i64 && v <= i32::MAX as i64;
+        if !fits(x) || !fits(y) || w > u32::MAX as u64 || h > u32::MAX as u64 {
+            return Err(format!("{path} lies outside any image"));
+        }
+        out.push(HudBox { x: x as i32, y: y as i32, w: w as u32, h: h as u32, rgb });
+    }
+    Ok(out)
+}

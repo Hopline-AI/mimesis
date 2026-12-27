@@ -1,0 +1,32 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# `mimesis review`'s objective style metrics (specs/0011-quality-guardrails.md, "mimesis review: objective metrics").
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "review",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/assets/pack:asset_pack",
+        "//engine/assets/png",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/pngenc",
+        "//engine/preset",
+        "//tools/json",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":review",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)

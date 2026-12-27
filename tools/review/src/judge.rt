@@ -1,0 +1,210 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! A screenshot's metrics judged against its preset's `[review]` bands (specs/0011-quality-guardrails.md, "mimesis
+//! review: objective metrics"), and the deterministic JSON object that reports them.
+
+use diag::{Diagnostic, Severity};
+use fixed::Fx;
+use preset::{Band, Preset};
+use std::string::String;
+use std::vec::Vec;
+
+use crate::metrics::Metrics;
+
+/// Which metric is out of its band.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Off {
+    Palette,
+    Gold,
+    Dark,
+    Highlight,
+    Contrast,
+    Edges,
+    Horizon,
+}
+
+fn diagnostic(off: Off, file: &str, message: String, fix: String) -> Diagnostic {
+    let code = match off {
+        Off::Palette => *b"STY020",
+        Off::Gold => *b"STY021",
+        Off::Dark => *b"STY022",
+        Off::Highlight => *b"STY023",
+        Off::Contrast => *b"STY024",
+        Off::Edges => *b"STY025",
+        Off::Horizon => *b"STY026",
+    };
+    let severity = if off == Off::Palette { Severity::Error } else { Severity::Warning };
+    Diagnostic { code, severity, file: String::from(file), line: 0, col: 0, message, fix, edits: Vec::new() }
+}
+
+/// `n / d` in ten-thousandths, rounded down; 0 when `d` is 0.
+pub fn per_10k(n: u64, d: u64) -> u64 {
+    if d == 0 { 0 } else { n.saturating_mul(10_000) / d }
+}
+
+/// Ten-thousandths as a decimal with four places, such as `0.0420`.
+pub fn decimal4(t: u64) -> String {
+    format!("{}.{:04}", t / 10_000, t % 10_000)
+}
+
+/// `f` in ten-thousandths, rounded toward zero; a band's ends are never negative.
+fn fx_10k(f: Fx) -> u64 {
+    ((f.raw.max(0) as u64).saturating_mul(10_000)) >> 16
+}
+
+/// Whether `n / d` lies in `band`, both ends included, compared exactly.
+fn within(n: u64, d: u64, band: &Band) -> bool {
+    let scaled = n.saturating_mul(65536);
+    let lo = (band.lo.raw.max(0) as u64).saturating_mul(d);
+    let hi = (band.hi.raw.max(0) as u64).saturating_mul(d);
+    scaled >= lo && scaled <= hi
+}
+
+/// The share named `name` of `n` over `d` against `band`: `None` inside it, else the diagnostic.
+fn share(off: Off, name: &str, n: u64, d: u64, band: &Band, file: &str) -> Option<Diagnostic> {
+    if within(n, d, band) {
+        return None;
+    }
+    let message = format!(
+        "{name} is {}, outside the preset's band {} to {}",
+        decimal4(per_10k(n, d)),
+        decimal4(fx_10k(band.lo)),
+        decimal4(fx_10k(band.hi))
+    );
+    let fix = format!("bring {name} into the preset's [review] band, or change the band in an owner PR");
+    Some(diagnostic(off, file, message, fix))
+}
+
+/// The diagnostics for `m`, the metrics of an image `h` pixels high in `file`, against `p`: palette conformance
+/// must be 1; each share in its band; every HUD box's contrast at least the band; the horizon row within 0.06 of
+/// the preset's `[camera] horizon`, as a share of the height.
+pub fn judge(file: &str, m: &Metrics, h: u32, p: &Preset) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if m.in_palette != m.pixels {
+        let off = m.pixels.saturating_sub(m.in_palette);
+        let message = format!("{off} of {} pixels are not in the preset's palette", m.pixels);
+        let fix = "render with the preset's retro pass, which quantises every pixel to the palette".to_string();
+        out.push(diagnostic(Off::Palette, file, message, fix));
+    }
+    let r = &p.review;
+    let bands = [
+        (Off::Gold, "gold_share", m.gold, &r.gold_share),
+        (Off::Dark, "dark_share", m.dark, &r.dark_share),
+        (Off::Highlight, "highlight_share", m.highlight, &r.highlight_share),
+        (Off::Edges, "edge_density", m.edges, &r.edge_density),
+    ];
+    for (off, name, n, band) in bands {
+        if let Some(d) = share(off, name, n, m.pixels, band, file) {
+            out.push(d);
+        }
+    }
+    // The band's minimum contrast, in thousandths.
+    let least = ((r.hud_contrast.raw.max(0) as u64).saturating_mul(1000) >> 16).min(u32::MAX as u64) as u32;
+    for (k, c) in m.hud_contrast.iter().enumerate() {
+        if let Some(c) = c {
+            if *c < least {
+                let message = format!("HUD box {k} has contrast {}.{:03}, below the preset's {}.{:03}", c / 1000, c % 1000, least / 1000, least % 1000);
+                let fix = "give the HUD text a colour, or a shadow, that stands off the background under it".to_string();
+                out.push(diagnostic(Off::Contrast, file, message, fix));
+            }
+        }
+    }
+    if let Some(row) = m.horizon_row {
+        let at = (row as u64).saturating_mul(65536);
+        let want = (p.camera.horizon.raw.max(0) as u64).saturating_mul(h as u64);
+        let gap = if at > want { at - want } else { want - at };
+        // 0.06 of the height, compared exactly: gap / (65536 h) <= 6 / 100.
+        if gap.saturating_mul(100) > (h as u64).saturating_mul(6 * 65536) {
+            let message = format!(
+                "the horizon is at row {row}, {} of the height; the preset's is {}",
+                decimal4(per_10k(row as u64, h as u64)),
+                decimal4(fx_10k(p.camera.horizon))
+            );
+            let fix = "move the camera so the horizon sits within 0.06 of the preset's [camera] horizon".to_string();
+            out.push(diagnostic(Off::Horizon, file, message, fix));
+        }
+    }
+    out
+}
+
+/// `file`'s metrics as one deterministic JSON object: each share with four decimals, the horizon row and its share
+/// of the height, and the lowest HUD contrast with three (null when there is none).
+pub fn report(file: &str, w: u32, h: u32, m: &Metrics, out: &mut Vec<u8>) {
+    let s = |n: u64| decimal4(per_10k(n, m.pixels));
+    let mut line = String::new();
+    line.push_str("{\"file\":");
+    line.push_str(&quoted(file));
+    line.push_str(&format!(",\"width\":{w},\"height\":{h}"));
+    line.push_str(&format!(",\"palette_conformance\":{}", s(m.in_palette)));
+    line.push_str(&format!(",\"gold_share\":{}", s(m.gold)));
+    line.push_str(&format!(",\"dark_share\":{}", s(m.dark)));
+    line.push_str(&format!(",\"highlight_share\":{}", s(m.highlight)));
+    line.push_str(&format!(",\"edge_density\":{}", s(m.edges)));
+    match m.horizon_row {
+        Some(r) => line.push_str(&format!(",\"horizon_row\":{r},\"horizon\":{}", decimal4(per_10k(r as u64, h as u64)))),
+        None => line.push_str(",\"horizon_row\":null,\"horizon\":null"),
+    }
+    match m.hud_contrast.iter().flatten().min() {
+        Some(c) => line.push_str(&format!(",\"hud_contrast\":{}.{:03}", c / 1000, c % 1000)),
+        None => line.push_str(",\"hud_contrast\":null"),
+    }
+    line.push('}');
+    out.extend_from_slice(line.as_bytes());
+}
+
+/// `s` as a JSON string.
+fn quoted(s: &str) -> String {
+    let mut q = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => q.push_str("\\\""),
+            '\\' => q.push_str("\\\\"),
+            c if (c as u32) < 0x20 => q.push_str(&format!("\\u{:04x}", c as u32)),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// Reviews the screenshot `file`: decodes `png` with 0009's decoder, reads the HUD boxes of its sidecar `sidecar`
+/// when there is one, measures and judges it against `p`, and appends its JSON object to `out`. The diagnostics come
+/// back with the file named; a PNG that doesn't decode gives its PNG code and no object.
+pub fn review(file: &str, png: &[u8], sidecar: Option<&[u8]>, p: &Preset, out: &mut Vec<u8>) -> Vec<Diagnostic> {
+    let t = match png::decode_png(png) {
+        Ok(t) => t,
+        Err(e) => {
+            let mut d = asset_pack::diagnostic(e);
+            d.file = String::from(file);
+            let mut ds = Vec::new();
+            ds.push(d);
+            return ds;
+        }
+    };
+    let boxes = match sidecar.map(crate::sidecar::hud_boxes) {
+        None => Vec::new(),
+        Some(Ok(b)) => b,
+        Some(Err(why)) => {
+            let message = format!("the sidecar `{file}.json` doesn't read: {why}");
+            let fix = "write it again with the screenshot, or delete it to review the image without HUD boxes".to_string();
+            let d = Diagnostic {
+                code: *b"CLI004",
+                severity: Severity::Error,
+                file: format!("{file}.json"),
+                line: 0,
+                col: 0,
+                message,
+                fix,
+                edits: Vec::new(),
+            };
+            let mut ds = Vec::new();
+            ds.push(d);
+            return ds;
+        }
+    };
+    let (w, h) = (t.width as u32, t.height as u32);
+    let m = crate::metrics::measure(&crate::metrics::Image { w, h, rgba: &t.pixels }, &p.palette, &boxes);
+    report(file, w, h, &m, out);
+    judge(file, &m, h, p)
+}

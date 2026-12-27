@@ -17,11 +17,13 @@ rattle_library(
         "//engine/diag",
         "//engine/ecs",
         "//engine/fixed",
+        "//engine/preset",
         "//engine/scene",
         "//engine/world",
         "//tools/agent_diag",
         "//tools/golden:golden_image",
         "//tools/mcp",
+        "//tools/review",
         "@rattle//library/std",
     ],
 )

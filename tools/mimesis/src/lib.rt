@@ -4,7 +4,8 @@
 //! The `mimesis` command line as a library (specs/0010-agent-interface.md, "CLI"). A game's binary calls `run_cli`
 //! with its `Game` and `GameInfo`, and //tools/mimesis:mimesis calls it with `NoGame` for the commands that need no
 //! game. `mcp` serves the MCP server (tools/mcp), `replay` plays replays (cmd_replay) and `headless` steps the game
-//! with no window (cmd_headless); every other command is a stub for now, which reports CLI003.
+//! with no window (cmd_headless), `golden` reads golden-image cases (cmd_golden) and `review` measures screenshots
+//! against a style preset (cmd_review); every other command is a stub for now, which reports CLI003.
 //!
 //! Exit status: 0 ok, 1 an error diagnostic, 2 a usage error (CLI001, CLI002), 3 an internal fault (CLI900).
 
@@ -13,6 +14,7 @@ mod cmd_golden;
 mod cmd_headless;
 mod cmd_mcp;
 mod cmd_replay;
+mod cmd_review;
 
 pub use args::{distance, owner, parse, ArgError, Command, Flag, Parsed, COMMANDS, GLOBAL};
 pub use cmd_replay::HASH_STRIDE;
@@ -159,6 +161,14 @@ pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileM
     }
     if c == Command::Replay {
         cmd_replay::replay(&mut o, game, &p, argv, files, binary);
+        return o;
+    }
+    if c == Command::Review {
+        let root: &[u8] = match p.root {
+            Some(i) => argv.get(i).copied().unwrap_or(b"."),
+            None => b".",
+        };
+        cmd_review::review(&mut o, &p, argv, root, files, binary);
         return o;
     }
     if c == Command::Headless {
@@ -328,5 +338,7 @@ mod replay_tests;
 mod headless_tests;
 #[cfg(test)]
 mod golden_tests;
+#[cfg(test)]
+mod review_tests;
 #[cfg(test)]
 mod tests;
