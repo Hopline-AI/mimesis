@@ -5,7 +5,8 @@
 //! scene or a `--replay`, and renders that world to the PNG at `--out` with its sidecar at `<out>.json` (0007),
 //! scaled `--scale` times (1 to 8, 1 if not given), from `--camera game`, `orbit` or `<px,py,pz:tx,ty,tz>` (`game`
 //! if not given). It prints the tick, the state hash and the PNG's path. It needs a binary that renders. `--debug`
-//! reports CLI003 until 0007's debug lines are in the renderer, and `--preset` until presets reach it (#152).
+//! reports CLI003 until the encoder draws engine/hud's debug lines into its passes, and `--preset` until presets
+//! reach the renderer (#152).
 
 use crate::args::{Command, Parsed};
 use crate::cmd_headless::{no_gpu, shoot_to, start, step};
@@ -39,7 +40,7 @@ pub(crate) fn screenshot<G: Game, Gp: Gpu>(
         report(o, p.json, Code::Usage, 0, message, synopsis(binary));
         o.status = USAGE;
     };
-    for (name, what) in [("--debug", "0007's debug lines, which aren't in the renderer yet"), ("--preset", "presets in the renderer, which #152 adds")] {
+    for (name, what) in [("--debug", "engine/hud's debug lines in the frame, which the encoder doesn't draw yet"), ("--preset", "presets in the renderer, which #152 adds")] {
         if l.flag(argv, name).is_some() {
             let message = format!("`{binary} screenshot {name}` needs {what}");
             let fix = format!("{} renders with the engine's default look now", synopsis(binary));
