@@ -1,8 +1,8 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# The renderer (specs/0007-render-audio.md): the world turned into gpu_cmd records. So far the camera, the retro
-# pipeline's parameters and screenshots.
+# The renderer (specs/0007-render-audio.md): the world turned into gpu_cmd records. So far the camera, the lights,
+# resource uploads, the retro pipeline's parameters and screenshots.
 
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -11,6 +11,7 @@ rattle_library(
     name = "render",
     visibility = ["//visibility:public"],
     deps = [
+        "//engine/assets/pack:asset_pack",
         "//engine/components",
         "//engine/diag",
         "//engine/fixed",
@@ -42,10 +43,26 @@ sh_test(
     },
 )
 
+# A frame that uploads a cube, a texture and a material through Resources and draws the cube passes the C validator.
+sh_test(
+    name = "upload_frame_test",
+    size = "small",
+    srcs = ["tests/upload_frame.sh"],
+    args = [
+        "$(rootpath //engine/render/tests/upload:uploadframe)",
+        "$(rootpath //platform/tools:gpu_cmd_dump)",
+    ],
+    data = [
+        "//engine/render/tests/upload:uploadframe",
+        "//platform/tools:gpu_cmd_dump",
+    ],
+)
+
 test_suite(
     name = "tests",
     tests = [
         ":screenshot_test",
         ":unit",
+        ":upload_frame_test",
     ],
 )

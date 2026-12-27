@@ -1,0 +1,18 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# uploadframe writes a frame that uploads a cube, a texture and a material and draws the cube, for gpu_cmd_dump to
+# check with the C validator.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "uploadframe",
+    visibility = ["//engine/render:__pkg__"],
+    deps = [
+        "//engine/assets/pack:asset_pack",
+        "//engine/gpu_cmd",
+        "//engine/render",
+        "@rattle//library/std",
+    ],
+)

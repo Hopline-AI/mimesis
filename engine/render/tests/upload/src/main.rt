@@ -1,0 +1,104 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Writes one frame to stdout: the cube from −1 m to 1 m, a 16 × 16 texture and a material using it, uploaded
+//! through `Resources`, then the cube drawn with them. Exits 0, or 1 if a step fails, or 3 on an IO error.
+
+use asset_pack::{MeshData, TextureData};
+use gpu_cmd::format::{DrawMesh, FrameUniforms, Spot};
+use render::{Material, Resources};
+use std::io::{self, Write};
+use std::vec::Vec;
+
+const M: i32 = 65536;
+
+const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+fn cube() -> MeshData {
+    let mut m = MeshData {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+        submeshes: Vec::new(),
+        materials: Vec::new(),
+        aabb_min: [-M; 3],
+        aabb_max: [M; 3],
+    };
+    for k in 0..8 {
+        let x = if k & 1 == 0 { -M } else { M };
+        let y = if k & 2 == 0 { -M } else { M };
+        let z = if k & 4 == 0 { -M } else { M };
+        m.positions.push([x, y, z]);
+        m.normals.push([0, 32767, 0]);
+        m.uvs.push([if k & 1 == 0 { 0 } else { M }, if k & 2 == 0 { 0 } else { M }]);
+        m.colors.push([255; 4]);
+    }
+    m.indices.extend_from_slice(&[
+        0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5,
+    ]);
+    m
+}
+
+fn uniforms() -> FrameUniforms {
+    let spot = Spot { pos: [0.0; 3], range: 0.0, dir: [0.0; 3], cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+    FrameUniforms {
+        view_proj: IDENTITY,
+        inv_view_proj: IDENTITY,
+        camera_pos: [0.0; 3],
+        time_s: 0.0,
+        ambient: [0.2; 3],
+        sun_dir: [0.0, 1.0, 0.0],
+        sun_color: [1.0; 3],
+        fog_color: [0.0; 3],
+        fog_on: false,
+        fog_start: 0.0,
+        fog_end: 1.0,
+        spot_count: 0,
+        spots: [spot; 4],
+    }
+}
+
+/// The frame's bytes, or None if a step fails.
+fn frame() -> Option<Vec<u8>> {
+    let mut r = Resources::new();
+    let mesh = r.upload_mesh(&cube()).ok()?;
+    let mut pixels = Vec::new();
+    for i in 0..256u32 {
+        pixels.extend_from_slice(&[(i * 7 % 256) as u8, (i * 13 % 256) as u8, (i * 29 % 256) as u8, 255]);
+    }
+    let texture = r.upload_texture(&TextureData { width: 16, height: 16, pixels }).ok()?;
+    let lit = Material { texture: Some(texture), base_color: 0xFFFF_FFFF, emissive: 0, flags: 0 };
+    let material = r.set_material(None, &lit).ok()?;
+    let (mut w, diags) = r.begin(Vec::new());
+    if diags.len() != 0 {
+        return None;
+    }
+    let (mesh, _) = r.mesh(mesh)?;
+    let material = r.material(material)?;
+    let draw =
+        DrawMesh { mesh, material, first_index: 0, index_count: 36, tint: 0xFFFF_FFFF, flags: 0, model: IDENTITY };
+    w.frame_uniforms(&uniforms()).ok()?;
+    w.pass_begin(0, 0xFF17_0D0B, 3).ok()?;
+    w.draw_mesh(&draw).ok()?;
+    w.pass_begin(1, 0, 0).ok()?;
+    w.post(96, 3).ok()?;
+    w.end().ok()?;
+    if !w.is_complete() {
+        return None;
+    }
+    Some(r.end(w))
+}
+
+// Writing stdout may do any IO, so `main` has to be unconfined. What it calls is proved.
+#[unconfined]
+fn main() -> u8 {
+    let Some(bytes) = frame() else {
+        return 1;
+    };
+    if io::stdout().write_all(bytes.as_slice()).is_err() {
+        return 3;
+    }
+    0
+}
