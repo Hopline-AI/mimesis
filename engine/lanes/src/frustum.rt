@@ -1,0 +1,108 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Frustum culling and screen projection (specs/0004-math.md), eight objects at a time. The planes come from a
+//! view-projection matrix by Gribb and Hartmann's method, for the SDL_GPU clip volume `−w ≤ x, y ≤ w` and
+//! `0 ≤ z ≤ w`, and are normalized, so a plane's value at a point is its distance in world units. Culling is conservative: an
+//! object is kept unless it lies wholly outside one plane by more than a rounding allowance, so it may keep an
+//! object near a corner of the frustum, but never drops one that shows. A NaN keeps the object.
+
+use crate::{Flags, Floats, Mat4, Quad, Vec3x8};
+
+/// The rounding allowance, as a fraction of the sizes in play: far above f32 rounding, far below a visible gap.
+const SLACK: f32 = 0.0001;
+
+/// Constants sit in arrays of their own, as in mat4.rt, so no operator shares a line with a float literal.
+const ZERO: f32 = 0.0;
+const ONE: f32 = 1.0;
+const HALF: f32 = 0.5;
+
+/// The six planes, each `(a, b, c, d)` with `(a, b, c)` of unit length and the inside where `ax + by + cz + d ≥ 0`:
+/// left, right, bottom, top, near, far.
+#[derive(Clone, Copy)]
+pub struct Frustum {
+    pub planes: [Quad; 6],
+}
+
+/// Row `r` of `m`.
+#[inline(always)]
+fn row(m: &Mat4, r: usize) -> Quad
+    requires { r < 4 }
+{
+    Quad::from_array([m.cols[0].get(r), m.cols[1].get(r), m.cols[2].get(r), m.cols[3].get(r)])
+}
+
+/// `p` over the length of its first three lanes.
+#[inline(always)]
+fn normalized(p: Quad) -> Quad {
+    let s = p * p;
+    p / (s.spread(0) + s.spread(1) + s.spread(2)).sqrt()
+}
+
+#[inline(always)]
+fn abs(v: Floats) -> Floats {
+    v.max(-v)
+}
+
+impl Frustum {
+    /// The frustum that `m` maps onto the clip volume.
+    pub fn from_view_proj(m: &Mat4) -> Frustum {
+        let (x, y, z, w) = (row(m, 0), row(m, 1), row(m, 2), row(m, 3));
+        Frustum {
+            planes: [
+                normalized(w + x),
+                normalized(w - x),
+                normalized(w + y),
+                normalized(w - y),
+                normalized(z),
+                normalized(w - z),
+            ],
+        }
+    }
+
+    /// Plane `i`'s four coefficients, each in every lane.
+    #[inline(always)]
+    fn plane(&self, i: usize) -> (Floats, Floats, Floats, Floats)
+        requires { i < 6 }
+    {
+        let p = self.planes[i];
+        (Floats::all(p.get(0)), Floats::all(p.get(1)), Floats::all(p.get(2)), Floats::all(p.get(3)))
+    }
+
+    /// Which of eight spheres, centres `c` and radii `r`, may show.
+    pub fn spheres_visible(&self, c: &Vec3x8, r: Floats) -> Flags {
+        let size = abs(c.x) + abs(c.y) + abs(c.z) + r;
+        let mut visible = Flags::all(true);
+        for i in 0..6 {
+            let (a, b, k, d) = self.plane(i);
+            let distance = c.z.mul_add(k, c.y.mul_add(b, c.x.mul_add(a, d)));
+            let allowance = (size + abs(d)) * Floats::all(SLACK);
+            visible = visible & !(distance + r + allowance).below(Floats::all(ZERO));
+        }
+        visible
+    }
+
+    /// Which of eight boxes, from corner `min` to corner `max`, may show. Each plane is tested at the box's corner
+    /// farthest along its normal: in each axis, the corner coordinate that makes that axis's term larger.
+    pub fn aabbs_visible(&self, min: &Vec3x8, max: &Vec3x8) -> Flags {
+        let size = abs(min.x).max(abs(max.x)) + abs(min.y).max(abs(max.y)) + abs(min.z).max(abs(max.z));
+        let mut visible = Flags::all(true);
+        for i in 0..6 {
+            let (a, b, k, d) = self.plane(i);
+            let far = (min.x * a).max(max.x * a) + (min.y * b).max(max.y * b) + (min.z * k).max(max.z * k);
+            let allowance = (size + abs(d)) * Floats::all(SLACK);
+            visible = visible & !(far + d + allowance).below(Floats::all(ZERO));
+        }
+        visible
+    }
+}
+
+/// Eight points through `m` to pixels on a `width` × `height` screen, x right and y down from the top left, and
+/// which of them are in front of the camera (clip w > 0). A point behind it has no meaningful pixel.
+pub fn project_to_screen(m: &Mat4, p: &Vec3x8, width: f32, height: f32) -> (Floats, Floats, Flags) {
+    let (clip, w) = m.transform_points(p);
+    let (one, half) = (Floats::all(ONE), Floats::all(HALF));
+    let x = (clip.x / w + one) * half * Floats::all(width);
+    let y = (one - clip.y / w) * half * Floats::all(height);
+    (x, y, w.is_positive())
+}

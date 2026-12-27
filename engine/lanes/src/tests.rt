@@ -5,7 +5,7 @@
 // rule too: floats are compared by their bits, ordered by `key`, and the arithmetic cases use small integers whose
 // float results are exact. Matrices are checked against f64 results from tests/gen_ref.py, in lanes.
 
-use crate::{Flags, Floats, Mat4, Quad, QuadFlags, Vec3x8, floats_from_fx};
+use crate::{Flags, Floats, Frustum, Mat4, Quad, QuadFlags, Vec3x8, floats_from_fx, project_to_screen};
 use fixed::{Fx, Vec4};
 
 mod mat_ref;
@@ -584,4 +584,155 @@ fn floats_from_fx_is_raw_over_65536() {
     for i in 0..16 {
         assert!(bits(got[i]) == mat_ref::FX_BITS[i]);
     }
+}
+
+// ---- Frustum culling and screen projection
+
+/// How far a projected pixel may be from the f64 reference.
+const PIXEL: f32 = 0.01;
+
+#[test]
+#[partial]
+fn project_to_screen_matches_f64() {
+    let table = &mat_ref::PROJECT;
+    for case in 0..mat_ref::PROJECT_CASES {
+        let at = 66 * case;
+        let (width, height) = (ref_float(table, at, 16), ref_float(table, at, 17));
+        let (x, y, z) = (ref_floats(table, at + 18), ref_floats(table, at + 26), ref_floats(table, at + 34));
+        let points = Vec3x8 { x, y, z };
+        let (x, y, front) = project_to_screen(&ref_mat(table, at), &points, width, height);
+        let shown = Floats::select(front, Floats::all(1.0), Floats::all(0.0));
+        let want = ref_floats(table, at + 58);
+        for i in 0..8 {
+            assert!(bits(shown.get(i)) == bits(want.get(i)));
+        }
+        // In front, each pixel within PIXEL of the reference's.
+        let (miss_x, miss_y) = (x - ref_floats(table, at + 42), y - ref_floats(table, at + 50));
+        let bound = Floats::all(PIXEL);
+        let near = miss_x.max(-miss_x).below(bound) & miss_y.max(-miss_y).below(bound);
+        assert!(!(front & !near).any());
+    }
+}
+
+/// Which of eight points lie in the clip volume `−w ≤ x, y ≤ w`, `0 ≤ z ≤ w` once through `m`.
+#[partial]
+fn inside(m: &Mat4, p: &Vec3x8) -> Flags {
+    let (c, w) = m.transform_points(p);
+    let zero = Floats::all(0.0);
+    !c.x.below(-w) & !w.below(c.x) & !c.y.below(-w) & !w.below(c.y) & !c.z.below(zero) & !w.below(c.z)
+}
+
+/// 1.0 as f32 bits.
+const ONE_BITS: u32 = 0x3f80_0000;
+
+/// Either flag, lane by lane: `Flags` has `&` and `!`, which make `|`.
+#[partial]
+fn either(a: Flags, b: Flags) -> Flags {
+    !(!a & !b)
+}
+
+/// The box around each centre `c` reaching `r` in each axis.
+#[partial]
+fn around(c: &Vec3x8, r: Floats) -> (Vec3x8, Vec3x8) {
+    let half = Vec3x8 { x: r, y: r, z: r };
+    (*c - half, *c + half)
+}
+
+/// How many of eight flags are set.
+#[partial]
+fn count(flags: Flags) -> u32 {
+    let set = Floats::select(flags, Floats::all(1.0), Floats::all(0.0));
+    let mut n = 0u32;
+    for i in 0..8 {
+        if bits(set.get(i)) == ONE_BITS {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// Offsets that stay inside a sphere of radius 1: the six axis points, then the eight (±½, ±½, ±½).
+const IN_SPHERE: [[f32; 3]; 14] = [
+    [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+    [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [0.5, -0.5, 0.5], [0.5, -0.5, -0.5],
+    [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, -0.5, -0.5],
+];
+
+/// The views: two lenses and a box, each from a different eye toward the middle.
+#[partial]
+fn view(k: u32) -> Mat4 {
+    let up = [0.0, 1.0, 0.0];
+    let middle = [0.0, 0.0, 0.0];
+    match k % 3 {
+        0 => Mat4::perspective(1.0, 1.0, 1.0, 120.0).mul(&Mat4::look_at([0.0, 10.0, 60.0], middle, up)),
+        1 => Mat4::perspective(2.0, 2.0, 0.5, 300.0).mul(&Mat4::look_at([-50.0, 20.0, -30.0], middle, up)),
+        _ => {
+            let lens = Mat4::orthographic(-40.0, 40.0, -20.0, 20.0, 1.0, 150.0);
+            lens.mul(&Mat4::look_at([30.0, 5.0, 70.0], middle, up))
+        }
+    }
+}
+
+/// 100,000 spheres and 100,000 boxes in random places: wherever one of the points sampled inside an object is in
+/// the clip volume, the object is kept. Both kinds are also culled often enough for that to mean something.
+#[test]
+#[partial]
+fn culling_never_drops_an_object_with_a_point_in_view() {
+    let mut draw = Draw { state: 72 };
+    let (mut spheres_kept, mut boxes_kept) = (0u32, 0u32);
+    for round in 0..12_500u32 {
+        let m = view(round);
+        let frustum = Frustum::from_view_proj(&m);
+        let mut axes = [[f32::from_bits(0); 8]; 4];
+        for i in 0..8 {
+            for k in 0..3 {
+                axes[k][i] = float_of(draw.small() as i16);
+            }
+            axes[3][i] = float_of(1 + (draw.next() % 20) as i16);
+        }
+        let (x, y, z) = (Floats::from_array(axes[0]), Floats::from_array(axes[1]), Floats::from_array(axes[2]));
+        let c = Vec3x8 { x, y, z };
+        let r = Floats::from_array(axes[3]);
+        let (low, high) = around(&c, r);
+        let sphere = frustum.spheres_visible(&c, r);
+        let boxed = frustum.aabbs_visible(&low, &high);
+        let mut sphere_seen = inside(&m, &c);
+        let mut box_seen = sphere_seen;
+        for d in IN_SPHERE {
+            let offset = Vec3x8 { x: Floats::all(d[0]), y: Floats::all(d[1]), z: Floats::all(d[2]) };
+            sphere_seen = either(sphere_seen, inside(&m, &offset.mul_add(r, c)));
+            // Doubled, the diagonals are the box's corners; every offset stays inside the box.
+            box_seen = either(box_seen, inside(&m, &(offset + offset).mul_add(r, c).max(low).min(high)));
+        }
+        assert!(!(sphere_seen & !sphere).any());
+        assert!(!(box_seen & !boxed).any());
+        spheres_kept = spheres_kept.saturating_add(count(sphere));
+        boxes_kept = boxes_kept.saturating_add(count(boxed));
+    }
+    assert!(spheres_kept > 10_000 && spheres_kept < 90_000);
+    assert!(boxes_kept > 10_000 && boxes_kept < 90_000);
+}
+
+/// Seen from the origin along −z through the box x, y in ±10, z from −1 to −100: what lies outside a plane by a
+/// tenth is culled, and what reaches a tenth past it is kept.
+#[test]
+#[partial]
+fn culling_is_tight_at_each_plane() {
+    let frustum = Frustum::from_view_proj(&Mat4::orthographic(-10.0, 10.0, -10.0, 10.0, 1.0, 100.0));
+    // Lane by lane: left, right, bottom, top, near, far, then the middle, and a sphere around the whole box.
+    let c = Vec3x8 {
+        x: Floats::from_array([-11.0, 11.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        y: Floats::from_array([0.0, 0.0, -11.0, 11.0, 0.0, 0.0, 0.0, 0.0]),
+        z: Floats::from_array([-50.0, -50.0, -50.0, -50.0, 0.0, -101.0, -50.0, -50.0]),
+    };
+    let short = Floats::from_array([0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 1.0, 200.0]);
+    let long = Floats::from_array([1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.0, 200.0]);
+    let culled = !frustum.spheres_visible(&c, short);
+    let kept = frustum.spheres_visible(&c, long);
+    assert!(count(culled) == 6 && count(kept) == 8);
+    // Boxes of the same half-sizes, so the first six touch nothing at 0.9 and overlap a plane at 1.1.
+    let ((short_low, short_high), (long_low, long_high)) = (around(&c, short), around(&c, long));
+    let box_culled = !frustum.aabbs_visible(&short_low, &short_high);
+    let box_kept = frustum.aabbs_visible(&long_low, &long_high);
+    assert!(count(box_culled) == 6 && count(box_kept) == 8);
 }
