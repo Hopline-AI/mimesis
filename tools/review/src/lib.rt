@@ -1,0 +1,20 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `mimesis review`'s objective style metrics (specs/0011-quality-guardrails.md, "mimesis review: objective
+//! metrics"): palette conformance, the gold, dark and highlight shares, HUD contrast from the sidecar, edge density
+//! and the horizon row, each judged against the preset's `[review]` band (STY020 to STY026) and reported as a
+//! deterministic JSON object.
+
+#![targets("x86_64-linux")]
+
+mod judge;
+mod metrics;
+mod sidecar;
+
+pub use judge::{decimal4, judge, per_10k, report, review, Off};
+pub use metrics::{contrast, from_abgr, luma, luminance, measure, HudBox, Image, Metrics, GOLD};
+pub use sidecar::hud_boxes;
+
+#[cfg(test)]
+mod tests;

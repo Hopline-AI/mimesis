@@ -1,0 +1,195 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The objective style metrics of a screenshot (specs/0011-quality-guardrails.md, "mimesis review: objective
+//! metrics"), counted in integers so that a frame gives the same numbers everywhere.
+//!
+//! Luma is Rec. 709's weights over the encoded sRGB values, in ten-thousandths of a 0..255 channel: a pixel is dark
+//! below 0.2 and a highlight above 0.8. HUD contrast is WCAG's, from relative luminance over linear sRGB.
+
+use std::vec::Vec;
+
+/// An RGBA8 image, rows top first.
+#[derive(Clone, Copy)]
+pub struct Image<'a> {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: &'a [u8],
+}
+
+/// A HUD box from the screenshot's sidecar: where its text is, and the text's colour as 0xRRGGBB.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HudBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub rgb: u32,
+}
+
+/// The default palette's gold ramp: indices 16 to 21 (0011, "The default palette").
+pub const GOLD: core::ops::Range<usize> = 16..22;
+
+/// What a screenshot counts. Shares are a count over `pixels`.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Metrics {
+    pub pixels: u64,
+    pub in_palette: u64,
+    pub gold: u64,
+    pub dark: u64,
+    pub highlight: u64,
+    pub edges: u64,
+    /// The row where the mean luma changes most from the row above, the first row below the horizon.
+    pub horizon_row: Option<u32>,
+    /// Each HUD box's WCAG contrast against the median background under it, in thousandths, in sidecar order. A
+    /// box with no background pixel inside the image has none.
+    pub hud_contrast: Vec<Option<u32>>,
+}
+
+/// Linear sRGB, in millionths, of each encoded channel value.
+const LINEAR: [u32; 256] = [
+    0, 304, 607, 911, 1214, 1518, 1821, 2125, 2428, 2732, 3035, 3347, 3677, 4025, 4391, 4777,
+    5182, 5605, 6049, 6512, 6995, 7499, 8023, 8568, 9134, 9721, 10330, 10960, 11612, 12286, 12983, 13702,
+    14444, 15209, 15996, 16807, 17642, 18500, 19382, 20289, 21219, 22174, 23153, 24158, 25187, 26241, 27321, 28426,
+    29557, 30713, 31896, 33105, 34340, 35601, 36889, 38204, 39546, 40915, 42311, 43735, 45186, 46665, 48172, 49707,
+    51269, 52861, 54480, 56128, 57805, 59511, 61246, 63010, 64803, 66626, 68478, 70360, 72272, 74214, 76185, 78187,
+    80220, 82283, 84376, 86500, 88656, 90842, 93059, 95307, 97587, 99899, 102242, 104616, 107023, 109462, 111932, 114435,
+    116971, 119538, 122139, 124772, 127438, 130136, 132868, 135633, 138432, 141263, 144128, 147027, 149960, 152926, 155926, 158961,
+    162029, 165132, 168269, 171441, 174647, 177888, 181164, 184475, 187821, 191202, 194618, 198069, 201556, 205079, 208637, 212231,
+    215861, 219526, 223228, 226966, 230740, 234551, 238398, 242281, 246201, 250158, 254152, 258183, 262251, 266356, 270498, 274677,
+    278894, 283149, 287441, 291771, 296138, 300544, 304987, 309469, 313989, 318547, 323143, 327778, 332452, 337164, 341914, 346704,
+    351533, 356400, 361307, 366253, 371238, 376262, 381326, 386429, 391572, 396755, 401978, 407240, 412543, 417885, 423268, 428690,
+    434154, 439657, 445201, 450786, 456411, 462077, 467784, 473531, 479320, 485150, 491021, 496933, 502886, 508881, 514918, 520996,
+    527115, 533276, 539479, 545724, 552011, 558340, 564712, 571125, 577580, 584078, 590619, 597202, 603827, 610496, 617207, 623960,
+    630757, 637597, 644480, 651406, 658375, 665387, 672443, 679542, 686685, 693872, 701102, 708376, 715694, 723055, 730461, 737910,
+    745404, 752942, 760525, 768151, 775822, 783538, 791298, 799103, 806952, 814847, 822786, 830770, 838799, 846873, 854993, 863157,
+    871367, 879622, 887923, 896269, 904661, 913099, 921582, 930111, 938686, 947307, 955973, 964686, 973445, 982251, 991102, 1000000,
+];
+
+/// A pixel's colour as 0xRRGGBB.
+fn rgb(p: &[u8]) -> u32 {
+    let at = |k: usize| p.get(k).copied().unwrap_or(0) as u32;
+    (at(0) << 16) | (at(1) << 8) | at(2)
+}
+
+/// Rec. 709 luma of 0xRRGGBB, in ten-thousandths of a channel: 0 to 2,550,000.
+pub fn luma(c: u32) -> u32 {
+    2126 * ((c >> 16) & 0xFF) + 7152 * ((c >> 8) & 0xFF) + 722 * (c & 0xFF)
+}
+
+/// WCAG relative luminance of 0xRRGGBB, in units of 10^-10: 0 to 10^10.
+pub fn luminance(c: u32) -> u64 {
+    let lin = |v: u32| LINEAR.get((v & 0xFF) as usize).copied().unwrap_or(0) as u64;
+    2126 * lin(c >> 16) + 7152 * lin(c >> 8) + 722 * lin(c)
+}
+
+/// WCAG contrast of two relative luminances, in thousandths: (lighter + 0.05) / (darker + 0.05).
+pub fn contrast(a: u64, b: u64) -> u32 {
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    let c = hi.saturating_add(500_000_000).saturating_mul(1000) / lo.saturating_add(500_000_000);
+    c.min(u32::MAX as u64) as u32
+}
+
+/// The pixel at `(x, y)` as 0xRRGGBB, or `None` outside the image.
+fn at(img: &Image, x: u32, y: u32) -> Option<u32> {
+    if x >= img.w || y >= img.h {
+        return None;
+    }
+    let i = (y as usize).saturating_mul(img.w as usize).saturating_add(x as usize).saturating_mul(4);
+    img.rgba.get(i..i.saturating_add(4)).map(rgb)
+}
+
+/// The median of `values`, the lower of the middle two for an even count; `None` if there are none.
+fn median(values: &mut Vec<u64>) -> Option<u64> {
+    values.sort();
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    values.get((n - 1) / 2).copied()
+}
+
+/// HUD box `b`'s contrast: its text colour against the median luminance of the box's other pixels.
+fn box_contrast(img: &Image, b: &HudBox) -> Option<u32> {
+    let mut background: Vec<u64> = Vec::new();
+    let x0 = b.x.max(0) as u32;
+    let y0 = b.y.max(0) as u32;
+    let x1 = (b.x as i64).saturating_add(b.w as i64).clamp(0, img.w as i64) as u32;
+    let y1 = (b.y as i64).saturating_add(b.h as i64).clamp(0, img.h as i64) as u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let Some(c) = at(img, x, y) {
+                if c != b.rgb {
+                    background.push(luminance(c));
+                }
+            }
+        }
+    }
+    let m = median(&mut background)?;
+    Some(contrast(luminance(b.rgb), m))
+}
+
+/// A palette entry as `Preset` keeps it, 0xAABBGGRR (the bytes R, G, B, A in memory), as 0xRRGGBB.
+pub fn from_abgr(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+/// The metrics of `img` against `palette` (entries as `Preset` keeps them), with the HUD boxes of its sidecar.
+pub fn measure(img: &Image, palette: &[u32], boxes: &[HudBox]) -> Metrics {
+    let mut m = Metrics {
+        pixels: 0,
+        in_palette: 0,
+        gold: 0,
+        dark: 0,
+        highlight: 0,
+        edges: 0,
+        horizon_row: None,
+        hud_contrast: Vec::new(),
+    };
+    let colors: Vec<u32> = palette.iter().map(|c| from_abgr(*c)).collect();
+    let gold: Vec<u32> = colors.get(GOLD).map(|g| g.to_vec()).unwrap_or_default();
+    // The best step so far between a row and the one above it, and the row.
+    let (mut best, mut best_row): (u64, Option<u32>) = (0, None);
+    let mut above: Option<u64> = None;
+    for y in 0..img.h {
+        let mut row: u64 = 0;
+        for x in 0..img.w {
+            let Some(c) = at(img, x, y) else {
+                continue;
+            };
+            m.pixels = m.pixels.saturating_add(1);
+            let l = luma(c);
+            row = row.saturating_add(l as u64);
+            if colors.contains(&c) {
+                m.in_palette = m.in_palette.saturating_add(1);
+            }
+            if gold.contains(&c) {
+                m.gold = m.gold.saturating_add(1);
+            }
+            if l < 510_000 {
+                m.dark = m.dark.saturating_add(1);
+            }
+            if l > 2_040_000 {
+                m.highlight = m.highlight.saturating_add(1);
+            }
+            let right = at(img, x.saturating_add(1), y).map_or(false, |r| r != c);
+            let below = at(img, x, y.saturating_add(1)).map_or(false, |b| b != c);
+            if right || below {
+                m.edges = m.edges.saturating_add(1);
+            }
+        }
+        if let Some(a) = above {
+            let step = if a > row { a - row } else { row - a };
+            if step > best {
+                best = step;
+                best_row = Some(y);
+            }
+        }
+        above = Some(row);
+    }
+    m.horizon_row = best_row;
+    for b in boxes {
+        m.hud_contrast.push(box_contrast(img, b));
+    }
+    m
+}

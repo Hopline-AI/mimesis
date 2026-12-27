@@ -1,0 +1,229 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use fixed::Fx;
+use preset::{Band, Preset};
+use std::string::String;
+use std::vec::Vec;
+
+/// An image of `w` by `h` from 0xRRGGBB pixels, rows top first.
+fn image(w: u32, pixels: &[u32]) -> (u32, u32, Vec<u8>) {
+    let mut rgba = Vec::new();
+    for p in pixels {
+        rgba.extend_from_slice(&[((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8, 255]);
+    }
+    let n = pixels.len().min(u32::MAX as usize) as u32;
+    (w, n.checked_div(w).unwrap_or(0), rgba)
+}
+
+fn measured(w: u32, pixels: &[u32], palette: &[u32], boxes: &[HudBox]) -> Metrics {
+    let (w, h, rgba) = image(w, pixels);
+    measure(&Image { w, h, rgba: &rgba }, palette, boxes)
+}
+
+/// 0xRRGGBB as `Preset` keeps a palette entry.
+fn abgr(c: u32) -> u32 {
+    0xFF00_0000 | from_abgr(c)
+}
+
+fn fx(f: i32, per: i32) -> Fx {
+    Fx { raw: f.saturating_mul(65536).checked_div(per).unwrap_or(0) }
+}
+
+/// A preset whose palette is 16 greys and then the default palette's gold ramp at 16 to 21, with wide bands.
+fn preset() -> Preset {
+    let mut p = Preset::new();
+    p.palette = Vec::new();
+    for k in 0..16u32 {
+        p.palette.push(abgr(k.saturating_mul(0x11_1111)));
+    }
+    for g in [0x5e3b12, 0x8a5a17, 0xb8801f, 0xd9a536, 0xf0c75e, 0xfae3a0] {
+        p.palette.push(abgr(g));
+    }
+    let all = Band { lo: Fx { raw: 0 }, hi: Fx { raw: 65536 } };
+    p.review.gold_share = all;
+    p.review.dark_share = all;
+    p.review.highlight_share = all;
+    p.review.edge_density = all;
+    p.review.hud_contrast = fx(45, 10);
+    p.camera.horizon = fx(6, 10);
+    p
+}
+
+fn codes(ds: &[diag::Diagnostic]) -> Vec<[u8; 6]> {
+    ds.iter().map(|d| d.code).collect()
+}
+
+/// The diagnostic with `code`.
+fn with<'a>(ds: &'a [diag::Diagnostic], code: &[u8; 6]) -> &'a diag::Diagnostic {
+    match ds.iter().find(|d| &d.code == code) {
+        Some(d) => d,
+        None => panic!(),
+    }
+}
+
+#[test]
+fn palette_conformance_counts_exact_palette_pixels() {
+    let p = preset();
+    let m = measured(4, &[0x000000, 0x111111, 0xfae3a0, 0x123456], &p.palette, &[]);
+    assert!(m.pixels == 4 && m.in_palette == 3);
+    let ds = judge("s.png", &m, 1, &p);
+    let d = with(&ds, b"STY020");
+    assert!(codes(&ds) == [*b"STY020"] && d.message == "1 of 4 pixels are not in the preset's palette");
+    assert!(d.severity == diag::Severity::Error && d.file == "s.png");
+    // All in the palette: nothing to say.
+    let m = measured(2, &[0x000000, 0x111111], &p.palette, &[]);
+    assert!(judge("s.png", &m, 1, &p).is_empty());
+}
+
+#[test]
+fn gold_share_is_the_share_in_the_gold_ramp_and_bands_are_exact() {
+    let mut p = preset();
+    // 2 of 8 gold: 0.25.
+    let px = [0x5e3b12, 0xfae3a0, 0, 0, 0, 0, 0, 0];
+    let m = measured(8, &px, &p.palette, &[]);
+    assert!(m.gold == 2);
+    // A band ending exactly at 0.25 holds it; one ending just under doesn't.
+    p.review.gold_share = Band { lo: fx(1, 10), hi: fx(1, 4) };
+    assert!(judge("s.png", &m, 1, &p).is_empty());
+    p.review.gold_share = Band { lo: fx(1, 10), hi: Fx { raw: 16383 } };
+    let ds = judge("s.png", &m, 1, &p);
+    let d = with(&ds, b"STY021");
+    assert!(codes(&ds) == [*b"STY021"] && d.severity == diag::Severity::Warning);
+    // A tenth in Fx is a hair under 0.1.
+    assert!(d.message == "gold_share is 0.2500, outside the preset's band 0.0999 to 0.2499");
+    // A palette with no gold ramp has no gold.
+    let greys: Vec<u32> = p.palette.iter().take(16).copied().collect();
+    let m = measured(8, &px, &greys, &[]);
+    assert!(m.gold == 0);
+}
+
+#[test]
+fn dark_and_highlight_shares_split_at_luma_0_2_and_0_8() {
+    // Luma 0.2 is grey 51 exactly: 50 is dark and 51 isn't; 0.8 is grey 204: 205 is a highlight and 204 isn't.
+    let m = measured(4, &[0x323232, 0x333333, 0xcccccc, 0xcdcdcd], &[], &[]);
+    assert!(m.dark == 1 && m.highlight == 1);
+    assert!(luma(0x333333) == 510_000 && luma(0xffffff) == 2_550_000);
+    let mut p = preset();
+    p.palette = Vec::new();
+    p.review.dark_share = Band { lo: fx(1, 2), hi: fx(1, 1) };
+    p.review.highlight_share = Band { lo: Fx { raw: 0 }, hi: fx(1, 10) };
+    let ds = judge("s.png", &m, 1, &p);
+    assert!(codes(&ds) == [*b"STY020", *b"STY022", *b"STY023"]);
+}
+
+#[test]
+fn edge_density_counts_pixels_unlike_the_one_right_or_below() {
+    let p = preset();
+    assert!(measured(2, &[0, 0, 0, 0], &p.palette, &[]).edges == 0);
+    // A 2 x 2 checker: every pixel but the bottom right has a different neighbour right or below.
+    assert!(measured(2, &[0, 0x111111, 0x111111, 0], &p.palette, &[]).edges == 3);
+    // One stripe down the middle of a 3 x 2 image: the left column differs to its right, the middle too.
+    assert!(measured(3, &[0, 0x111111, 0, 0, 0x111111, 0], &p.palette, &[]).edges == 4);
+}
+
+#[test]
+fn the_horizon_is_the_largest_row_step_and_must_sit_near_the_presets() {
+    let mut p = preset();
+    // Rows 0 to 5 light, 6 to 9 dark: the step is into row 6, 0.6 of the height.
+    let mut px = Vec::new();
+    for y in 0..10 {
+        for _ in 0..4 {
+            px.push(if y < 6 { 0xcccccc } else { 0x111111 });
+        }
+    }
+    let m = measured(4, &px, &p.palette, &[]);
+    assert!(m.horizon_row == Some(6));
+    assert!(judge("s.png", &m, 10, &p).is_empty());
+    // 0.6 against 0.55 is 0.05 away: within. Against 0.38 it is 0.22 away.
+    p.camera.horizon = fx(55, 100);
+    assert!(!codes(&judge("s.png", &m, 10, &p)).contains(b"STY026"));
+    p.camera.horizon = fx(38, 100);
+    let ds = judge("s.png", &m, 10, &p);
+    let d = with(&ds, b"STY026");
+    assert!(d.message == "the horizon is at row 6, 0.6000 of the height; the preset's is 0.3799");
+    // A flat image has no horizon.
+    assert!(measured(2, &[0, 0, 0, 0], &p.palette, &[]).horizon_row.is_none());
+}
+
+#[test]
+fn hud_contrast_is_wcag_against_the_median_background_in_the_box() {
+    assert!(contrast(luminance(0xffffff), luminance(0)) == 21_000);
+    assert!(contrast(luminance(0xffffff), luminance(0x767676)) == 4542);
+    assert!(contrast(luminance(0x777777), luminance(0xffffff)) == 4478);
+    let p = preset();
+    let px = [0xffffff, 0x767676, 0x777777, 0x000000];
+    let white = HudBox { x: 0, y: 0, w: 4, h: 1, rgb: 0xffffff };
+    let m = measured(4, &px, &p.palette, &[white]);
+    // Backgrounds 0x76, 0x77, 0: the median luminance is 0x76's.
+    assert!(m.hud_contrast == [Some(4542)]);
+    // A box over grey 119 alone is under 4.5.
+    let grey = HudBox { x: 2, y: 0, w: 1, h: 1, rgb: 0xffffff };
+    let m = measured(4, &px, &p.palette, &[white, grey]);
+    assert!(m.hud_contrast == [Some(4542), Some(4478)]);
+    let ds = judge("s.png", &m, 1, &p);
+    let d = with(&ds, b"STY024");
+    assert!(d.message == "HUD box 1 has contrast 4.478, below the preset's 4.500");
+    // Two background pixels: the median is the lower, grey 118.
+    let pair = HudBox { x: 1, y: 0, w: 2, h: 1, rgb: 0xffffff };
+    assert!(measured(4, &px, &p.palette, &[pair]).hud_contrast == [Some(4542)]);
+    // A box outside the image, or holding only its text colour, has no background.
+    let outside = HudBox { x: 10, y: 10, w: 2, h: 2, rgb: 0 };
+    let only = HudBox { x: 0, y: 0, w: 1, h: 1, rgb: 0xffffff };
+    assert!(measured(4, &px, &p.palette, &[outside, only]).hud_contrast == [None, None]);
+}
+
+#[test]
+fn the_report_is_one_deterministic_json_object() {
+    let p = preset();
+    let px = [0x5e3b12, 0x000000, 0x000000, 0xffffff];
+    let m = measured(2, &px, &p.palette, &[HudBox { x: 0, y: 0, w: 2, h: 2, rgb: 0xffffff }]);
+    let mut out = Vec::new();
+    report("shots/a \"b\".png", 2, 2, &m, &mut out);
+    let want = "{\"file\":\"shots/a \\\"b\\\".png\",\"width\":2,\"height\":2,\"palette_conformance\":1.0000,\
+                \"gold_share\":0.2500,\"dark_share\":0.5000,\"highlight_share\":0.2500,\"edge_density\":0.7500,\
+                \"horizon_row\":1,\"horizon\":0.5000,\"hud_contrast\":21.000}";
+    assert!(String::from_utf8(out).unwrap() == want);
+    let mut out = Vec::new();
+    report("f.png", 1, 1, &measured(1, &[0], &p.palette, &[]), &mut out);
+    assert!(String::from_utf8(out).unwrap().ends_with(",\"horizon_row\":null,\"horizon\":null,\"hud_contrast\":null}"));
+}
+
+#[test]
+fn sidecars_give_their_hud_boxes() {
+    let s = b"{\"tick\":60,\"camera\":{\"pos\":[0,1,2],\"target\":[0,0,0],\"fov\":60,\"near\":0.1,\"far\":500},\
+              \"scale\":2,\"hud_boxes\":[{\"x\":-4,\"y\":8,\"w\":40,\"h\":9,\"color\":\"#f4efe2ff\"}],\"draws\":3,\"tris\":12}";
+    let boxes = hud_boxes(s).unwrap();
+    assert!(boxes == [HudBox { x: -4, y: 8, w: 40, h: 9, rgb: 0xf4efe2 }]);
+    assert!(hud_boxes(b"{\"hud_boxes\":[]}").unwrap().is_empty());
+    assert!(hud_boxes(b"not json").unwrap_err() == "the sidecar is not JSON");
+    let bad = hud_boxes(b"{\"hud_boxes\":[{\"x\":0,\"y\":0,\"w\":1,\"h\":1,\"color\":\"#fff\"}]}").unwrap_err();
+    assert!(bad == "hud_boxes[0].color is `#rrggbbaa`, not `#fff`");
+    assert!(hud_boxes(b"{\"tick\":1}").is_err());
+}
+
+#[test]
+fn review_decodes_the_png_reads_its_sidecar_and_judges_it() {
+    let p = preset();
+    let (w, h, rgba) = image(2, &[0x000000, 0x111111, 0x5e3b12, 0x123456]);
+    let mut png = Vec::new();
+    assert!(pngenc::encode_rgba8(w, h, &rgba, &mut png).is_ok());
+    let mut out = Vec::new();
+    let ds = review("a.png", &png, None, &p, &mut out);
+    // Row 1 of 2 is 0.5 down, 0.1 from the preset's 0.6.
+    assert!(codes(&ds) == [*b"STY020", *b"STY026"]);
+    let line = String::from_utf8(out).unwrap();
+    assert!(line.starts_with("{\"file\":\"a.png\",\"width\":2,\"height\":2,\"palette_conformance\":0.7500,\"gold_share\":0.2500,"));
+    // The sidecar's boxes reach the contrast.
+    let sidecar = b"{\"hud_boxes\":[{\"x\":0,\"y\":0,\"w\":2,\"h\":1,\"color\":\"#000000ff\"}]}";
+    let mut out = Vec::new();
+    let _ = review("a.png", &png, Some(&sidecar[..]), &p, &mut out);
+    assert!(String::from_utf8(out).unwrap().ends_with(",\"hud_contrast\":1.112}"));
+    // A file that isn't a PNG gives its PNG code, a bad sidecar CLI004, and neither writes an object.
+    let mut out = Vec::new();
+    let ds = review("b.png", b"GIF89a", None, &p, &mut out);
+    assert!(codes(&ds) == [*b"PNG001"] && with(&ds, b"PNG001").file == "b.png" && out.is_empty());
+    let ds = review("a.png", &png, Some(&b"{}"[..]), &p, &mut out);
+    assert!(codes(&ds) == [*b"CLI004"] && with(&ds, b"CLI004").file == "a.png.json" && out.is_empty());
+}
