@@ -7,5 +7,5 @@
 #[unconfined]
 #[partial]
 fn main() -> u8 {
-    gc_game::cli("gilt_coast_headless")
+    gc_game::cli("gilt_coast_headless", &mut mimesis_cli::NoGpu)
 }

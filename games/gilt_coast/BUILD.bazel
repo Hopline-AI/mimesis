@@ -43,12 +43,14 @@ rattle_binary(
     srcs = ["main/gilt_coast.rt"],
     axioms = ["platform_ffi::*"],
     cc_deps = ["//platform:shim_sdl3"],
+    foreign_stack = 2097152,
     # The package's proofs/Invariants.antt is gc_game's.
     proofs = ["proofs/Lib.antt"],
     root = "main/gilt_coast.rt",
     deps = [
         ":gc_game",
         "//engine/platform_ffi:platform_ffi_sdl",
+        "//tools/mimesis/gpu:mimesis_gpu",
         "@rattle//library/std",
     ],
 )
@@ -63,6 +65,7 @@ rattle_binary(
     deps = [
         ":gc_game",
         "//engine/platform_ffi:platform_ffi_null",
+        "//tools/mimesis:mimesis_cli",
         "@rattle//library/std",
     ],
 )
@@ -103,12 +106,34 @@ sh_test(
     data = [":gilt_coast_headless"],
 )
 
+# gilt_coast renders the attract race offscreen on lavapipe, the same PNG run after run; gilt_coast_headless doesn't.
+sh_test(
+    name = "screenshot_test",
+    size = "small",
+    srcs = ["tests/screenshot_test.sh"],
+    args = [
+        "$(rootpath :gilt_coast)",
+        "$(rootpath :gilt_coast_headless)",
+    ],
+    data = GAME_DIR + [
+        ":gilt_coast",
+        ":gilt_coast_headless",
+    ],
+    env = {
+        "SDL_AUDIO_DRIVER": "dummy",
+        "SDL_VIDEO_DRIVER": "offscreen",
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    },
+)
+
 test_suite(
     name = "tests",
     tests = [
         ":boot_test",
         ":headless_deps_test",
         ":headless_test",
+        ":screenshot_test",
         ":unit",
     ],
 )

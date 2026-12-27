@@ -18,7 +18,7 @@ pub use flow::racing;
 pub use riders::{read_riders, Rival, NAME_MAX, RIVALS};
 
 use components::BikeTuning;
-use mimesis_cli::{game_data_unreadable, game_dir, run_cli, GameInfo, NoGame};
+use mimesis_cli::{game_data_unreadable, game_dir, run_cli_gpu, GameInfo, Gpu, NoGame};
 use sim_bike::read_tuning;
 use sim_race::Course;
 use std::string::String;
@@ -100,11 +100,12 @@ fn first(ds: &[diag::Diagnostic]) -> String {
     }
 }
 
-/// The command line of the binary called `name`, run on this process's arguments: its exit status. A command that
-/// runs the game loads the game's data from its game directory first; any other runs without it.
+/// The command line of the binary called `name`, which renders with `gpu`, run on this process's arguments: its exit
+/// status. A command that runs the game loads the game's data from its game directory first; any other runs without
+/// it.
 #[unconfined]
 #[partial]
-pub fn cli(name: &'static str) -> u8 {
+pub fn cli<Gp: Gpu>(name: &'static str, gpu: &mut Gp) -> u8 {
     let mut owned: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -116,9 +117,9 @@ pub fn cli(name: &'static str) -> u8 {
     }
     let info = GameInfo { name, ..INFO };
     let status = match game_dir(&argv) {
-        None => run_cli(&mut NoGame {}, &info, &argv),
+        None => run_cli_gpu(&mut NoGame {}, gpu, &info, &argv),
         Some(dir) => match GcGame::load(dir) {
-            Ok(mut game) => run_cli(&mut game, &info, &argv),
+            Ok(mut game) => run_cli_gpu(&mut game, gpu, &info, &argv),
             Err((file, why)) => game_data_unreadable(&argv, file, &why),
         },
     };
