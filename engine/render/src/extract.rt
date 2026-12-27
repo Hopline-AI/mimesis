@@ -1,0 +1,288 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Extract (specs/0007-render-audio.md, "Extract and encode"): what a frame draws, read from the world at a moment
+//! between the last two ticks. `snapshot_tick` runs after each fixed step and keeps each entity's pose; `extract`
+//! blends the pose kept one step earlier with the world's at `alpha`, in fixed point, and converts the result to a
+//! float matrix with the lanes conversion. It never writes to the world, and once its lists have room it never
+//! allocates. Where the world has more than one camera or singleton light, the lowest entity index wins, so the
+//! choice doesn't depend on the order entities were spawned in; `encode` sorts the meshes.
+
+use components::{Ambient, AssetRef, Camera, DirLight, Fog, Sky};
+use ecs::{Entity, SparseSet};
+use engine_lanes::Mat4;
+use fixed::{Fx, Vec3};
+use fixed_geom::{Mat4 as FixedMat4, Quat};
+use std::vec::Vec;
+use world::World;
+
+use crate::lights::WorldSpot;
+
+/// One mesh to draw: its entity, what it shows, and its world matrix at the frame's moment.
+#[derive(Clone, Copy)]
+pub struct MeshItem {
+    pub entity: Entity,
+    pub mesh: AssetRef,
+    pub material: u16,
+    pub tint: u32,
+    pub model: [f32; 16],
+}
+
+/// What a frame draws. `extract` fills it again each frame, keeping its lists' room.
+#[derive(Drop)]
+pub struct RenderList {
+    pub meshes: Vec<MeshItem>,
+    pub spots: Vec<WorldSpot>,
+    pub camera: Option<Camera>,
+    pub sun: Option<DirLight>,
+    pub ambient: Option<Ambient>,
+    pub fog: Option<Fog>,
+    pub sky: Option<Sky>,
+    /// How many `DirLight`, `Ambient`, `Fog` and `Sky` components the world has, for `singletons` (RND001).
+    pub singletons: [usize; 4],
+}
+
+impl RenderList {
+    /// An empty list with room for `meshes` meshes and `spots` spot lights.
+    pub fn with_capacity(meshes: usize, spots: usize) -> RenderList {
+        RenderList {
+            meshes: Vec::with_capacity(meshes),
+            spots: Vec::with_capacity(spots),
+            camera: None,
+            sun: None,
+            ambient: None,
+            fog: None,
+            sky: None,
+            singletons: [0; 4],
+        }
+    }
+
+    #[total]
+    fn clear(&mut self) {
+        self.meshes.clear();
+        self.spots.clear();
+        self.camera = None;
+        self.sun = None;
+        self.ambient = None;
+        self.fog = None;
+        self.sky = None;
+        self.singletons = [0; 4];
+    }
+}
+
+/// An entity's place in the world: its `GlobalTransform` if it has one, else its `Transform`.
+#[derive(Clone, Copy)]
+struct Pose {
+    pos: Vec3,
+    rot: Quat,
+    scale: Fx,
+}
+
+const IDENTITY: Pose = Pose { pos: Vec3::ZERO, rot: Quat::IDENTITY, scale: Fx::ONE };
+
+/// The poses and camera of the last two ticks, by entity index.
+#[derive(Drop)]
+pub struct Interp {
+    /// One step before `now`.
+    before: Vec<Option<(Entity, Pose)>>,
+    now: Vec<Option<(Entity, Pose)>>,
+    camera_before: Option<(Entity, Camera)>,
+    camera_now: Option<(Entity, Camera)>,
+}
+
+impl Interp {
+    /// Room for entity indices below `entities`; poses of entities past that are never blended.
+    pub fn new(entities: u32) -> Interp {
+        let mut before = Vec::with_capacity(entities as usize);
+        let mut now = Vec::with_capacity(entities as usize);
+        for _ in 0..entities {
+            before.push(None);
+            now.push(None);
+        }
+        Interp { before, now, camera_before: None, camera_now: None }
+    }
+}
+
+/// The entity's pose in `w`, if it has a transform.
+#[total]
+fn pose(w: &World, e: Entity) -> Option<Pose> {
+    if let Some(g) = w.global_transform.get(e) {
+        return Some(Pose { pos: g.pos, rot: g.rot, scale: g.scale });
+    }
+    match w.transform.get(e) {
+        Some(t) => Some(Pose { pos: t.pos, rot: t.rot, scale: t.scale }),
+        None => None,
+    }
+}
+
+/// Whether `a` and `b` are the same entity, not two that shared an index at different times.
+#[total]
+fn same(a: Entity, b: Entity) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+/// The value of the lowest entity index in `set`, with its entity, if the set has any.
+#[total]
+fn lowest<T: Copy>(set: &SparseSet<T>) -> Option<(Entity, T)> {
+    let mut best: Option<(Entity, T)> = None;
+    for i in 0..set.len() {
+        let e = set.owner_at(i);
+        let lower = match best {
+            Some((b, _)) => e.index < b.index,
+            None => true,
+        };
+        if lower {
+            best = Some((e, *set.value_at(i)));
+        }
+    }
+    best
+}
+
+/// The value alone.
+#[total]
+fn only<T: Copy>(v: Option<(Entity, T)>) -> Option<T> {
+    match v {
+        Some((_, x)) => Some(x),
+        None => None,
+    }
+}
+
+/// Keeps the world's poses and camera after a fixed step, and moves the ones kept before back a step.
+#[total]
+pub fn snapshot_tick(w: &World, interp: &mut Interp) {
+    for k in 0..interp.now.len() {
+        let kept = match interp.now.get(k) {
+            Some(slot) => *slot,
+            None => None,
+        };
+        if let Some(slot) = interp.before.get_mut(k) {
+            *slot = kept;
+        }
+        if let Some(slot) = interp.now.get_mut(k) {
+            *slot = None;
+        }
+    }
+    for i in 0..w.transform.len() {
+        keep(w, w.transform.owner_at(i), interp);
+    }
+    for i in 0..w.global_transform.len() {
+        keep(w, w.global_transform.owner_at(i), interp);
+    }
+    interp.camera_before = interp.camera_now;
+    interp.camera_now = lowest(&w.camera);
+}
+
+#[total]
+fn keep(w: &World, e: Entity, interp: &mut Interp) {
+    let p = pose(w, e);
+    if let Some(slot) = interp.now.get_mut(e.index as usize) {
+        *slot = match p {
+            Some(p) => Some((e, p)),
+            None => None,
+        };
+    }
+}
+
+/// `a` to `b` at `t`, raw 0 to 65,536.
+#[total]
+fn lerp(a: Fx, b: Fx, t: i64) -> Fx {
+    let t = if t < 0 { 0 } else if t > 65536 { 65536 } else { t };
+    let d = b.raw as i64 - a.raw as i64;
+    let v = a.raw as i64 + ((d * t) >> 16);
+    Fx { raw: if v < i32::MIN as i64 { i32::MIN } else if v > i32::MAX as i64 { i32::MAX } else { v as i32 } }
+}
+
+#[total]
+fn lerp3(a: Vec3, b: Vec3, t: i64) -> Vec3 {
+    Vec3 { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), z: lerp(a.z, b.z, t) }
+}
+
+/// The entity's pose at `alpha` between the kept pose of the step before and `now`. An entity that wasn't there a
+/// step before, or whose index belonged to another entity then, is where it is now.
+#[total]
+fn blended(interp: &Interp, e: Entity, now: Pose, alpha: Fx) -> Pose {
+    let before = match interp.before.get(e.index as usize) {
+        Some(slot) => *slot,
+        None => None,
+    };
+    let Some((owner, p)) = before else {
+        return now;
+    };
+    if !same(owner, e) {
+        return now;
+    }
+    let t = if alpha.raw < 0 { 0 } else if alpha.raw > 65536 { 65536 } else { alpha.raw };
+    Pose {
+        pos: lerp3(p.pos, now.pos, t as i64),
+        rot: Quat::nlerp(p.rot, now.rot, Fx { raw: t }),
+        scale: lerp(p.scale, now.scale, t as i64),
+    }
+}
+
+#[total]
+fn matrix(p: Pose) -> [f32; 16] {
+    Mat4::from_fixed(&FixedMat4::from_trs(p.pos, p.rot, p.scale)).to_array()
+}
+
+/// Fills `out` with what the world draws at `alpha` (0 to 1) between the last two ticks `snapshot_tick` kept.
+#[total]
+pub fn extract(w: &World, interp: &Interp, alpha: Fx, out: &mut RenderList) {
+    out.clear();
+    let t = if alpha.raw < 0 { 0 } else if alpha.raw > 65536 { 65536 } else { alpha.raw as i64 };
+    for i in 0..w.mesh_renderer.len() {
+        let e = w.mesh_renderer.owner_at(i);
+        let Some(now) = pose(w, e) else {
+            continue;
+        };
+        let m = w.mesh_renderer.value_at(i);
+        out.meshes.push(MeshItem {
+            entity: e,
+            mesh: m.mesh,
+            material: m.material,
+            tint: m.tint,
+            model: matrix(blended(interp, e, now, alpha)),
+        });
+    }
+    for i in 0..w.spot_light.len() {
+        let e = w.spot_light.owner_at(i);
+        let s = w.spot_light.value_at(i);
+        let now = match pose(w, e) {
+            Some(p) => p,
+            None => IDENTITY,
+        };
+        let p = blended(interp, e, now, alpha);
+        out.spots.push(WorldSpot {
+            entity: e.index,
+            pos: FixedMat4::from_trs(p.pos, p.rot, p.scale).transform_point(s.offset),
+            dir: p.rot.rotate(s.dir),
+            color: s.color,
+            range: s.range,
+            inner_deg: s.inner_deg,
+            outer_deg: s.outer_deg,
+        });
+    }
+    out.camera = match lowest(&w.camera) {
+        Some((e, now)) => match interp.camera_before {
+            Some((b, before)) => {
+                if same(b, e) {
+                    Some(Camera {
+                        pos: lerp3(before.pos, now.pos, t),
+                        target: lerp3(before.target, now.target, t),
+                        fov: now.fov,
+                        near: now.near,
+                        far: now.far,
+                    })
+                } else {
+                    Some(now)
+                }
+            }
+            None => Some(now),
+        },
+        None => None,
+    };
+    out.sun = only(lowest(&w.dir_light));
+    out.ambient = only(lowest(&w.ambient));
+    out.fog = only(lowest(&w.fog));
+    out.sky = only(lowest(&w.sky));
+    out.singletons = [w.dir_light.len(), w.ambient.len(), w.fog.len(), w.sky.len()];
+}
