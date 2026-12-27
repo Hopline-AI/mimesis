@@ -4,8 +4,10 @@
 //! The `mimesis` command line as a library (specs/0010-agent-interface.md, "CLI"). A game's binary calls `run_cli`
 //! with its `Game` and `GameInfo`, and //tools/mimesis:mimesis calls it with `NoGame` for the commands that need no
 //! game. `mcp` serves the MCP server (tools/mcp), `replay` plays replays (cmd_replay) and `headless` steps the game
-//! with no window (cmd_headless), `golden` reads golden-image cases (cmd_golden) and `review` measures screenshots
-//! against a style preset (cmd_review); every other command is a stub for now, which reports CLI003.
+//! with no window (cmd_headless), `screenshot` renders the game at a tick (cmd_screenshot), `golden` reads
+//! golden-image cases (cmd_golden) and `review` measures screenshots against a style preset (cmd_review); every other
+//! command is a stub for now, which reports CLI003. Rendering needs the binary's `Gpu` (shot), which a binary that
+//! renders passes to `run_cli_gpu`; `run_cli` passes `NoGpu`.
 //!
 //! Exit status: 0 ok, 1 an error diagnostic, 2 a usage error (CLI001, CLI002), 3 an internal fault (CLI900).
 
@@ -15,10 +17,13 @@ mod cmd_headless;
 mod cmd_mcp;
 mod cmd_replay;
 mod cmd_review;
+mod cmd_screenshot;
+mod shot;
 
 pub use args::{distance, owner, parse, ArgError, Command, Flag, Parsed, COMMANDS, GLOBAL};
 pub use cmd_replay::HASH_STRIDE;
 pub use scene::FileMap;
+pub use shot::{orbit, shoot, view, Gpu, NoGpu, Shot, View, DEFAULTS};
 
 use agent_diag::Entry;
 use app::{Actions, Game};
@@ -94,12 +99,19 @@ pub struct Outcome {
 /// Only reading the files the command needs and writing what it prints are unconfined; `run` does the rest.
 #[unconfined]
 pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
+    run_cli_gpu(game, &mut NoGpu, info, argv)
+}
+
+/// `run_cli` for a binary that renders, with its GPU.
+#[unconfined]
+pub fn run_cli_gpu<G: Game, Gp: Gpu>(game: &mut G, gpu: &mut Gp, info: &GameInfo, argv: &[&[u8]]) -> i32 {
     let files = cmd_replay::preload(argv, info);
-    let mut o = run(game, info, argv, &files);
+    let mut o = run_gpu(game, gpu, info, argv, &files);
     if o.serve && cmd_mcp::serve(game, info) {
         return OK;
     }
     let writes = core::mem::take(&mut o.writes);
+    let mut unwritten = false;
     for (path, bytes) in writes.iter() {
         let written = match core::str::from_utf8(path) {
             Ok(p) => std::fs::write(p, bytes).is_ok(),
@@ -110,7 +122,12 @@ pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
             let fix = "check that its directory exists and can be written".to_string();
             report(&mut o, has(argv, "--json"), Code::Unwritable, 0, message, fix);
             o.status = ERROR;
+            unwritten = true;
         }
+    }
+    // Results that name files which weren't written would read as success.
+    if unwritten {
+        o.out.clear();
     }
     let _ = std::io::stdout().write_all(&o.out);
     let _ = std::io::stderr().write_all(&o.err);
@@ -119,6 +136,11 @@ pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
 
 /// What `run_cli` does, with the files it reads given in `files` and its output kept rather than written.
 pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileMap) -> Outcome {
+    run_gpu(game, &mut NoGpu, info, argv, files)
+}
+
+/// What `run_cli_gpu` does, with the files it reads given in `files` and its output kept rather than written.
+pub fn run_gpu<G: Game, Gp: Gpu>(game: &mut G, gpu: &mut Gp, info: &GameInfo, argv: &[&[u8]], files: &FileMap) -> Outcome {
     let mut o = Outcome { status: OK, out: Vec::new(), err: Vec::new(), serve: false, writes: Vec::new() };
     let binary = if info.name.is_empty() { "mimesis" } else { info.name };
     // Diagnostics are JSON when asked for anywhere on the line, even if it doesn't parse.
@@ -172,7 +194,11 @@ pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileM
         return o;
     }
     if c == Command::Headless {
-        cmd_headless::headless(&mut o, game, info, &p, argv, files, binary);
+        cmd_headless::headless(&mut o, game, gpu, info, &p, argv, files, binary);
+        return o;
+    }
+    if c == Command::Screenshot {
+        cmd_screenshot::screenshot(&mut o, game, gpu, info, &p, argv, files, binary);
         return o;
     }
     let message = format!("`{binary} {}` is not implemented yet", c.name());
@@ -340,5 +366,7 @@ mod headless_tests;
 mod golden_tests;
 #[cfg(test)]
 mod review_tests;
+#[cfg(test)]
+mod screenshot_tests;
 #[cfg(test)]
 mod tests;

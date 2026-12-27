@@ -224,6 +224,7 @@ assert d == {"tick": 600, "state_hash": sys.argv[1], "screenshots": []}, d' "$(h
     || fail "headless --replay: not the replay's h line"
   [[ $(cat "$tmp/h.txt") == "$(h 600)" ]] || fail "headless --hash-out: wrote $(cat "$tmp/h.txt")"
   golden 1 CLI005 headless engine/app/testdata --ticks 1 --hash-out "$tmp/none/h.txt"
+  [[ -z $out ]] || fail "headless --hash-out: printed a result though the hash wasn't written"
   golden 1 CLI004 headless "$tmp/none" --ticks 1
   golden 2 CLI001 headless engine/app/testdata
 fi

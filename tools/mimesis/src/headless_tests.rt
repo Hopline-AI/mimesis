@@ -100,16 +100,18 @@ fn headless_reports_what_it_cant_do() {
         let o = headless(words, &files());
         assert!(o.status == USAGE && has(&o.err, "CLI001") && has(&o.err, message) && o.out.is_empty());
     }
-    // Rendering isn't in the command line yet.
-    let rendering = [
-        &["headless", "scenes", "--ticks", "5", "--screenshot", "5:x.png"][..],
+    // Capturing isn't in the command line yet.
+    let capture = [
         &["headless", "scenes", "--ticks", "5", "--capture-rgb", "-"][..],
         &["headless", "scenes", "--ticks", "5", "--capture-wav", "x.wav"][..],
     ];
-    for words in rendering {
+    for words in capture {
         let o = headless(words, &files());
-        assert!(o.status == ERROR && has(&o.err, "CLI003") && has(&o.err, "needs rendering"));
+        assert!(o.status == ERROR && has(&o.err, "CLI003") && has(&o.err, "captures frames"));
     }
+    // A screenshot needs a binary that renders, which `run` isn't.
+    let o = headless(&["headless", "scenes", "--ticks", "5", "--screenshot", "5:x.png"], &files());
+    assert!(o.status == USAGE && has(&o.err, "CLI001") && has(&o.err, "`draw` renders nothing, so it can't take `--screenshot`"));
     // --no-render is fine: nothing renders.
     assert!(headless(&["headless", "scenes", "--ticks", "5", "--no-render"], &files()).status == OK);
     // The scene: missing, broken, or not named by the game.

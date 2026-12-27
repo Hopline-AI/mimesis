@@ -1,0 +1,112 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `screenshot` (specs/0010-agent-interface.md, "CLI"): steps the game to `--tick` as `headless` does, from its
+//! scene or a `--replay`, and renders that world to the PNG at `--out` with its sidecar at `<out>.json` (0007),
+//! scaled `--scale` times (1 to 8, 1 if not given), from `--camera game`, `orbit` or `<px,py,pz:tx,ty,tz>` (`game`
+//! if not given). It prints the tick, the state hash and the PNG's path. It needs a binary that renders. `--debug`
+//! reports CLI003 until the encoder draws engine/hud's debug lines into its passes, and `--preset` until presets
+//! reach the renderer (#152).
+
+use crate::args::{Command, Parsed};
+use crate::cmd_headless::{no_gpu, shoot_to, start, step};
+use crate::cmd_replay::{hex, line, number, text};
+use crate::shot::{view, Gpu, View};
+use crate::{report, Code, GameInfo, Outcome, ERROR, USAGE};
+use app::{state_hash, Game, InputMapper};
+use scene::FileMap;
+use std::string::String;
+
+fn synopsis(binary: &str) -> String {
+    format!(
+        "`{binary} screenshot <game-dir> --tick <n> --out <f.png> [--replay <f>] \
+         [--camera game|orbit|<px,py,pz:tx,ty,tz>] [--scale <n>]`"
+    )
+}
+
+/// `screenshot`, with the files it reads from `files` and the binary's `gpu`.
+pub(crate) fn screenshot<G: Game, Gp: Gpu>(
+    o: &mut Outcome,
+    game: &mut G,
+    gpu: &mut Gp,
+    info: &GameInfo,
+    p: &Parsed,
+    argv: &[&[u8]],
+    files: &FileMap,
+    binary: &str,
+) {
+    let l = line(argv, p, Command::Screenshot);
+    let usage = |o: &mut Outcome, message: String| {
+        report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+        o.status = USAGE;
+    };
+    for (name, what) in [("--debug", "engine/hud's debug lines in the frame, which the encoder doesn't draw yet"), ("--preset", "presets in the renderer, which #152 adds")] {
+        if l.flag(argv, name).is_some() {
+            let message = format!("`{binary} screenshot {name}` needs {what}");
+            let fix = format!("{} renders with the engine's default look now", synopsis(binary));
+            report(o, p.json, Code::NotYet, 0, message, fix);
+            o.status = ERROR;
+            return;
+        }
+    }
+    let (Some(dir), 1) = (l.op(argv, 0), l.ops.len()) else {
+        usage(o, format!("`{binary} screenshot` takes one game directory"));
+        return;
+    };
+    let value = |name: &str| l.flag(argv, name).and_then(|v| v).and_then(|i| argv.get(i).copied());
+    let Some(ticks) = value("--tick").and_then(number) else {
+        usage(o, format!("`{binary} screenshot` needs `--tick`, a whole number: the tick to render"));
+        return;
+    };
+    let Some(out) = value("--out") else {
+        usage(o, format!("`{binary} screenshot` needs `--out`: the PNG to write"));
+        return;
+    };
+    let scale = match value("--scale") {
+        None => 1,
+        Some(s) => match number(s) {
+            Some(n) if (1..=8).contains(&n) => n as u32,
+            _ => {
+                usage(o, format!("`--scale` is a whole number from 1 to 8, not `{}`", text(s)));
+                return;
+            }
+        },
+    };
+    let v = match value("--camera") {
+        None => View::Game,
+        Some(c) => match view(c) {
+            Some(v) => v,
+            None => {
+                let message = format!("`--camera` is `game`, `orbit` or `<px,py,pz:tx,ty,tz>` in metres, not `{}`", text(c));
+                usage(o, message);
+                return;
+            }
+        },
+    };
+    if !gpu.renders() {
+        no_gpu(o, p.json, binary, "take a screenshot");
+        return;
+    }
+    let Some((mut replay, mut world)) = start(o, info, p, files, binary, dir, value("--replay"), 0) else {
+        return;
+    };
+    let mut mapper = InputMapper::new();
+    let mut i: u64 = 0;
+    while i < ticks {
+        step(game, &mut world, &mut mapper, &mut replay);
+        i += 1;
+    }
+    if !shoot_to(o, p.json, gpu, &world, v, scale, out) {
+        return;
+    }
+    if !p.quiet {
+        let hash = hex(state_hash(&world));
+        let s = if p.json {
+            let path = String::from_utf8_lossy(&json::write(&json::string(&text(out)))).into_owned();
+            format!("{{\"tick\":{},\"state_hash\":\"{hash}\",\"screenshots\":[{path}]}}\n", world.tick)
+        } else {
+            format!("tick {}\nstate_hash {hash}\nscreenshot {}\n", world.tick, text(out))
+        };
+        o.out.extend_from_slice(s.as_bytes());
+    }
+}
