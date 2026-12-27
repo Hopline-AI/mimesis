@@ -12,7 +12,7 @@ use world::World;
 
 /// A game whose state depends on its input: a draw from the world's `Rng` each tick at half throttle or more.
 #[derive(Drop)]
-struct Draw {}
+pub(crate) struct Draw {}
 
 impl Game for Draw {
     fn step(&mut self, w: &mut World, input: &Actions, _f: &Frame) {
@@ -22,21 +22,21 @@ impl Game for Draw {
     }
 }
 
-const SCENE: &[u8] = b"mimesis-scene 1\nentity a from \"../prefabs/p.scene\"\n";
+pub(crate) const SCENE: &[u8] = b"mimesis-scene 1\nentity a from \"../prefabs/p.scene\"\n";
 const PREFAB: &[u8] = b"mimesis-scene 1\nentity p\n  Transform pos=(1,0,0)\n";
-const TICKS: u64 = 1250;
+pub(crate) const TICKS: u64 = 1250;
 
 /// A replay of 1,250 ticks of `Draw` from `SCENE`, and the state hash after ticks 120, 600 and 1,200 and the last.
 #[derive(Drop)]
-struct Recorded {
-    bytes: Vec<u8>,
+pub(crate) struct Recorded {
+    pub(crate) bytes: Vec<u8>,
     at120: u64,
     at600: u64,
-    at1200: u64,
-    last: u64,
+    pub(crate) at1200: u64,
+    pub(crate) last: u64,
 }
 
-fn files() -> FileMap {
+pub(crate) fn files() -> FileMap {
     let mut f = FileMap::new();
     f.insert(b"scenes/s.scene", SCENE);
     f.insert(b"prefabs/p.scene", PREFAB);
@@ -53,7 +53,12 @@ fn start() -> World {
     w
 }
 
-fn recorded() -> Recorded {
+/// The throttle the recording holds at tick `t`: full for 3 ticks in 7.
+pub(crate) fn recorded_throttle(t: u64) -> u8 {
+    if t % 7 < 3 { 255 } else { 0 }
+}
+
+pub(crate) fn recorded() -> Recorded {
     let mut path = Vec::new();
     path.extend_from_slice(b"scenes/s.scene");
     let mut commit = Vec::new();
@@ -66,7 +71,7 @@ fn recorded() -> Recorded {
     let mut rec = Recorder::new(meta);
     let mut out = Recorded { bytes: Vec::new(), at120: 0, at600: 0, at1200: 0, last: 0 };
     for t in 1..(TICKS + 1) {
-        let throttle = if t % 7 < 3 { 255 } else { 0 };
+        let throttle = recorded_throttle(t);
         let f = InputFrame { keys: 0, steer: 0, throttle, brake: 0 };
         tick(&mut game, &mut w, &mut mapper, f);
         rec.push(f, &w);
@@ -83,7 +88,7 @@ fn recorded() -> Recorded {
     out
 }
 
-fn line(words: &[&'static str]) -> Vec<&'static [u8]> {
+pub(crate) fn line(words: &[&'static str]) -> Vec<&'static [u8]> {
     let mut v: Vec<&'static [u8]> = Vec::new();
     for w in words {
         v.push(w.as_bytes());
@@ -91,13 +96,13 @@ fn line(words: &[&'static str]) -> Vec<&'static [u8]> {
     v
 }
 
-const INFO: GameInfo = GameInfo { name: "draw", input_map: "", presets: &[] };
+const INFO: GameInfo = GameInfo { name: "draw", input_map: "", presets: &[], scene: "" };
 
 fn replay(words: &[&'static str], files: &FileMap) -> Outcome {
     run(&mut Draw {}, &INFO, &line(words), files)
 }
 
-fn has(bytes: &[u8], text: &str) -> bool {
+pub(crate) fn has(bytes: &[u8], text: &str) -> bool {
     let t = text.as_bytes();
     bytes.windows(t.len()).any(|w| w == t)
 }
@@ -122,7 +127,7 @@ fn swapped(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
     out
 }
 
-fn hex(h: u64) -> String {
+pub(crate) fn hex(h: u64) -> String {
     format!("{h:#018x}")
 }
 

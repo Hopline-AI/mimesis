@@ -24,6 +24,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="cli002"></a>CLI002 | error | unknown flag |
 | <a id="cli003"></a>CLI003 | error | command not implemented yet |
 | <a id="cli004"></a>CLI004 | error | a file the command needs can't be read |
+| <a id="cli005"></a>CLI005 | error | a file the command writes can't be written |
 | <a id="cli900"></a>CLI900 | error | internal fault |
 | <a id="ecs001"></a>ECS001 | error | component set full |
 | <a id="ecs002"></a>ECS002 | error | entity beyond the world's capacity |

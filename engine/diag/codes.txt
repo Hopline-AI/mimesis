@@ -10,6 +10,7 @@ CLI001 error usage error
 CLI002 error unknown flag
 CLI003 error command not implemented yet
 CLI004 error a file the command needs can't be read
+CLI005 error a file the command writes can't be written
 CLI900 error internal fault
 ECS001 error component set full
 ECS002 error entity beyond the world's capacity

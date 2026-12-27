@@ -3,12 +3,13 @@
 
 //! The `mimesis` command line as a library (specs/0010-agent-interface.md, "CLI"). A game's binary calls `run_cli`
 //! with its `Game` and `GameInfo`, and //tools/mimesis:mimesis calls it with `NoGame` for the commands that need no
-//! game. `mcp` serves the MCP server (tools/mcp) and `replay` plays replays (cmd_replay); every other command is a
-//! stub for now, which reports CLI003.
+//! game. `mcp` serves the MCP server (tools/mcp), `replay` plays replays (cmd_replay) and `headless` steps the game
+//! with no window (cmd_headless); every other command is a stub for now, which reports CLI003.
 //!
 //! Exit status: 0 ok, 1 an error diagnostic, 2 a usage error (CLI001, CLI002), 3 an internal fault (CLI900).
 
 pub mod args;
+mod cmd_headless;
 mod cmd_mcp;
 mod cmd_replay;
 
@@ -36,6 +37,8 @@ enum Code {
     NotYet,
     /// CLI004
     Unreadable,
+    /// CLI005
+    Unwritable,
     /// CLI900
     Fault,
 }
@@ -54,10 +57,13 @@ pub struct GameInfo {
     pub input_map: &'static str,
     /// The style presets the game ships (0011).
     pub presets: &'static [&'static str],
+    /// The scene `headless` starts from, inside the game directory, as `scenes/attract.scene`; empty if the game has
+    /// none, and then `headless` needs a replay.
+    pub scene: &'static str,
 }
 
 /// The `GameInfo` of a binary with no game.
-pub const NO_GAME: GameInfo = GameInfo { name: "", input_map: "", presets: &[] };
+pub const NO_GAME: GameInfo = GameInfo { name: "", input_map: "", presets: &[], scene: "" };
 
 /// The `Game` of a binary with no game. Its step does nothing, and no command that steps a game reaches it.
 #[derive(Drop)]
@@ -77,16 +83,31 @@ pub struct Outcome {
     /// The command is `mcp`, which only `run_cli` can serve. It exits 0 when the input ends; if a stream fails, it
     /// prints `err`, which then holds CLI900, and exits with `status`.
     pub serve: bool,
+    /// The files to write, each a path and its bytes, which `run_cli` writes before it prints.
+    pub writes: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Runs the command line `argv` (without the program's name), writes what it prints, and gives the exit status.
 /// Only reading the files the command needs and writing what it prints are unconfined; `run` does the rest.
 #[unconfined]
 pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
-    let files = cmd_replay::preload(argv);
-    let o = run(game, info, argv, &files);
+    let files = cmd_replay::preload(argv, info);
+    let mut o = run(game, info, argv, &files);
     if o.serve && cmd_mcp::serve(game, info) {
         return OK;
+    }
+    let writes = core::mem::take(&mut o.writes);
+    for (path, bytes) in writes.iter() {
+        let written = match core::str::from_utf8(path) {
+            Ok(p) => std::fs::write(p, bytes).is_ok(),
+            Err(_) => false,
+        };
+        if !written {
+            let message = format!("can't write `{}`", String::from_utf8_lossy(path));
+            let fix = "check that its directory exists and can be written".to_string();
+            report(&mut o, has(argv, "--json"), Code::Unwritable, 0, message, fix);
+            o.status = ERROR;
+        }
     }
     let _ = std::io::stdout().write_all(&o.out);
     let _ = std::io::stderr().write_all(&o.err);
@@ -95,7 +116,7 @@ pub fn run_cli<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]]) -> i32 {
 
 /// What `run_cli` does, with the files it reads given in `files` and its output kept rather than written.
 pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileMap) -> Outcome {
-    let mut o = Outcome { status: OK, out: Vec::new(), err: Vec::new(), serve: false };
+    let mut o = Outcome { status: OK, out: Vec::new(), err: Vec::new(), serve: false, writes: Vec::new() };
     let binary = if info.name.is_empty() { "mimesis" } else { info.name };
     // Diagnostics are JSON when asked for anywhere on the line, even if it doesn't parse.
     let json = has(argv, "--json");
@@ -133,6 +154,10 @@ pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileM
     }
     if c == Command::Replay {
         cmd_replay::replay(&mut o, game, &p, argv, files, binary);
+        return o;
+    }
+    if c == Command::Headless {
+        cmd_headless::headless(&mut o, game, info, &p, argv, files, binary);
         return o;
     }
     let message = format!("`{binary} {}` is not implemented yet", c.name());
@@ -218,6 +243,7 @@ fn report(o: &mut Outcome, json: bool, c: Code, col: u32, message: String, fix: 
         Code::UnknownFlag => *b"CLI002",
         Code::NotYet => *b"CLI003",
         Code::Unreadable => *b"CLI004",
+        Code::Unwritable => *b"CLI005",
         Code::Fault => *b"CLI900",
     };
     let d = Diagnostic {
@@ -293,5 +319,7 @@ fn commands(s: &mut String, game: bool) {
 
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod headless_tests;
 #[cfg(test)]
 mod tests;
