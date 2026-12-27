@@ -1,0 +1,109 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::cmd_review::preset_path;
+use crate::replay_tests::{has, line, Draw};
+use crate::*;
+use std::vec::Vec;
+
+fn review(args: &[&'static str], files: &FileMap) -> Outcome {
+    let mut words: Vec<&'static str> = Vec::new();
+    words.push("review");
+    words.extend_from_slice(args);
+    run(&mut Draw {}, &NO_GAME, &line(&words), files)
+}
+
+/// Black and white, the horizon halfway down, and bands that hold anything.
+const PRESET: &[u8] = b"mimesis-preset 1\n[palette]\ncolor #000000\ncolor #ffffff\n[camera]\nhorizon 0.5\n[review]\n\
+gold_share 0 1\ndark_share 0 1\nhighlight_share 0 1\nhud_contrast 4.5\nedge_density 0 1\n";
+
+/// A 2 x 2 PNG: #ffffff, #ffffff, #000000, #000000.
+const CLEAN: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13,
+    36, 0, 0, 0, 17, 73, 68, 65, 84, 120, 218, 99, 248, 15, 5, 12, 64, 0, 34, 254, 3, 0, 113, 160, 9, 247, 64, 20,
+    138, 165, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+/// A 2 x 2 PNG: #ffffff, #ffffff, #000000, #123456.
+const OFF: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13,
+    36, 0, 0, 0, 19, 73, 68, 65, 84, 120, 218, 99, 248, 15, 5, 12, 64, 240, 95, 200, 36, 236, 63, 0, 115, 48, 10, 147,
+    57, 214, 25, 138, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+fn files(preset: &[u8]) -> FileMap {
+    let mut f = FileMap::new();
+    f.insert(b"presets/bw.preset", preset);
+    f.insert(b"a.png", CLEAN);
+    f.insert(b"b.png", OFF);
+    f
+}
+
+#[test]
+fn a_preset_name_is_a_file_in_the_project_root() {
+    assert!(preset_path(b".", b"dusk_gold") == b"presets/dusk_gold.preset".to_vec());
+    assert!(preset_path(b"/r", b"bw") == b"/r/presets/bw.preset".to_vec());
+}
+
+#[test]
+fn review_prints_each_screenshots_metrics_and_exits_0_inside_every_band() {
+    let o = review(&["a.png", "--preset", "bw"], &files(PRESET));
+    let want = "{\"reviews\":[{\"file\":\"a.png\",\"width\":2,\"height\":2,\"palette_conformance\":1.0000,\
+                \"gold_share\":0.0000,\"dark_share\":0.5000,\"highlight_share\":0.5000,\"edge_density\":0.5000,\
+                \"horizon_row\":1,\"horizon\":0.5000,\"hud_contrast\":null}]}\n";
+    assert!(o.status == OK && o.err.is_empty() && o.out.as_slice() == want.as_bytes());
+    // The same inputs give the same bytes.
+    assert!(review(&["a.png", "--preset", "bw"], &files(PRESET)).out.as_slice() == want.as_bytes());
+}
+
+#[test]
+fn a_pixel_outside_the_palette_is_sty020_and_exits_1() {
+    let o = review(&["a.png", "b.png", "--preset", "bw"], &files(PRESET));
+    assert!(o.status == ERROR && has(&o.err, "b.png: error STY020: 1 of 4 pixels are not in the preset's palette"));
+    assert!(has(&o.out, "{\"reviews\":[{\"file\":\"a.png\"") && has(&o.out, "},{\"file\":\"b.png\""));
+    let o = review(&["--json", "b.png", "--preset", "bw"], &files(PRESET));
+    assert!(o.status == ERROR && has(&o.err, "\"code\":\"STY020\"") && has(&o.err, "\"file\":\"b.png\""));
+}
+
+#[test]
+fn a_share_outside_its_band_is_a_warning_and_exits_0() {
+    let narrow: Vec<u8> = PRESET.iter().copied().collect::<Vec<u8>>();
+    let text = String::from_utf8(narrow).unwrap_or_default().replace("dark_share 0 1", "dark_share 0 0.25");
+    let o = review(&["a.png", "--preset", "bw"], &files(text.as_bytes()));
+    assert!(o.status == OK);
+    assert!(has(&o.err, "a.png: warning STY022: dark_share is 0.5000, outside the preset's band 0.0000 to 0.2500"));
+}
+
+#[test]
+fn missing_files_are_cli004_and_the_rest_are_still_reviewed() {
+    let o = review(&["a.png", "c.png", "--preset", "bw"], &files(PRESET));
+    assert!(o.status == ERROR && has(&o.err, "error CLI004: can't read the screenshot `c.png`"));
+    assert!(has(&o.out, "{\"reviews\":[{\"file\":\"a.png\"") && !has(&o.out, "c.png"));
+    let o = review(&["a.png", "--preset", "dusk_gold"], &files(PRESET));
+    assert!(o.status == ERROR && o.out.is_empty());
+    assert!(has(&o.err, "error CLI004: can't read the preset `presets/dusk_gold.preset`"));
+    let o = review(&["--root", "/r", "a.png", "--preset", "bw"], &files(PRESET));
+    assert!(has(&o.err, "can't read the preset `/r/presets/bw.preset`"));
+}
+
+#[test]
+fn bad_presets_pngs_and_sidecars_name_their_file() {
+    let o = review(&["a.png", "--preset", "bw"], &files(b"mimesis-preset 1\n[review]\ngold_shade 0 1\n"));
+    assert!(o.status == ERROR && o.out.is_empty() && has(&o.err, "presets/bw.preset:3: error STY001"));
+    let mut f = files(PRESET);
+    f.insert(b"c.png", b"GIF89a");
+    f.insert(b"a.png.json", b"{\"tick\":1}");
+    let o = review(&["a.png", "c.png", "--preset", "bw"], &f);
+    assert!(o.status == ERROR && o.out.as_slice() == b"{\"reviews\":[]}\n");
+    assert!(has(&o.err, "c.png: error PNG001") && has(&o.err, "a.png.json: error CLI004: the sidecar `a.png.json` doesn't read"));
+}
+
+#[test]
+fn review_needs_a_screenshot_and_a_preset_and_has_no_asset_lint_yet() {
+    let o = review(&["a.png"], &files(PRESET));
+    assert!(o.status == USAGE && has(&o.err, "error CLI001: `mimesis review` takes one screenshot or more and `--preset <name>`"));
+    let o = review(&["--preset", "bw"], &files(PRESET));
+    assert!(o.status == USAGE && has(&o.err, "CLI001"));
+    let o = review(&["--assets", "assets", "--preset", "bw"], &files(PRESET));
+    assert!(o.status == ERROR && has(&o.err, "error CLI003: `mimesis review --assets` is not implemented yet"));
+}

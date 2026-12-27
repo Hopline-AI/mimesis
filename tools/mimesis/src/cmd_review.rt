@@ -1,0 +1,108 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `review` (specs/0011-quality-guardrails.md, "mimesis review: objective metrics"): `review <png>... --preset
+//! <name>` measures each screenshot, with the HUD boxes of its sidecar `<png>.json` when there is one, against the
+//! preset at `presets/<name>.preset` in the project root. It prints `{"reviews":[…]}`, one object for each
+//! screenshot that decodes, and a diagnostic for each metric outside its band (STY020 to STY026). `--assets` runs
+//! the asset lint, which isn't here yet (CLI003).
+
+use crate::args::{Command, Parsed};
+use crate::cmd_replay::{joined, line, text};
+use crate::{emit, report, Code, Outcome, ERROR, USAGE};
+use diag::Severity;
+use preset::parse_preset;
+use scene::{FileMap, Files};
+use std::string::String;
+use std::vec::Vec;
+
+/// The preset file that `--preset <name>` names, inside the project root `root`.
+pub(crate) fn preset_path(root: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = b"presets/".to_vec();
+    path.extend_from_slice(name);
+    path.extend_from_slice(b".preset");
+    joined(root, &path)
+}
+
+/// The sidecar beside the screenshot at `png`.
+pub(crate) fn sidecar_of(png: &[u8]) -> Vec<u8> {
+    let mut s = png.to_vec();
+    s.extend_from_slice(b".json");
+    s
+}
+
+/// `review`, with the files it reads from `files`.
+pub(crate) fn review(o: &mut Outcome, p: &Parsed, argv: &[&[u8]], root: &[u8], files: &FileMap, binary: &str) {
+    let l = line(argv, p, Command::Review);
+    let synopsis = format!("`{binary} review <png>... --preset <name> [--json]`");
+    if l.flag(argv, "--assets").is_some() {
+        let message = format!("`{binary} review --assets` is not implemented yet");
+        let fix = "the asset lint arrives with its own issue; specs/0011-quality-guardrails.md describes it".to_string();
+        report(o, p.json, Code::NotYet, 0, message, fix);
+        o.status = ERROR;
+        return;
+    }
+    let name = match l.flag(argv, "--preset") {
+        Some(Some(v)) => argv.get(v).copied(),
+        _ => None,
+    };
+    let (Some(name), false) = (name, l.ops.is_empty()) else {
+        let message = format!("`{binary} review` takes one screenshot or more and `--preset <name>`");
+        report(o, p.json, Code::Usage, 0, message, synopsis);
+        o.status = USAGE;
+        return;
+    };
+    let path = preset_path(root, name);
+    let Some(source) = files.read(&path) else {
+        let message = format!("can't read the preset `{}`", text(&path));
+        let fix = "a preset is `presets/<name>.preset` in the project root; `--root <dir>` names the root".to_string();
+        report(o, p.json, Code::Unreadable, 0, message, fix);
+        o.status = ERROR;
+        return;
+    };
+    let preset = match parse_preset(&source) {
+        Ok(preset) => preset,
+        Err(ds) => {
+            for mut d in ds {
+                if d.file.is_empty() {
+                    d.file = text(&path);
+                }
+                emit(o, p.json, d);
+            }
+            o.status = ERROR;
+            return;
+        }
+    };
+    let mut reviews: Vec<u8> = b"{\"reviews\":[".to_vec();
+    let mut first = true;
+    for k in 0..l.ops.len() {
+        let Some(png) = l.op(argv, k) else {
+            continue;
+        };
+        let Some(bytes) = files.read(png) else {
+            let message = format!("can't read the screenshot `{}`", text(png));
+            let fix = "check the path: it is relative to the current directory".to_string();
+            report(o, p.json, Code::Unreadable, 0, message, fix);
+            o.status = ERROR;
+            continue;
+        };
+        let sidecar = files.read(&sidecar_of(png));
+        let mut one = Vec::new();
+        let ds = review::review(&text(png), &bytes, sidecar.as_deref(), &preset, &mut one);
+        if !one.is_empty() {
+            if !first {
+                reviews.push(b',');
+            }
+            first = false;
+            reviews.extend_from_slice(&one);
+        }
+        for d in ds {
+            if d.severity == Severity::Error {
+                o.status = ERROR;
+            }
+            emit(o, p.json, d);
+        }
+    }
+    reviews.extend_from_slice(b"]}\n");
+    o.out.extend_from_slice(&reviews);
+}

@@ -403,8 +403,9 @@ fn listed(list: &Vec<Vec<u8>>, item: &[u8]) -> bool {
 /// The files the command line `argv` reads, read from disk, so that the command runs confined. `replay play` and
 /// `replay hash` read the replay at its path, and the scene, its prefabs and the data the replay pins at their paths
 /// inside the game directory. `headless` reads the same for its `--replay`, or else the game's scene (`info.scene`
-/// inside its game directory) and its prefabs. `golden` reads each case and the golden beside it. A file that can't
-/// be read is left out, for the command to report; any other command line reads nothing.
+/// inside its game directory) and its prefabs. `golden` reads each case and the golden beside it. `review` reads its
+/// preset and each screenshot with its sidecar. A file that can't be read is left out, for the command to report;
+/// any other command line reads nothing.
 #[unconfined]
 pub(crate) fn preload(argv: &[&[u8]], info: &GameInfo) -> FileMap {
     let mut files = FileMap::new();
@@ -440,6 +441,27 @@ pub(crate) fn preload(argv: &[&[u8]], info: &GameInfo) -> FileMap {
                         files.insert(f, &t);
                     }
                 }
+            }
+        }
+        return files;
+    }
+    if p.command == Some(Command::Review) {
+        let l = line(argv, &p, Command::Review);
+        let mut paths = Vec::new();
+        if let Some(Some(v)) = l.flag(argv, "--preset") {
+            if let Some(name) = argv.get(v).copied() {
+                paths.push(crate::cmd_review::preset_path(root, name));
+            }
+        }
+        for k in 0..l.ops.len() {
+            if let Some(png) = l.op(argv, k) {
+                paths.push(png.to_vec());
+                paths.push(crate::cmd_review::sidecar_of(png));
+            }
+        }
+        for f in paths.iter() {
+            if let Some(t) = read_file(f) {
+                files.insert(f, &t);
             }
         }
         return files;
