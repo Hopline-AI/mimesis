@@ -1,0 +1,287 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The HUD end to end (specs/0007-render-audio.md, "HUD, sprites, billboards, debug draw"): a font parsed, its atlas
+//! uploaded, and one frame of text, a bar, a sprite and a billboard written through `Hud`.
+//!   hudframe font FONT        prints how many glyphs FONT has, or its diagnostics as JSON lines
+//!   hudframe frame FONT       writes the frame to stdout, for gpu_cmd_dump
+//!   hudframe shot FONT DIR    renders the frame headless at 128 × 64, writes DIR/hud.png at 4× scale, and checks
+//!                             every pixel against the same quads painted on the CPU
+//! Exit codes: 0 ok, 1 a stack limit below 8 MiB, 2 bad arguments or a bad font, 3 a platform failure, 4 a check
+//! failed, 5 the PNG could not be written.
+
+#![targets("x86_64-linux")]
+
+use components::{AssetRef, Billboard, Sprite};
+use fixed::{Fx, Vec2, Vec3};
+use gpu_cmd::format::{FrameUniforms, Spot};
+use gpu_cmd::{Fault, Registry, Writer};
+use hud::{cell, parse_glyphs, Font, Hud, Space, TextStyle, ATLAS_H, ATLAS_W, ROWS};
+use render::to_image;
+use std::io::Write;
+use std::string::String;
+use std::vec::Vec;
+
+const W: u32 = 128;
+const H: u32 = 64;
+const SCALE: u32 = 4;
+const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+/// Colours, `0xAABBGGRR`.
+const CLEAR: u32 = 0xFF00_0000;
+const TEXT: u32 = 0xFFFF_FFFF;
+const BIG: u32 = 0xFF00_FFFF;
+const SHADOW: u32 = 0xFF80_2020;
+const FG: u32 = 0xFF00_00FF;
+const BG: u32 = 0xFF40_4040;
+const SPRITE: u32 = 0xFFFF_00FF;
+const BILLBOARD: u32 = 0xFF00_FF00;
+
+/// What the frame draws, in internal pixels.
+const SMALL_TEXT: &[u8] = b"HUD 42 gpq";
+const BIG_TEXT: &[u8] = b"Ag";
+const BAR: (i32, i32, u32, u32, u8) = (4, 44, 60, 4, 128);
+const SPRITE_AT: (i16, i16, u16, u16) = (70, 44, 8, 8);
+
+/// The billboard: centred at clip (0.5, 0) and 0.25 wide and high, so pixels 88 to 103 across and 28 to 35 down.
+const BILLBOARD_RECT: (i32, i32, u32, u32) = (88, 28, 16, 8);
+
+fn uniforms() -> FrameUniforms {
+    let off = Spot { pos: [0.0; 3], range: 0.0, dir: [0.0; 3], cos_outer: 0.0, color: [0.0; 3], cos_inner: 0.0 };
+    FrameUniforms {
+        view_proj: IDENTITY,
+        inv_view_proj: IDENTITY,
+        camera_pos: [0.0, 0.0, -1.0],
+        time_s: 0.0,
+        ambient: [1.0, 1.0, 1.0],
+        sun_dir: [0.0, 0.0, 1.0],
+        sun_color: [0.0; 3],
+        fog_color: [0.0; 3],
+        fog_on: false,
+        fog_start: 0.0,
+        fog_end: 0.0,
+        spot_count: 0,
+        spots: [off, off, off, off],
+    }
+}
+
+fn fx(raw: i32) -> Fx {
+    Fx { raw }
+}
+
+/// The frame: the atlas uploaded, the billboard in the scene pass, then the text, bar and sprite over it.
+fn frame(font: &Font) -> Result<Vec<u8>, Fault> {
+    let mut w = Writer::begin(Vec::new(), Registry::new());
+    let atlas = w.texture_create(ATLAS_W, ATLAS_H, font.atlas())?;
+    let mut hud = Hud::new(font, atlas);
+    let board = Billboard {
+        texture: AssetRef(0),
+        uv0: 0,
+        uv1: 0,
+        size: Vec2 { x: fx(16384), y: fx(16384) },
+        color: BILLBOARD,
+    };
+    hud.billboard(&board, Vec3 { x: fx(32768), y: fx(0), z: fx(32768) }, 0);
+    hud.text(4, 4, SMALL_TEXT, &TextStyle { color: TEXT, shadow: None, scale: 1 });
+    hud.text(4, 16, BIG_TEXT, &TextStyle { color: BIG, shadow: Some(SHADOW), scale: 2 });
+    hud.bar(BAR.0, BAR.1, BAR.2, BAR.3, BAR.4, FG, BG);
+    let s = Sprite {
+        texture: AssetRef(0),
+        x: SPRITE_AT.0,
+        y: SPRITE_AT.1,
+        w: SPRITE_AT.2,
+        h: SPRITE_AT.3,
+        uv0: 0,
+        uv1: 0,
+        color: SPRITE,
+    };
+    hud.sprite(&s, 0);
+    w.frame_uniforms(&uniforms())?;
+    w.pass_begin(0, CLEAR, 3)?;
+    hud.emit(&mut w, Space::World)?;
+    w.pass_begin(1, 0, 0)?;
+    hud.emit(&mut w, Space::Screen)?;
+    w.post(0, 0)?;
+    w.end()?;
+    Ok(w.finish().0)
+}
+
+/// The expected image, painted on the CPU: `W` × `H` colours.
+#[derive(Drop)]
+struct Canvas {
+    px: Vec<u32>,
+}
+
+impl Canvas {
+    #[partial]
+    fn rect(&mut self, x: i64, y: i64, w: u32, h: u32, color: u32) {
+        for dy in 0..h {
+            for dx in 0..w {
+                let (px, py) = (x.saturating_add(dx as i64), y.saturating_add(dy as i64));
+                if px >= 0 && py >= 0 && px < W as i64 && py < H as i64 {
+                    if let Some(p) = self.px.get_mut((py * W as i64 + px) as usize) {
+                        *p = color;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `s` at `(x, y)` and `scale`, a `scale`-square block per ink texel of the atlas.
+    #[partial]
+    fn text(&mut self, font: &Font, x: i64, y: i64, s: &[u8], scale: u32, color: u32) {
+        let k = scale as i64;
+        let mut pen = x;
+        for c in s {
+            let a = font.advance(*c) as u32;
+            let (u, v) = cell(*c);
+            for row in 0..ROWS {
+                for col in 0..a {
+                    let at = (v.saturating_add(row) as usize)
+                        .saturating_mul(ATLAS_W as usize)
+                        .saturating_add(u.saturating_add(col) as usize)
+                        .saturating_mul(4)
+                        .saturating_add(3);
+                    if font.atlas().get(at) == Some(&255u8) {
+                        let px = pen.saturating_add((col as i64).saturating_mul(k));
+                        let py = y.saturating_add((row as i64).saturating_mul(k));
+                        self.rect(px, py, scale, scale, color);
+                    }
+                }
+            }
+            pen = pen.saturating_add((a as i64).saturating_mul(k));
+        }
+    }
+}
+
+#[partial]
+fn expected(font: &Font) -> Canvas {
+    let mut c = Canvas { px: Vec::new() };
+    c.px.resize((W * H) as usize, CLEAR);
+    let b = BILLBOARD_RECT;
+    c.rect(b.0 as i64, b.1 as i64, b.2, b.3, BILLBOARD);
+    c.text(font, 4, 4, SMALL_TEXT, 1, TEXT);
+    c.text(font, 6, 18, BIG_TEXT, 2, SHADOW);
+    c.text(font, 4, 16, BIG_TEXT, 2, BIG);
+    c.rect(BAR.0 as i64, BAR.1 as i64, BAR.2, BAR.3, BG);
+    c.rect(BAR.0 as i64, BAR.1 as i64, BAR.2 * BAR.4 as u32 / 255, BAR.3, FG);
+    let s = SPRITE_AT;
+    c.rect(s.0 as i64, s.1 as i64, s.2 as u32, s.3 as u32, SPRITE);
+    c
+}
+
+#[unconfined]
+fn say(line: String) {
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+#[unconfined]
+fn out(bytes: &[u8]) {
+    let _ = std::io::stdout().write_all(bytes);
+}
+
+#[unconfined]
+#[partial]
+fn load(path: &str) -> Option<Font> {
+    let Ok(bytes) = std::fs::read(path) else {
+        say(format!("hudframe: cannot read {path}\n"));
+        return None;
+    };
+    match parse_glyphs(&bytes) {
+        Ok(font) => Some(font),
+        Err(diags) => {
+            for mut d in diags {
+                d.file = String::from(path);
+                let mut line = Vec::new();
+                diag::write_json(&d, &mut line);
+                line.push(b'\n');
+                let _ = std::io::stderr().write_all(&line);
+            }
+            None
+        }
+    }
+}
+
+/// Renders the frame on the GPU, writes `dir/hud.png`, and compares every pixel with `expected`.
+#[unconfined]
+#[partial]
+fn shot(font: &Font, bytes: &[u8], dir: &str) -> u8 {
+    if let Some(d) = platform_ffi::check_stack_limit() {
+        let mut line = Vec::new();
+        diag::write_json(&d, &mut line);
+        let _ = std::io::stderr().write_all(line.as_slice());
+        return 1;
+    }
+    if platform_ffi::init(platform_types::HEADLESS, W, H, b"").is_err() {
+        say(format!("hudframe: {}\n", platform_ffi::last_error()));
+        return 3;
+    }
+    let mut rgba = Vec::new();
+    rgba.resize((W * H * 4) as usize, 0u8);
+    if platform_ffi::gpu_submit(bytes).is_err() || platform_ffi::gpu_readback(&mut rgba).is_err() {
+        say(format!("hudframe: {}\n", platform_ffi::last_error()));
+        platform_ffi::shutdown();
+        return 3;
+    }
+    platform_ffi::shutdown();
+    let Some(big) = to_image(&rgba, W, H, SCALE) else {
+        return 4;
+    };
+    let mut png = Vec::new();
+    let path = format!("{dir}/hud.png");
+    if pngenc::encode_rgba8(big.w, big.h, &big.rgba, &mut png).is_err() || std::fs::write(&path, &png).is_err() {
+        say(format!("hudframe: could not write {path}\n"));
+        return 5;
+    }
+    let want = expected(font);
+    let mut wrong = 0u32;
+    for (i, color) in want.px.iter().enumerate() {
+        let at = i.saturating_mul(4);
+        let got = rgba.get(at..at.saturating_add(4));
+        if got != Some(&color.to_le_bytes()[..]) {
+            if wrong < 8 {
+                let (x, y) = (i % W as usize, i / W as usize);
+                say(format!("hudframe: pixel ({x}, {y}) is {got:?}, not {:?}\n", color.to_le_bytes()));
+            }
+            wrong = wrong.saturating_add(1);
+        }
+    }
+    if wrong != 0 {
+        say(format!("hudframe: {wrong} of {} pixels differ; see {path}\n", W * H));
+        return 4;
+    }
+    out(format!("{} pixels as painted; {path} is {} x {}\n", W * H, big.w, big.h).as_bytes());
+    0
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let Some(path) = std::env::args().nth(2) else {
+        say(format!("usage: hudframe font|frame|shot FONT [DIR]\n"));
+        return 2;
+    };
+    let Some(font) = load(&path) else {
+        return 2;
+    };
+    if mode == "font" {
+        out(format!("{} glyphs\n", font.glyph_count()).as_bytes());
+        return 0;
+    }
+    let Ok(bytes) = frame(&font) else {
+        say(format!("hudframe: the writer refused the frame\n"));
+        return 4;
+    };
+    if mode == "frame" {
+        out(&bytes);
+        return 0;
+    }
+    match (mode.as_str(), std::env::args().nth(3)) {
+        ("shot", Some(dir)) => shot(&font, &bytes, &dir),
+        _ => {
+            say(format!("usage: hudframe font|frame|shot FONT [DIR]\n"));
+            2
+        }
+    }
+}

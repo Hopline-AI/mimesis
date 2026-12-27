@@ -1,0 +1,249 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The immediate-mode HUD (specs/0007-render-audio.md, "HUD, sprites, billboards, debug draw"): text, rectangles,
+//! bars and images in internal pixels, plus whatever quads sprites and billboards add, kept for one frame and emitted
+//! as DRAW_QUADS. Quads keep the order they were drawn in: each run of quads with one texture becomes one record, so
+//! a later quad covers an earlier one. A frame keeps at most `QUAD_CAP` quads, the writer's limit for both spaces
+//! together; the rest are counted and reported once, as RND013. Positions are integers here and become floats only
+//! as a quad is kept, so no float arithmetic happens in this file.
+
+use crate::debug::Space;
+use crate::glyphs::{advance_of, cell, Font, GLYPHS, ROWS};
+use diag::{Diagnostic, Severity};
+use gpu_cmd::format::{QuadItem, QUAD_CAP};
+use gpu_cmd::{Fault, Writer};
+use std::string::String;
+use std::vec::Vec;
+
+/// How text looks: its colour (`0xAABBGGRR`), a shadow one pixel (times `scale`) down and right if `shadow` is set,
+/// and a whole-number scale, 1 for the font's own pixels. The preset's HUD typography supplies it.
+#[derive(Clone, Copy)]
+pub struct TextStyle {
+    pub color: u32,
+    pub shadow: Option<u32>,
+    pub scale: u8,
+}
+
+/// Quads `..end` of a space's list (from the previous run's end) all use `texture`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    pub texture: u32,
+    pub end: usize,
+}
+
+/// One frame's quads in each space, with the runs that split them into records.
+#[derive(Drop)]
+pub struct Hud {
+    /// The font's atlas as uploaded, and each glyph's advance.
+    font_texture: u32,
+    advance: [u8; GLYPHS],
+    world: Vec<QuadItem>,
+    world_runs: Vec<Run>,
+    screen: Vec<QuadItem>,
+    screen_runs: Vec<Run>,
+    /// The quads past `QUAD_CAP` this frame, which were dropped.
+    pub dropped: u32,
+}
+
+/// Packs texel `(u, v)` as DRAW_QUADS wants it: `u | v << 16`.
+fn texel(u: u32, v: u32) -> u32 {
+    (u & 0xFFFF) | ((v & 0xFFFF) << 16)
+}
+
+/// The farthest a screen quad's corner or size goes in pixels: far off any screen, and exact as an `f32`.
+const PIXEL_LIMIT: i32 = 1 << 20;
+
+/// Pixel coordinate `v` as a float, kept within `PIXEL_LIMIT`.
+fn coord(v: i32) -> f32 {
+    let kept = if v < -PIXEL_LIMIT {
+        -PIXEL_LIMIT
+    } else if v > PIXEL_LIMIT {
+        PIXEL_LIMIT
+    } else {
+        v
+    };
+    kept as f32
+}
+
+/// Pixel size `v` as a float, kept within `PIXEL_LIMIT`.
+fn size(v: u32) -> f32 {
+    let kept = if v > PIXEL_LIMIT as u32 { PIXEL_LIMIT as u32 } else { v };
+    kept as f32
+}
+
+/// A screen quad: top-left corner `(x, y)` and size `w` × `h` in pixels.
+fn screen_quad(x: i32, y: i32, w: u32, h: u32, uv0: u32, uv1: u32, color: u32) -> QuadItem {
+    QuadItem { pos: [coord(x), coord(y), 0.0], w: size(w), h: size(h), uv0, uv1, color }
+}
+
+/// Appends `q` to `items`, extending the last run if it has `texture` and starting one if not.
+fn keep(items: &mut Vec<QuadItem>, runs: &mut Vec<Run>, texture: u32, q: QuadItem) {
+    items.push(q);
+    let end = items.len();
+    let same = match runs.last() {
+        Some(last) => last.texture == texture,
+        None => false,
+    };
+    if same {
+        if let Some(last) = runs.last_mut() {
+            last.end = end;
+        }
+    } else {
+        runs.push(Run { texture, end });
+    }
+}
+
+impl Hud {
+    /// A HUD that draws text with `font`, whose atlas the caller uploaded as `font_texture`.
+    pub fn new(font: &Font, font_texture: u32) -> Hud {
+        Hud {
+            font_texture,
+            advance: font.advances(),
+            world: Vec::new(),
+            world_runs: Vec::new(),
+            screen: Vec::new(),
+            screen_runs: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    /// The quads kept in `space`, in drawing order.
+    pub fn quads(&self, space: Space) -> &[QuadItem] {
+        match space {
+            Space::World => &self.world,
+            Space::Screen => &self.screen,
+        }
+    }
+
+    /// The runs that `emit` writes as records in `space`.
+    pub fn runs(&self, space: Space) -> &[Run] {
+        match space {
+            Space::World => &self.world_runs,
+            Space::Screen => &self.screen_runs,
+        }
+    }
+
+    /// Keeps one quad drawn with `texture` (0 for white), after the others in `space`, or counts it as dropped.
+    pub fn quad(&mut self, space: Space, texture: u32, q: QuadItem) {
+        if self.world.len().saturating_add(self.screen.len()) >= QUAD_CAP as usize {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        match space {
+            Space::World => keep(&mut self.world, &mut self.world_runs, texture, q),
+            Space::Screen => keep(&mut self.screen, &mut self.screen_runs, texture, q),
+        }
+    }
+
+    /// The glyph drawn for byte `c`, `?` if the font lacks `c`, and its advance in the font's pixels.
+    fn glyph(&self, c: u8) -> (u8, u8) {
+        let a = advance_of(&self.advance, c);
+        if a != 0 {
+            return (c, a);
+        }
+        (b'?', advance_of(&self.advance, b'?'))
+    }
+
+    /// How wide `s` is in pixels at `scale`.
+    pub fn measure(&self, s: &[u8], scale: u8) -> u32 {
+        let mut width = 0u32;
+        for c in s {
+            let (_, a) = self.glyph(*c);
+            width = width.saturating_add((a as u32).saturating_mul(scale as u32));
+        }
+        width
+    }
+
+    /// One pass of `s` at `(x, y)` in `color`: a quad per glyph that has ink.
+    fn glyphs(&mut self, x: i32, y: i32, s: &[u8], scale: u8, color: u32) {
+        let k = scale as u32;
+        let step = scale as i32;
+        let mut pen = x;
+        for c in s {
+            let (g, a) = self.glyph(*c);
+            if a != 0 && g != b' ' {
+                let (u, v) = cell(g);
+                let uv0 = texel(u, v);
+                let uv1 = texel(u.saturating_add(a as u32), v.saturating_add(ROWS));
+                let q = screen_quad(pen, y, (a as u32).saturating_mul(k), ROWS.saturating_mul(k), uv0, uv1, color);
+                self.quad(Space::Screen, self.font_texture, q);
+            }
+            pen = pen.saturating_add((a as i32).saturating_mul(step));
+        }
+    }
+
+    /// `s` with its top-left corner at `(x, y)` in internal pixels. A byte the font lacks is drawn as `?`.
+    pub fn text(&mut self, x: i32, y: i32, s: &[u8], style: &TextStyle) {
+        let scale = if style.scale == 0 { 1 } else { style.scale };
+        if let Some(shadow) = style.shadow {
+            let d = scale as i32;
+            self.glyphs(x.saturating_add(d), y.saturating_add(d), s, scale, shadow);
+        }
+        self.glyphs(x, y, s, scale, style.color);
+    }
+
+    /// A filled rectangle.
+    pub fn rect(&mut self, x: i32, y: i32, w: u32, h: u32, color: u32) {
+        self.quad(Space::Screen, 0, screen_quad(x, y, w, h, 0, 0, color));
+    }
+
+    /// A bar `frac / 255` full: `bg` over the whole of it, then `fg` from the left.
+    pub fn bar(&mut self, x: i32, y: i32, w: u32, h: u32, frac: u8, fg: u32, bg: u32) {
+        self.rect(x, y, w, h, bg);
+        let filled = ((w as u64).saturating_mul(frac as u64) / 255) as u32;
+        if filled != 0 {
+            self.rect(x, y, filled, h, fg);
+        }
+    }
+
+    /// Texels `uv0` to `uv1` (each `u | v << 16`) of `texture`, one pixel each, with their top-left corner at `(x, y)`.
+    pub fn image(&mut self, x: i32, y: i32, texture: u32, uv0: u32, uv1: u32) {
+        let w = (uv1 & 0xFFFF).saturating_sub(uv0 & 0xFFFF);
+        let h = (uv1 >> 16).saturating_sub(uv0 >> 16);
+        self.quad(Space::Screen, texture, screen_quad(x, y, w, h, uv0, uv1, 0xFFFF_FFFF));
+    }
+
+    /// The quads kept in `space` as DRAW_QUADS records, one a run. The writer must be in that space's pass.
+    pub fn emit(&self, w: &mut Writer, space: Space) -> Result<(), Fault> {
+        let (items, runs) = match space {
+            Space::World => (&self.world, &self.world_runs),
+            Space::Screen => (&self.screen, &self.screen_runs),
+        };
+        let code = if space == Space::World { 0 } else { 1 };
+        let mut start = 0usize;
+        for run in runs {
+            if let Some(quads) = items.get(start..run.end) {
+                w.draw_quads(run.texture, code, quads)?;
+            }
+            start = run.end;
+        }
+        Ok(())
+    }
+
+    /// RND013 if quads were dropped this frame: one warning, however many.
+    pub fn warning(&self) -> Option<Diagnostic> {
+        if self.dropped == 0 {
+            return None;
+        }
+        Some(Diagnostic {
+            code: *b"RND013",
+            severity: Severity::Warning,
+            file: String::new(),
+            line: 0,
+            col: 0,
+            message: format!("{} HUD quads were dropped this frame, past the limit of {QUAD_CAP}", self.dropped),
+            fix: String::from("draw less text, fewer sprites or fewer billboards a frame"),
+            edits: Vec::new(),
+        })
+    }
+
+    /// Forgets this frame's quads, for the next.
+    pub fn clear(&mut self) {
+        self.world.clear();
+        self.world_runs.clear();
+        self.screen.clear();
+        self.screen_runs.clear();
+        self.dropped = 0;
+    }
+}

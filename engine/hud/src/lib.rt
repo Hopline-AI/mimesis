@@ -2,15 +2,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The HUD (specs/0007-render-audio.md, "HUD, sprites, billboards, debug draw"): what is drawn over and into the
-//! scene besides meshes, as gpu_cmd records. So far debug draw: lines, boxes, crosses and axes, in the world or on
-//! the screen.
+//! scene besides meshes, as gpu_cmd records. Text fonts and their atlas; immediate-mode text, rectangles, bars and
+//! images; sprites and billboards; and debug draw: lines, boxes, crosses and axes, in the world or on the screen.
 
 #![targets("x86_64-linux")]
 #![total]
 
 mod debug;
+mod glyphs;
+mod sprites;
+mod text;
 
 pub use debug::{Debug, Space, BLUE, GREEN, RED};
+pub use glyphs::{parse_glyphs, Font, ATLAS_H, ATLAS_W, CELL, COLUMNS, FIRST, GLYPHS, LAST, ROWS, cell};
+pub use sprites::{billboard_quad, sprite_quad};
+pub use text::{Hud, Run, TextStyle};
 
 #[cfg(test)]
 mod debug_tests;
+#[cfg(test)]
+mod glyphs_tests;
+#[cfg(test)]
+mod text_tests;

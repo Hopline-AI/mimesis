@@ -11,6 +11,7 @@ cc_binary(
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing"],
     data = ["//platform:gpu_cmd_accept"],
     visibility = [
+        "//engine/hud:__pkg__",
         "//engine/render:__pkg__",
         "//platform:__pkg__",
     ],

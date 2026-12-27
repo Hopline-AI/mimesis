@@ -1,0 +1,38 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Sprites and billboards (specs/0007-render-audio.md, "HUD, sprites, billboards, debug draw"): the `Sprite` and
+//! `Billboard` components as DRAW_QUADS items. A sprite is drawn over the scene in internal pixels; a billboard in the
+//! scene, centred on its entity and facing the camera. The caller resolves each component's texture asset to the
+//! texture it uploaded, 0 for white.
+
+use crate::debug::Space;
+use crate::text::Hud;
+use components::{Billboard, Sprite};
+use engine_lanes::quad_from_fx;
+use fixed::{Fx, Vec3, Vec4};
+use gpu_cmd::format::QuadItem;
+
+/// A sprite's quad, in screen pixels.
+pub fn sprite_quad(s: &Sprite) -> QuadItem {
+    QuadItem { pos: [s.x as f32, s.y as f32, 0.0], w: s.w as f32, h: s.h as f32, uv0: s.uv0, uv1: s.uv1, color: s.color }
+}
+
+/// A billboard's quad, centred on `at` in the world.
+pub fn billboard_quad(b: &Billboard, at: Vec3) -> QuadItem {
+    let p = quad_from_fx(Vec4 { x: at.x, y: at.y, z: at.z, w: b.size.x });
+    let h = quad_from_fx(Vec4 { x: b.size.y, y: Fx::ZERO, z: Fx::ZERO, w: Fx::ZERO });
+    QuadItem { pos: [p.get(0), p.get(1), p.get(2)], w: p.get(3), h: h.get(0), uv0: b.uv0, uv1: b.uv1, color: b.color }
+}
+
+impl Hud {
+    /// Draws `s` over the scene with `texture`, after what is already on the screen.
+    pub fn sprite(&mut self, s: &Sprite, texture: u32) {
+        self.quad(Space::Screen, texture, sprite_quad(s));
+    }
+
+    /// Draws `b` in the scene at `at` with `texture`.
+    pub fn billboard(&mut self, b: &Billboard, at: Vec3, texture: u32) {
+        self.quad(Space::World, texture, billboard_quad(b, at));
+    }
+}

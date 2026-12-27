@@ -60,6 +60,8 @@ RND003 error no free resource slot
 RND004 error upload data malformed
 RND010 error ragged glyph rows in a font
 RND011 warning debug line limit reached
+RND012 error bad glyph header in a font
+RND013 warning HUD quad limit reached
 RPL001 error replay header is not mimesis-replay 1
 RPL002 error replay syntax error
 RPL003 error replay runs or hash lines don't fit its ticks
