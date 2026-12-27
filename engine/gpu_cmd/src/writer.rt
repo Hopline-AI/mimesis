@@ -63,6 +63,31 @@ fn push_f32s(buf: &mut Vec<u8>, values: &[f32]) {
     }
 }
 
+/// `v` little-endian at `bytes[at..at + 4]`.
+fn put_u32(bytes: &mut [u8; 88], at: usize, v: u32)
+    requires { at + 4 ≤ 88 }
+{
+    let b = v.to_le_bytes();
+    bytes[at] = b[0];
+    bytes[at + 1] = b[1];
+    bytes[at + 2] = b[2];
+    bytes[at + 3] = b[3];
+}
+
+/// DRAW_MESH's 88 payload bytes, built on the stack and appended at once: 4,096 draws a frame make this the
+/// writer's hottest path, and one append is far cheaper than 22.
+fn push_draw(buf: &mut Vec<u8>, d: &DrawMesh) {
+    let mut bytes = [0u8; 88];
+    let head = [d.mesh, d.material, d.first_index, d.index_count, d.tint, d.flags];
+    for i in 0..6 {
+        put_u32(&mut bytes, 4 * i, head[i]);
+    }
+    for i in 0..16 {
+        put_u32(&mut bytes, 24 + 4 * i, d.model[i].to_bits());
+    }
+    buf.extend_from_slice(&bytes);
+}
+
 fn push_spot(buf: &mut Vec<u8>, spot: &Spot) {
     push_f32s(buf, &spot.pos);
     push_f32(buf, spot.range);
@@ -342,13 +367,7 @@ impl Writer {
         }
         self.draws += 1;
         self.record(OP_DRAW_MESH, 0, SIZE_DRAW_MESH);
-        push_u32(&mut self.buf, d.mesh);
-        push_u32(&mut self.buf, d.material);
-        push_u32(&mut self.buf, d.first_index);
-        push_u32(&mut self.buf, d.index_count);
-        push_u32(&mut self.buf, d.tint);
-        push_u32(&mut self.buf, d.flags);
-        push_f32s(&mut self.buf, &d.model);
+        push_draw(&mut self.buf, d);
         self.stage = MESHES;
         Ok(())
     }

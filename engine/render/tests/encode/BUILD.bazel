@@ -1,0 +1,23 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# encodeframe encodes a seeded 500-entity scene, the same scene built through another spawn history, or (bench) times
+# 4,096 draws, for //engine/render:encode_frames_test and the encode bench case (specs/0007-render-audio.md).
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "encodeframe",
+    const_eval = True,
+    visibility = ["//engine/render:__pkg__"],
+    deps = [
+        "//engine/assets/pack:asset_pack",
+        "//engine/components",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/fixed/geom:fixed_geom",
+        "//engine/render",
+        "//engine/world",
+        "@rattle//library/std",
+    ],
+)

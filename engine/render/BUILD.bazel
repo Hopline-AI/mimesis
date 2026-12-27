@@ -61,9 +61,25 @@ sh_test(
     ],
 )
 
+# A seeded 500-entity scene encodes to the same bytes twice and through another spawn history, and validates.
+sh_test(
+    name = "encode_frames_test",
+    size = "small",
+    srcs = ["tests/encode_frames.sh"],
+    args = [
+        "$(rootpath //engine/render/tests/encode:encodeframe)",
+        "$(rootpath //platform/tools:gpu_cmd_dump)",
+    ],
+    data = [
+        "//engine/render/tests/encode:encodeframe",
+        "//platform/tools:gpu_cmd_dump",
+    ],
+)
+
 test_suite(
     name = "tests",
     tests = [
+        ":encode_frames_test",
         ":screenshot_test",
         ":unit",
         ":upload_frame_test",

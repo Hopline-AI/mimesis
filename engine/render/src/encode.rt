@@ -1,0 +1,358 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Encode (specs/0007-render-audio.md, "Extract and encode"): a render list into the rest of a gpu_cmd frame. It
+//! culls each mesh by its bounding sphere against the camera's frustum, eight at a time, sorts what is left by the
+//! stable key `pipeline << 56 | material slot << 40 | mesh slot << 24 | entity index`, and writes the palette if it
+//! is due, the frame's uniforms, the scene pass (sky first, then the meshes in key order), the overlay pass, POST and
+//! END. The key, not the list's order, decides the draw order, so worlds that hold the same entities encode to the
+//! same bytes however their sets came to be ordered. Once its scratch lists have room, it allocates nothing.
+
+use components::{AssetRef, Camera, Sky};
+use engine_lanes::{Floats, Frustum, Quad, Vec3x8, quad_from_fx};
+use fixed::{Fx, Vec4};
+use gpu_cmd::format::{DRAW_CAP, DrawMesh};
+use gpu_cmd::{Fault, Writer};
+use std::vec::Vec;
+
+use crate::camera::view_proj;
+use crate::extract::RenderList;
+use crate::lights::{Lights, frame_uniforms};
+use crate::resources::{MaterialId, MeshId, Resources};
+use crate::retro::Retro;
+
+/// Constants sit apart from operators, as in engine/lanes.
+const ZERO: f32 = 0.0;
+const ONE: f32 = 1.0;
+const ONE_BITS: u32 = 0x3f80_0000;
+
+/// The low 24 bits of the key: the entity index. Worlds hold fewer entities than this (ECS003).
+const ENTITY_MASK: u64 = 0xFF_FFFF;
+
+/// A handle's slot.
+const SLOT_MASK: u32 = 0xFFF;
+
+/// What the scene's names stand for on the GPU: the uploaded mesh each mesh asset is, and the material each
+/// `MeshRenderer.material` number is. The game fills it as it uploads.
+#[derive(Drop)]
+pub struct Bindings {
+    /// Sorted, and the same length as `mesh_ids`.
+    assets: Vec<u64>,
+    mesh_ids: Vec<MeshId>,
+    materials: Vec<Option<MaterialId>>,
+}
+
+impl Bindings {
+    #[total]
+    pub fn new() -> Bindings {
+        Bindings { assets: Vec::new(), mesh_ids: Vec::new(), materials: Vec::new() }
+    }
+
+    /// `asset` is drawn with the uploaded mesh `id` from now on.
+    #[total]
+    pub fn bind_mesh(&mut self, asset: AssetRef, id: MeshId) {
+        match self.assets.as_slice().binary_search(&asset.0) {
+            Ok(i) => {
+                if let Some(slot) = self.mesh_ids.get_mut(i) {
+                    *slot = id;
+                }
+            }
+            Err(i) => {
+                if i <= self.assets.len() && i <= self.mesh_ids.len() {
+                    self.assets.insert(i, asset.0);
+                    self.mesh_ids.insert(i, id);
+                }
+            }
+        }
+    }
+
+    /// `MeshRenderer.material` `number` is the material `id` from now on.
+    #[total]
+    pub fn bind_material(&mut self, number: u16, id: MaterialId) {
+        let k = number as usize;
+        for _ in self.materials.len()..k + 1 {
+            self.materials.push(None);
+        }
+        if let Some(slot) = self.materials.get_mut(k) {
+            *slot = Some(id);
+        }
+    }
+
+    #[total]
+    fn mesh(&self, asset: AssetRef) -> Option<MeshId> {
+        match self.assets.as_slice().binary_search(&asset.0) {
+            Ok(i) => match self.mesh_ids.get(i) {
+                Some(id) => Some(*id),
+                None => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    #[total]
+    fn material(&self, number: u16) -> Option<MaterialId> {
+        match self.materials.get(number as usize) {
+            Some(slot) => *slot,
+            None => None,
+        }
+    }
+}
+
+/// What the style preset supplies where the scene has none (0007, "Camera, resources, lights, fog").
+#[derive(Clone, Copy)]
+pub struct Defaults {
+    pub camera: Camera,
+    pub lights: Lights,
+    pub sky: Option<Sky>,
+}
+
+/// What a frame drew.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Encoded {
+    /// DRAW_MESH records written, and the triangles they draw.
+    pub draws: u32,
+    pub tris: u32,
+    /// Meshes left out: outside the frustum; with no uploaded mesh or material yet; past `DRAW_CAP`.
+    pub culled: u32,
+    pub unbound: u32,
+    pub over: u32,
+}
+
+/// A mesh that has its handles: which list entry it is, and what DRAW_MESH names.
+#[derive(Clone, Copy)]
+struct Candidate {
+    item: usize,
+    mesh: u32,
+    material: u32,
+    index_count: u32,
+}
+
+/// Scratch lists, kept from frame to frame.
+#[derive(Drop)]
+pub struct Encoder {
+    candidates: Vec<Candidate>,
+    /// Each candidate's world-space sphere.
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    zs: Vec<f32>,
+    rs: Vec<f32>,
+    keys: Vec<u64>,
+    /// The candidate of each entity index that has one.
+    at: Vec<usize>,
+}
+
+/// Entry `i` of `list`, or 0 past its end.
+#[total]
+fn lane_of(list: &Vec<f32>, i: usize) -> f32 {
+    match list.get(i) {
+        Some(x) => *x,
+        None => ZERO,
+    }
+}
+
+/// The length of lanes 0 to 2 of `v`, in lane 0.
+#[total]
+fn length3(v: Quad) -> Quad {
+    let s = v * v;
+    (s.spread(0) + s.spread(1) + s.spread(2)).sqrt()
+}
+
+/// The sphere `(center, radius)` in a mesh's own space moved by `model`: its centre through the matrix, its radius
+/// grown by the longest axis.
+#[total]
+fn world_sphere(model: &[f32; 16], center: fixed::Vec3, radius: Fx) -> (f32, f32, f32, f32) {
+    let (a, b, c, d) = (Quad::load(model, 0), Quad::load(model, 4), Quad::load(model, 8), Quad::load(model, 12));
+    let p = quad_from_fx(Vec4 { x: center.x, y: center.y, z: center.z, w: radius });
+    let moved = c.mul_add(p.spread(2), b.mul_add(p.spread(1), a.mul_add(p.spread(0), d)));
+    let grown = p.spread(3) * length3(a).max(length3(b)).max(length3(c));
+    (moved.get(0), moved.get(1), moved.get(2), grown.get(0))
+}
+
+impl Encoder {
+    /// Room for `draws` meshes a frame and entity indices below `entities`.
+    #[total]
+    pub fn with_capacity(draws: usize, entities: usize) -> Encoder {
+        let mut at = Vec::with_capacity(entities);
+        for _ in 0..entities {
+            at.push(0);
+        }
+        Encoder {
+            candidates: Vec::with_capacity(draws),
+            xs: Vec::with_capacity(draws),
+            ys: Vec::with_capacity(draws),
+            zs: Vec::with_capacity(draws),
+            rs: Vec::with_capacity(draws),
+            keys: Vec::with_capacity(draws),
+            at,
+        }
+    }
+
+    /// The meshes of `list` that have their handles, with their world spheres. How many lacked one.
+    #[total]
+    fn gather(&mut self, list: &RenderList, res: &Resources, bindings: &Bindings, w: &Writer) -> u32 {
+        self.candidates.clear();
+        self.xs.clear();
+        self.ys.clear();
+        self.zs.clear();
+        self.rs.clear();
+        let mut unbound = 0u32;
+        for k in 0..list.meshes.len() {
+            let item = &list.meshes[k];
+            let found = match (bindings.mesh(item.mesh), bindings.material(item.material)) {
+                (Some(m), Some(t)) => match (res.mesh(m), res.material(t)) {
+                    (Some((mesh, sphere)), Some(material)) => match w.registry().mesh_counts(mesh) {
+                        Some((_, index_count)) => Some((Candidate { item: k, mesh, material, index_count }, sphere)),
+                        None => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((c, sphere)) = found else {
+                unbound = unbound.saturating_add(1);
+                continue;
+            };
+            let (x, y, z, r) = world_sphere(&item.model, sphere.center, sphere.radius);
+            self.candidates.push(c);
+            self.xs.push(x);
+            self.ys.push(y);
+            self.zs.push(z);
+            self.rs.push(r);
+        }
+        unbound
+    }
+
+    /// The keys of the candidates inside `frustum`, sorted. How many were outside.
+    #[total]
+    fn cull_and_sort(&mut self, list: &RenderList, frustum: &Frustum) -> u32 {
+        self.keys.clear();
+        let mut culled = 0u32;
+        let n = self.candidates.len();
+        let mut start = 0usize;
+        for _ in 0..n / 8 + 1 {
+            let mut lanes = [[ZERO; 8]; 4];
+            for lane in 0..8 {
+                let i = start.saturating_add(lane);
+                lanes[0][lane] = lane_of(&self.xs, i);
+                lanes[1][lane] = lane_of(&self.ys, i);
+                lanes[2][lane] = lane_of(&self.zs, i);
+                lanes[3][lane] = lane_of(&self.rs, i);
+            }
+            let (x, y, z) = (Floats::from_array(lanes[0]), Floats::from_array(lanes[1]), Floats::from_array(lanes[2]));
+            let centers = Vec3x8 { x, y, z };
+            let visible = frustum.spheres_visible(&centers, Floats::from_array(lanes[3]));
+            let shown = Floats::select(visible, Floats::all(ONE), Floats::all(ZERO));
+            for lane in 0..8 {
+                let i = start.saturating_add(lane);
+                let Some(c) = self.candidates.get(i) else {
+                    break;
+                };
+                if shown.get(lane).to_bits() != ONE_BITS {
+                    culled = culled.saturating_add(1);
+                    continue;
+                }
+                let Some(item) = list.meshes.get(c.item) else {
+                    continue;
+                };
+                let index = item.entity.index as u64 & ENTITY_MASK;
+                for _ in self.at.len()..index as usize + 1 {
+                    self.at.push(0);
+                }
+                if let Some(slot) = self.at.get_mut(index as usize) {
+                    *slot = i;
+                }
+                let material = (c.material & SLOT_MASK) as u64;
+                let mesh = (c.mesh & SLOT_MASK) as u64;
+                self.keys.push(material << 40 | mesh << 24 | index);
+            }
+            start = start.saturating_add(8);
+        }
+        self.keys.as_mut_slice().sort_unstable();
+        culled
+    }
+
+    /// Writes the rest of the frame after the uploads `res` has written to `w`: the palette if `retro` has one due,
+    /// the uniforms for a viewport `aspect` times as wide as it is high at `time_s` seconds, both passes, POST and
+    /// END. The scene's camera, lights and sky win over `defaults`.
+    #[total]
+    pub fn encode(
+        &mut self,
+        list: &RenderList,
+        res: &Resources,
+        bindings: &Bindings,
+        defaults: &Defaults,
+        retro: &mut Retro,
+        aspect: f32,
+        time_s: f32,
+        w: &mut Writer,
+    ) -> Result<Encoded, Fault> {
+        let camera = match list.camera {
+            Some(c) => c,
+            None => defaults.camera,
+        };
+        let lights = Lights {
+            sun: match list.sun {
+                Some(s) => s,
+                None => defaults.lights.sun,
+            },
+            ambient: match list.ambient {
+                Some(a) => a,
+                None => defaults.lights.ambient,
+            },
+            fog: match list.fog {
+                Some(f) => Some(f),
+                None => defaults.lights.fog,
+            },
+        };
+        let sky = match list.sky {
+            Some(s) => Some(s),
+            None => defaults.sky,
+        };
+        let unbound = self.gather(list, res, bindings, w);
+        let culled = self.cull_and_sort(list, &Frustum::from_view_proj(&view_proj(&camera, aspect)));
+
+        retro.palette(w)?;
+        w.frame_uniforms(&frame_uniforms(&camera, aspect, &lights, &list.spots, time_s))?;
+        let clear = match sky {
+            Some(s) => s.horizon,
+            None => 0xFF00_0000,
+        };
+        w.pass_begin(0, clear, 3)?;
+        if let Some(s) = sky {
+            w.draw_sky(s.zenith, s.mid, s.horizon)?;
+        }
+        let mut done = Encoded { draws: 0, tris: 0, culled, unbound, over: 0 };
+        for k in 0..self.keys.len() {
+            if done.draws >= DRAW_CAP {
+                done.over = done.over.saturating_add(1);
+                continue;
+            }
+            let index = (self.keys[k] & ENTITY_MASK) as usize;
+            let Some(i) = self.at.get(index) else {
+                continue;
+            };
+            let Some(c) = self.candidates.get(*i) else {
+                continue;
+            };
+            let Some(item) = list.meshes.get(c.item) else {
+                continue;
+            };
+            let draw = DrawMesh {
+                mesh: c.mesh,
+                material: c.material,
+                first_index: 0,
+                index_count: c.index_count,
+                tint: item.tint,
+                flags: 0,
+                model: item.model,
+            };
+            w.draw_mesh(&draw)?;
+            done.draws += 1;
+            done.tris = done.tris.saturating_add(c.index_count / 3);
+        }
+        w.pass_begin(1, 0, 0)?;
+        retro.post(w)?;
+        w.end()?;
+        Ok(done)
+    }
+}
