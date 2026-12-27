@@ -1,0 +1,7 @@
+mimesis-scene 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The world the game boots into: empty, with room for 8 riders and 48 cars. GameFlow starts in Attract, which puts
+# eight AI riders on the grid on the first tick (games/gilt_coast/src/flow.rt).
+capacity entities 64

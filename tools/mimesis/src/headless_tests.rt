@@ -125,3 +125,17 @@ fn headless_reports_what_it_cant_do() {
     let o = run(&mut Draw {}, &none, &line(&["headless", "scenes", "--ticks", "5"]), &files());
     assert!(o.status == USAGE && has(&o.err, "`draw` names no scene"));
 }
+
+#[test]
+fn game_dir_is_the_directory_a_game_command_names() {
+    let dir = |words: &[&'static str]| game_dir(&line(words)).map(|d| d.to_vec());
+    assert!(dir(&["headless", "games/gilt_coast", "--ticks", "5"]) == Some(b"games/gilt_coast".to_vec()));
+    assert!(dir(&["--json", "screenshot", "g", "--tick", "60"]) == Some(b"g".to_vec()));
+    assert!(dir(&["--root", "r", "replay", "play", "x.replay"]) == Some(b"r".to_vec()));
+    assert!(dir(&["replay", "hash", "x.replay"]) == Some(b".".to_vec()));
+    // Commands that run no game, help, a missing operand and a line that doesn't parse name none.
+    for words in [&["import"][..], &["--help"][..], &["headless", "g", "--help"][..], &["headless", "--ticks", "5"][..]] {
+        assert!(dir(words).is_none());
+    }
+    assert!(dir(&["frobnicate"]).is_none() && dir(&[]).is_none());
+}

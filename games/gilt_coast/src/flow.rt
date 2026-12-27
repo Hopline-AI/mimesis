@@ -1,0 +1,59 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `flow`, first in the game's schedule (specs/0013-game-racer.md, "Crates and layout"): the menus and the mode, held
+//! in the `GameFlow` resource so they are part of the replay. Until the menus arrive (#154) it acts in one mode,
+//! `Attract`, which the game boots into: an AI-only race, the title's background. When the world has no rider it
+//! puts eight on the grid, every one driven by an `AiDriver`, with the game's tuning.
+
+use components::{AiDriver, BikeTuning, FlowMode};
+use fixed::Fx;
+use sim_race::enter;
+use world::World;
+
+use crate::riders::{Rival, RIVALS};
+
+const M: i32 = 65536;
+
+/// The driver of the player's bike in `Attract`, where nobody plays: full skill, middling aggression, on the line.
+fn attract_driver() -> AiDriver {
+    AiDriver { skill: Fx { raw: M }, aggression: Fx { raw: M / 2 }, line_bias: Fx { raw: 0 }, ..AiDriver::default() }
+}
+
+/// Whether the race steps in `mode`: a race, a time trial or the attract race, and not a menu, a pause or results.
+#[total]
+pub fn racing(mode: FlowMode) -> bool {
+    match mode {
+        FlowMode::Race | FlowMode::TimeTrial | FlowMode::Attract => true,
+        FlowMode::Title | FlowMode::TrackSelect | FlowMode::Paused | FlowMode::Results => false,
+    }
+}
+
+/// Puts the player's bike and the rivals on the grid at the back of eight, in pairs 4 m apart from 30 m, 1.5 m
+/// either side of the centre, as 0006's golden AI race does. The player's bike rides with `attract_driver`.
+fn grid(w: &mut World, rivals: &[Rival; RIVALS]) {
+    for k in 0..(RIVALS + 1) {
+        let row = ((RIVALS - k) / 2) as i32;
+        let s = Fx { raw: (30 - 4 * row) * M };
+        let d = Fx { raw: if k % 2 == 0 { 3 * M / 2 } else { -3 * M / 2 } };
+        let driver = match k.checked_sub(1).and_then(|r| rivals.get(r)) {
+            Some(r) => r.driver,
+            None => attract_driver(),
+        };
+        let _ = enter(w, s, d, Some(driver));
+    }
+}
+
+/// The flow's step. In `Attract`, an empty world gets the game's tuning and the eight riders.
+pub fn step(w: &mut World, rivals: &[Rival; RIVALS], tuning: &BikeTuning) {
+    let attract = match w.game_flow.mode {
+        FlowMode::Attract => true,
+        _ => false,
+    };
+    if attract && w.bike.len() == 0 {
+        if tuning.in_range() {
+            w.bike_tuning = *tuning;
+        }
+        grid(w, rivals);
+    }
+}

@@ -1,0 +1,22 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `GcGame::step`, the game's one schedule (specs/0013-game-racer.md, "Crates and layout"): `flow` → `sim_race`'s
+//! step (0006), in the modes that race → `camera` → `audio_cues`. All of it is fixed point and allocation-free.
+
+use app::{Actions, Game};
+use ecs::Frame;
+use world::World;
+
+use crate::{audio, camera, flow, GcGame};
+
+impl Game for GcGame {
+    fn step(&mut self, w: &mut World, input: &Actions, f: &Frame) {
+        flow::step(w, &self.rivals, &self.tuning);
+        if flow::racing(w.game_flow.mode) {
+            self.course.step(w, input, f);
+        }
+        camera::step(w);
+        audio::cues(w);
+    }
+}

@@ -1,0 +1,11 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `audio_cues`, last in the game's schedule (specs/0013-game-racer.md, "Crates and layout"). The game's sound
+//! arrives with #166; until then the step cues nothing.
+
+use world::World;
+
+/// The audio cues' step.
+#[total]
+pub fn cues(_w: &mut World) {}

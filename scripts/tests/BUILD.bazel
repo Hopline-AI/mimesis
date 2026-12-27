@@ -3,5 +3,6 @@
 
 exports_files([
     "check-png.py",
+    "headless-deps-test.sh",
     "stack-limit-test.sh",
 ])

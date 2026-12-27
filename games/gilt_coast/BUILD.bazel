@@ -1,9 +1,139 @@
 # Copyright 2026 Hopline Private Limited
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# Gilt Coast, the flagship racer (specs/0013-gilt-coast.md). So far its data files.
+# Gilt Coast, the flagship racer (specs/0013-game-racer.md, "Crates and layout"): gc_game, and two binaries that run
+# tools/mimesis's command line with it. gilt_coast links 0008's SDL3 shim; gilt_coast_headless links the null shim,
+# so it needs neither SDL3 nor a Vulkan driver at run time.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files(
     ["tuning/bike.tuning"],
     visibility = ["//engine/sim/bike:__pkg__"],
+)
+
+rattle_library(
+    name = "gc_game",
+    deps = [
+        "//engine/app",
+        "//engine/components",
+        "//engine/diag",
+        "//engine/ecs",
+        "//engine/fixed",
+        "//engine/scene",
+        "//engine/sim/bike:sim_bike",
+        "//engine/sim/race:sim_race",
+        "//engine/textio",
+        "//engine/track",
+        "//engine/world",
+        "//tools/mimesis:mimesis_cli",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":gc_game",
+)
+
+rattle_binary(
+    name = "gilt_coast",
+    srcs = ["main/gilt_coast.rt"],
+    axioms = ["platform_ffi::*"],
+    cc_deps = ["//platform:shim_sdl3"],
+    foreign_stack = 2097152,
+    # The package's proofs/Invariants.antt is gc_game's.
+    proofs = ["proofs/Lib.antt"],
+    root = "main/gilt_coast.rt",
+    deps = [
+        ":gc_game",
+        "//engine/platform_ffi:platform_ffi_sdl",
+        "//tools/mimesis/gpu:mimesis_gpu",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "gilt_coast_headless",
+    srcs = ["main/gilt_coast_headless.rt"],
+    axioms = ["platform_ffi::*"],
+    cc_deps = ["//platform:shim_null"],
+    proofs = ["proofs/Lib.antt"],
+    root = "main/gilt_coast_headless.rt",
+    deps = [
+        ":gc_game",
+        "//engine/platform_ffi:platform_ffi_null",
+        "//tools/mimesis:mimesis_cli",
+        "@rattle//library/std",
+    ],
+)
+
+# The files a binary reads from the game directory.
+GAME_DIR = [
+    "boot.scene",
+    "riders.txt",
+    "tracks/harbour_loop.track",
+    "tuning/bike.tuning",
+]
+
+# 600 ticks of the attract race under a counting allocator: no tick allocates, and the state hash every 60 ticks is
+# the same on a second run.
+sh_test(
+    name = "boot_test",
+    size = "small",
+    srcs = ["tests/boot_test.sh"],
+    args = ["$(rootpath //games/gilt_coast/tests/boot)"],
+    data = GAME_DIR + ["//games/gilt_coast/tests/boot"],
+)
+
+# `gilt_coast_headless headless games/gilt_coast --ticks 600 --no-render` prints the same state hash twice.
+sh_test(
+    name = "headless_test",
+    size = "small",
+    srcs = ["tests/headless_test.sh"],
+    args = ["$(rootpath :gilt_coast_headless)"],
+    data = GAME_DIR + [":gilt_coast_headless"],
+)
+
+# gilt_coast_headless needs no libSDL3 and no libvulkan.
+sh_test(
+    name = "headless_deps_test",
+    size = "small",
+    srcs = ["//scripts/tests:headless-deps-test.sh"],
+    args = ["$(rootpath :gilt_coast_headless)"],
+    data = [":gilt_coast_headless"],
+)
+
+# gilt_coast renders the attract race offscreen on lavapipe, the same PNG run after run; gilt_coast_headless doesn't.
+sh_test(
+    name = "screenshot_test",
+    size = "small",
+    srcs = ["tests/screenshot_test.sh"],
+    args = [
+        "$(rootpath :gilt_coast)",
+        "$(rootpath :gilt_coast_headless)",
+    ],
+    data = GAME_DIR + [
+        ":gilt_coast",
+        ":gilt_coast_headless",
+    ],
+    env = {
+        "SDL_AUDIO_DRIVER": "dummy",
+        "SDL_VIDEO_DRIVER": "offscreen",
+        "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    },
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":boot_test",
+        ":headless_deps_test",
+        ":headless_test",
+        ":screenshot_test",
+        ":unit",
+    ],
 )

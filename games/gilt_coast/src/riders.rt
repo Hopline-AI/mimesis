@@ -1,0 +1,115 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `riders.txt`: the seven rivals (specs/0013-game-racer.md, "What the game adds on top of 0006"). After the line
+//! `mimesis-riders 1`, one line a rival:
+//!
+//! ```
+//! rider Vesna ramp 0 skill 1 aggression 0.2 offset 0
+//! ```
+//!
+//! a name of at most 15 letters, a colour ramp from 0 to 2, and its `AiDriver`'s skill, aggression and line offset,
+//! each in the `AiDriver` range. The file is compiled into the game, and a test reads it, so a mistake in it fails
+//! that test rather than a player's boot.
+
+use components::AiDriver;
+use fixed::Fx;
+use std::string::String;
+use textio::{Lexer, Line};
+
+/// How many rivals race the player.
+pub const RIVALS: usize = 7;
+/// The longest rider name.
+pub const NAME_MAX: usize = 15;
+/// How many colour ramps the rival bikes have (0013, "Content list").
+pub const RAMPS: u64 = 3;
+
+/// A rival: name, colour ramp and driver.
+#[derive(Clone, Copy)]
+pub struct Rival {
+    pub name: [u8; NAME_MAX],
+    pub name_len: u8,
+    pub ramp: u8,
+    pub driver: AiDriver,
+}
+
+fn nobody() -> Rival {
+    Rival { name: [0; NAME_MAX], name_len: 0, ramp: 0, driver: AiDriver::default() }
+}
+
+impl Rival {
+    /// The rival's name.
+    pub fn name(&self) -> &[u8] {
+        self.name.get(..self.name_len as usize).unwrap_or(&[])
+    }
+}
+
+/// `v` if it lies in `lo..=hi`, both raw.
+fn within(v: Fx, lo: i32, hi: i32) -> Option<Fx> {
+    if v.raw >= lo && v.raw <= hi { Some(v) } else { None }
+}
+
+/// The rival on one line after `rider`, or why not.
+fn rival(line: &mut Line) -> Result<Rival, &'static str> {
+    let name = line.ident().map_err(|_| "a rider line is `rider NAME ramp R skill S aggression A offset D`")?;
+    if name.is_empty() || name.len() > NAME_MAX || !name.iter().all(|c| c.is_ascii_alphabetic()) {
+        return Err("a rider's name is 1 to 15 letters");
+    }
+    let mut r = nobody();
+    for (k, c) in name.iter().enumerate() {
+        if let Some(slot) = r.name.get_mut(k) {
+            *slot = *c;
+        }
+    }
+    r.name_len = name.len() as u8;
+    line.keyword(b"ramp").map_err(|_| "`ramp` follows the name")?;
+    match line.uint_u64() {
+        Ok(n) if n < RAMPS => r.ramp = n as u8,
+        _ => return Err("`ramp` is 0, 1 or 2"),
+    }
+    line.keyword(b"skill").map_err(|_| "`skill` follows the ramp")?;
+    let skill = line.fx().ok().and_then(|v| within(v, 55706, 65536)).ok_or("`skill` is from 0.85 to 1")?;
+    line.keyword(b"aggression").map_err(|_| "`aggression` follows the skill")?;
+    let aggression = line.fx().ok().and_then(|v| within(v, 0, 65536)).ok_or("`aggression` is from 0 to 1")?;
+    line.keyword(b"offset").map_err(|_| "`offset` follows the aggression")?;
+    let offset = line.fx().ok().and_then(|v| within(v, -786432, 786432)).ok_or("`offset` is from -12 to 12")?;
+    line.end().map_err(|_| "nothing follows the offset")?;
+    r.driver = AiDriver { skill, aggression, line_bias: offset, ..AiDriver::default() };
+    Ok(r)
+}
+
+/// The seven rivals that `text` gives, or the first line that is wrong and why.
+pub fn read_riders(text: &[u8]) -> Result<[Rival; RIVALS], String> {
+    let mut lines = Lexer::new(text);
+    let header = match lines.next_line() {
+        Some(mut first) => first.keyword(b"mimesis-riders").is_ok() && first.uint_u64() == Ok(1) && first.end().is_ok(),
+        None => false,
+    };
+    if !header {
+        return Err(String::from("line 1: a riders file starts with the line `mimesis-riders 1`"));
+    }
+    let mut out = [nobody(); RIVALS];
+    let mut n: usize = 0;
+    while let Some(mut line) = lines.next_line() {
+        let at = line.number();
+        if n >= RIVALS {
+            return Err(format!("line {at}: there are {RIVALS} rivals, and this is an eighth"));
+        }
+        if line.keyword(b"rider").is_err() {
+            return Err(format!("line {at}: each line after the first is `rider NAME ...`"));
+        }
+        match rival(&mut line) {
+            Ok(r) => {
+                if let Some(slot) = out.get_mut(n) {
+                    *slot = r;
+                }
+                n += 1;
+            }
+            Err(why) => return Err(format!("line {at}: {why}")),
+        }
+    }
+    if n < RIVALS {
+        return Err(format!("there are {RIVALS} rivals, and the file gives {n}"));
+    }
+    Ok(out)
+}

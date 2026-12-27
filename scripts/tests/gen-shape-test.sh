@@ -13,7 +13,9 @@ world="$root/engine/world/src/generated/world.rt"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# "kind member derived" per type, in schema order; member is the World's field, as tools/schemagen names it.
+# "kind member derived" per type, in schema order; member is the World's field, as tools/schemagen names it. Schema
+# order groups the types by kind, as 0009's World does: every component, then every resource, then every event, each
+# kind in the order the schema files give it.
 types() {
   grep -v '^[[:space:]]*\(#\|$\)' "$root/engine/schema/schema.list" | while read -r file; do cat "$root/$file"; done |
     awk 'function snake(s,   out, i, c) {
@@ -23,7 +25,11 @@ types() {
          }
          $1 == "component" || $1 == "resource" || $1 == "event" {
            derived = 0; for (i = 4; i <= NF; i++) if ($i == "derived") derived = 1
-           print $1, ($1 == "event" ? "ev_" : "") snake($2), derived
+           n[$1]++; line[$1, n[$1]] = $1 " " ($1 == "event" ? "ev_" : "") snake($2) " " derived
+         }
+         END {
+           split("component resource event", kinds, " ")
+           for (k = 1; k <= 3; k++) for (i = 1; i <= n[kinds[k]]; i++) print line[kinds[k], i]
          }'
 }
 

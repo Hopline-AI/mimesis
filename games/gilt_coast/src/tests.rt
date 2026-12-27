@@ -1,0 +1,180 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use app::{state_hash, tick, InputFrame, InputMapper};
+use components::{FlowMode, RacePhase};
+use scene::FileMap;
+use world::World;
+
+/// The tests' data: the game's own files are read from its directory, which a unit test can't, so these stand in.
+/// //games/gilt_coast:boot_test and headless_test run the shipped files.
+const BOOT: &[u8] = b"mimesis-scene 1\ncapacity entities 64\n";
+const TUNING: &[u8] = b"mimesis-tuning 1\nv_max = 70\n";
+const RIDERS: &[u8] = b"mimesis-riders 1
+rider Vesna   ramp 0 skill 1    aggression 0.2 offset 0
+rider Dario   ramp 1 skill 0.97 aggression 0.8 offset 0.6
+rider Ilse    ramp 2 skill 0.95 aggression 0.4 offset -0.6
+rider Kofi    ramp 0 skill 0.93 aggression 0.7 offset 0.3
+rider Marisol ramp 1 skill 0.91 aggression 0.1 offset -0.3
+rider Teodor  ramp 2 skill 0.89 aggression 0.6 offset 0.8
+rider Juno    ramp 0 skill 0.86 aggression 0.3 offset -0.8
+";
+const TRACK: &[u8] = b"mimesis-track 1
+track \"Test Oval\"
+seed 1
+laps 3
+width 9 shoulder 1.5
+lanes 1 1
+start 0 0 0 heading 0
+segment straight 500
+segment curve right radius 100 angle 180
+segment straight 500
+segment curve right radius 100 angle 180
+close auto
+checkpoint at 500
+checkpoint at 1100
+";
+
+fn booted() -> (GcGame, World) {
+    let Ok(g) = GcGame::new(TUNING, RIDERS, TRACK) else {
+        panic!("the game's data should load");
+    };
+    let Ok(w) = scene::load(b"boot.scene", BOOT, &FileMap::new()) else {
+        panic!("boot.scene should load");
+    };
+    (g, w)
+}
+
+/// Steps `ticks` ticks with no input.
+fn steps(g: &mut GcGame, w: &mut World, ticks: u32) {
+    let mut mapper = InputMapper::new();
+    for _ in 0..ticks {
+        tick(g, w, &mut mapper, InputFrame::NONE);
+    }
+}
+
+/// The furthest any rider has gone along the track, raw.
+fn furthest(w: &World) -> i32 {
+    let mut most = i32::MIN;
+    for i in 0..w.bike.len() {
+        let s = w.bike.value_at(i).s.raw;
+        if s > most {
+            most = s;
+        }
+    }
+    most
+}
+
+#[test]
+fn the_game_boots_from_its_data_and_names_the_file_that_is_wrong() {
+    let (g, _) = booted();
+    let names: Vec<&[u8]> = g.rivals().iter().map(|r| r.name()).collect();
+    assert!(names == [&b"Vesna"[..], b"Dario", b"Ilse", b"Kofi", b"Marisol", b"Teodor", b"Juno"]);
+    let first = g.rivals().first().unwrap();
+    assert!(first.ramp == 0 && first.driver.skill.raw == 65536 && first.driver.aggression.raw == 13107);
+    let last = g.rivals().last().unwrap();
+    assert!(last.driver.skill.raw == 56361 && last.driver.line_bias.raw == -52429);
+    assert!(g.tuning().v_max.raw == 70 * 65536);
+    assert!(INFO.scene == "boot.scene" && INFO.input_map == "input.actions");
+    let wrong = |t: &[u8], r: &[u8], k: &[u8]| match GcGame::new(t, r, k) {
+        Ok(_) => panic!("wrong data loaded"),
+        Err((file, why)) => (file, why),
+    };
+    let (file, why) = wrong(b"mimesis-tuning 1\nv_max = 99\n", RIDERS, TRACK);
+    assert!(file == "tuning/bike.tuning" && why.contains("line 2"));
+    let (file, why) = wrong(TUNING, b"mimesis-riders 1\n", TRACK);
+    assert!(file == "riders.txt" && why.contains("the file gives 0"));
+    let (file, _) = wrong(TUNING, RIDERS, b"mimesis-track 1\nlaps 3\n");
+    assert!(file == "tracks/harbour_loop.track");
+    assert!(FILES == ["tuning/bike.tuning", "riders.txt", "tracks/harbour_loop.track"]);
+}
+
+#[test]
+fn attract_puts_eight_ai_riders_on_the_grid_on_the_first_tick() {
+    let (mut g, mut w) = booted();
+    assert!(w.game_flow.mode == FlowMode::Attract && w.bike.len() == 0);
+    steps(&mut g, &mut w, 1);
+    assert!(w.bike.len() == 8 && w.ai_driver.len() == 8);
+    // The world takes the game's tuning, not BikeTuning's defaults.
+    assert!(w.bike_tuning == *g.tuning() && w.bike_tuning.v_max.raw == 70 * 65536);
+    // Pairs 4 m apart back from 30 m, 1.5 m either side, still on the grid.
+    let mut slots: Vec<(i32, i32)> = Vec::new();
+    for i in 0..w.bike.len() {
+        let b = w.bike.value_at(i);
+        slots.push((b.s.raw / 65536, b.d.raw));
+    }
+    slots.sort();
+    let want = [18, 18, 22, 22, 26, 26, 30, 30];
+    for (k, (s, d)) in slots.iter().enumerate() {
+        let side = if k % 2 == 0 { -98304 } else { 98304 };
+        assert!(want.get(k) == Some(s) && *d == side);
+    }
+    // A second tick puts nobody else there.
+    steps(&mut g, &mut w, 1);
+    assert!(w.bike.len() == 8);
+}
+
+#[test]
+fn only_an_empty_world_gets_the_grid() {
+    let (mut g, mut w) = booted();
+    assert!(sim_race::enter(&mut w, fixed::Fx { raw: 30 * 65536 }, fixed::Fx { raw: 0 }, None).is_some());
+    steps(&mut g, &mut w, 2);
+    assert!(w.bike.len() == 1);
+}
+
+#[test]
+fn the_attract_race_runs_and_gives_one_hash_every_time() {
+    let (mut g, mut w) = booted();
+    steps(&mut g, &mut w, 600);
+    assert!(w.tick == 600 && w.race_clock.phase == RacePhase::Racing && furthest(&w) > 40 * 65536);
+    let (mut g2, mut w2) = booted();
+    steps(&mut g2, &mut w2, 600);
+    assert!(state_hash(&w) == state_hash(&w2));
+}
+
+#[test]
+fn other_modes_put_nobody_on_the_grid_and_dont_race() {
+    for mode in [FlowMode::Title, FlowMode::TrackSelect, FlowMode::Paused, FlowMode::Results] {
+        assert!(!racing(mode));
+        let (mut g, mut w) = booted();
+        w.game_flow.mode = mode;
+        steps(&mut g, &mut w, 60);
+        assert!(w.bike.len() == 0 && w.race_clock.ticks == 0);
+    }
+    assert!(racing(FlowMode::Race) && racing(FlowMode::TimeTrial) && racing(FlowMode::Attract));
+}
+
+#[test]
+fn riders_files_name_their_first_wrong_line() {
+    let good = "rider Vesna ramp 0 skill 1 aggression 0.2 offset 0\n";
+    let seven = |last: &str| {
+        let mut s = String::from("mimesis-riders 1\n");
+        for _ in 0..6 {
+            s.push_str(good);
+        }
+        s.push_str(last);
+        s
+    };
+    assert!(read_riders(seven(good).as_bytes()).is_ok());
+    let cases = [
+        (String::from("mimesis-riders 2\n"), "line 1: a riders file starts with"),
+        (String::from("mimesis-riders 1\n") + good, "there are 7 rivals, and the file gives 1"),
+        (seven(good) + good, "line 9: there are 7 rivals, and this is an eighth"),
+        (seven("racer Vesna\n"), "line 8: each line after the first is `rider NAME ...`"),
+        (seven("rider Vesna_2 ramp 0 skill 1 aggression 0.2 offset 0\n"), "line 8: a rider's name is 1 to 15 letters"),
+        (seven("rider Aleksandrovichhh ramp 0 skill 1 aggression 0 offset 0\n"), "a rider's name is 1 to 15 letters"),
+        (seven("rider Vesna ramp 3 skill 1 aggression 0.2 offset 0\n"), "line 8: `ramp` is 0, 1 or 2"),
+        (seven("rider Vesna ramp 0 skill 0.8 aggression 0.2 offset 0\n"), "line 8: `skill` is from 0.85 to 1"),
+        (seven("rider Vesna ramp 0 skill 1 aggression 1.5 offset 0\n"), "`aggression` is from 0 to 1"),
+        (seven("rider Vesna ramp 0 skill 1 aggression 0.2 offset 13\n"), "`offset` is from -12 to 12"),
+        (seven("rider Vesna ramp 0 skill 1 aggression 0.2\n"), "`offset` follows the aggression"),
+        (seven("rider Vesna ramp 0 skill 1 aggression 0.2 offset 0 fast\n"), "nothing follows the offset"),
+    ];
+    for (text, why) in cases.iter() {
+        match read_riders(text.as_bytes()) {
+            Ok(_) => panic!("{why}: read"),
+            Err(e) => assert!(e.contains(why), "{e}"),
+        }
+    }
+}

@@ -134,6 +134,38 @@ pub fn run_cli_gpu<G: Game, Gp: Gpu>(game: &mut G, gpu: &mut Gp, info: &GameInfo
     o.status
 }
 
+/// The game directory that `argv` names, for a game's binary to load its own data from before it calls `run_cli`:
+/// the operand of `headless`, `run`, `screenshot` and `package`, and `--root` (or `.`) for `replay` and `mcp`. `None`
+/// for a command line that runs no game, asks for help or doesn't parse: `run_cli` handles those without the game.
+pub fn game_dir<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let p = parse(argv).ok()?;
+    let c = p.command?;
+    if !c.needs_game() || p.help {
+        return None;
+    }
+    match c {
+        Command::Replay | Command::Mcp => match p.root {
+            Some(i) => argv.get(i).copied(),
+            None => Some(b"."),
+        },
+        _ => cmd_replay::line(argv, &p, c).op(argv, 0),
+    }
+}
+
+/// What a game's binary exits with when `file`, one of the game's own data files in its game directory, doesn't load
+/// (`why`): CLI004 on stderr, as `run_cli` reports, as JSON if `argv` asks for it. Returns the exit status, 1.
+#[unconfined]
+pub fn game_data_unreadable(argv: &[&[u8]], file: &str, why: &str) -> i32 {
+    let mut o = Outcome { status: ERROR, out: Vec::new(), err: Vec::new(), serve: false, writes: Vec::new() };
+    let message = format!("the game's `{file}` doesn't load: {why}");
+    let fix = "if the file is missing, name the game's own directory as the command's game directory; else correct \
+               the file where the message says"
+        .to_string();
+    report(&mut o, has(argv, "--json"), Code::Unreadable, 0, message, fix);
+    let _ = std::io::stderr().write_all(&o.err);
+    ERROR
+}
+
 /// What `run_cli` does, with the files it reads given in `files` and its output kept rather than written.
 pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileMap) -> Outcome {
     run_gpu(game, &mut NoGpu, info, argv, files)
