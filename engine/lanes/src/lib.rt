@@ -3,7 +3,7 @@
 
 //! Render-side maths in lanes (specs/0004-math.md): eight floats at a time in `Floats`, four in `Quad`, and the
 //! `Flags` and `QuadFlags` their comparisons give; eight points in `Vec3x8`; column-major `Mat4` with the
-//! projections; and the one-way conversion from fixed point. Each contract says what happens in one lane. No plain
+//! projections; frustum culling and screen projection; and the one-way conversion from fixed point. Each contract says what happens in one lane. No plain
 //! `f32` operator appears in the crate: a scalar is lane 0 of a `Quad` or `Floats`, and lane operators carry no NaN
 //! goals.
 
@@ -13,6 +13,7 @@
 mod convert;
 mod flags;
 mod floats;
+mod frustum;
 mod mat4;
 mod quad;
 mod vec3x8;
@@ -20,6 +21,7 @@ mod vec3x8;
 pub use convert::{floats_from_fx, quad_from_fx};
 pub use flags::Flags;
 pub use floats::Floats;
+pub use frustum::{Frustum, project_to_screen};
 pub use mat4::Mat4;
 pub use quad::{Quad, QuadFlags};
 pub use vec3x8::Vec3x8;

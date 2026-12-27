@@ -217,6 +217,45 @@ raws = [0, 1, -1, 2, 65536, -65536, 98304, 2**31 - 1, -(2**31), 2**24, 2**24 + 1
 raws += [12345678, -12345678]
 raws += [rng.randrange(-(2**31), 2**31) for _ in range(48)]
 
+# project_to_screen: m, width and height, the x, y and z of eight points, their pixel x and y, and 1 where in front
+# (else 0). Six points of each case are in front, near the view; two are behind the camera. Drawn after FX_RAW's
+# values, so the tables above keep theirs.
+def check_project(m, eye, target, width, height):
+    def pixel(p):
+        c = apply(m, p + [1])
+        return (c[0] / c[3] + 1) * 0.5 * width, (1 - c[1] / c[3]) * 0.5 * height
+    x, y = pixel(target)
+    # m is rounded to f32, so the target lands in the middle only to within f32 rounding.
+    assert abs(x - width / 2) < 1e-3 and abs(y - height / 2) < 1e-3, "the target is the middle of the screen"
+    assert pixel([target[0], target[1] + 1, target[2]])[1] < height / 2, "up is toward the top, y down"
+    return pixel
+
+
+values = []
+for case, (width, height) in enumerate([(320, 180), (1280, 720), (640, 480), (256, 224)]):
+    eye = [draw(-40, 40), draw(2, 30), draw(-40, 40)]
+    target = [draw(-5, 5), draw(0, 3), draw(-5, 5)]
+    camera = check_look_at(eye, target, [0.0, 1.0, 0.0])
+    cot = f32(1 / math.tan(math.radians(rng.uniform(20, 45))))
+    m = rounded(mul(check_perspective(cot, f32(width / height), f32(0.1), f32(500)), camera))
+    pixel = check_project(m, eye, target, width, height)
+    points = []
+    while len(points) < 6:
+        p = [draw(-30, 30), draw(-5, 10), draw(-30, 30)]
+        c = apply(m, p + [1])
+        if c[3] > 1 and abs(c[0]) <= 1.5 * c[3] and abs(c[1]) <= 1.5 * c[3]:
+            points.append(p)
+    for _ in range(2):
+        u = rng.uniform(0.2, 1)
+        points.append([f32(eye[i] + (eye[i] - target[i]) * u + rng.uniform(-1, 1)) for i in range(3)])
+    clip = [apply(m, p + [1]) for p in points]
+    assert all(c[3] > 0 for c in clip[:6]) and all(c[3] < 0 for c in clip[6:]), "six in front, two behind"
+    xs, ys = zip(*[pixel(p) if c[3] > 0 else (0.0, 0.0) for p, c in zip(points, clip)])
+    values += [bits(x) for x in flat(m)] + [bits(f32(width)), bits(f32(height))]
+    values += [bits(p[axis]) for axis in range(3) for p in points]
+    values += [bits(f32(x)) for x in xs] + [bits(f32(y)) for y in ys] + [bits(1.0 if c[3] > 0 else 0.0) for c in clip]
+table("PROJECT", "m, width, height, eight points, their pixel x and y, and 1 where in front", 4, 66, values)
+
 lines = [
     "// Copyright 2026 Hopline Private Limited",
     "// SPDX-License-Identifier: AGPL-3.0-or-later",
