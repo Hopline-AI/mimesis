@@ -127,6 +127,7 @@ A code's three letters name what reports it: `BUD` budgets (spec 0012), `CAP` ca
 | <a id="sty004"></a>STY004 | error | preset key or section given twice |
 | <a id="sty010"></a>STY010 | error | golden image differs |
 | <a id="sty011"></a>STY011 | error | renderer driver differs from the golden |
+| <a id="sty012"></a>STY012 | error | golden or case file malformed |
 | <a id="sty020"></a>STY020 | error | pixels outside the palette |
 | <a id="sty021"></a>STY021 | warning | gold share outside its band |
 | <a id="sty022"></a>STY022 | warning | dark share outside its band |

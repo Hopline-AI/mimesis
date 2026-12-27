@@ -77,7 +77,7 @@ const SCREENSHOT: [Flag; 7] = [
     Flag { name: "--preset", value: true },
     Flag { name: "--scale", value: true },
 ];
-const GOLDEN: [Flag; 1] = [Flag { name: "--reference", value: true }];
+const GOLDEN: [Flag; 2] = [Flag { name: "--reference", value: true }, Flag { name: "--tolerant", value: false }];
 const REVIEW: [Flag; 2] = [Flag { name: "--preset", value: true }, Flag { name: "--assets", value: false }];
 const TIMELAPSE: [Flag; 3] = [Flag { name: "--out", value: true }, Flag { name: "--fps", value: true }, Flag { name: "--caption", value: false }];
 

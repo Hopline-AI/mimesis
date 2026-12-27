@@ -125,6 +125,8 @@ fn each_outcome_has_its_exit_status_and_code() {
         let o = outcome(&[c.name()]);
         if c.needs_game() {
             assert!(o.status == USAGE && has_text(&o.err, "CLI001") && has_text(&o.err, "the game's own binary"));
+        } else if c == Command::Golden {
+            assert!(o.status == USAGE && has_text(&o.err, "CLI001") && has_text(&o.err, "`check` with one case"));
         } else {
             assert!(o.status == ERROR && has_text(&o.err, "CLI003") && has_text(&o.err, "is not implemented yet"));
         }

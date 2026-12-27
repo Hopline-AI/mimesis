@@ -9,6 +9,7 @@
 //! Exit status: 0 ok, 1 an error diagnostic, 2 a usage error (CLI001, CLI002), 3 an internal fault (CLI900).
 
 pub mod args;
+mod cmd_golden;
 mod cmd_headless;
 mod cmd_mcp;
 mod cmd_replay;
@@ -150,6 +151,10 @@ pub fn run<G: Game>(game: &mut G, info: &GameInfo, argv: &[&[u8]], files: &FileM
         let fix = format!("check that the client keeps both pipes open, then start `{binary} mcp` again");
         report(&mut o, p.json, Code::Fault, 0, message, fix);
         o.status = FAULT;
+        return o;
+    }
+    if c == Command::Golden {
+        cmd_golden::golden(&mut o, &p, argv, files, binary);
         return o;
     }
     if c == Command::Replay {
@@ -321,5 +326,7 @@ fn commands(s: &mut String, game: bool) {
 mod replay_tests;
 #[cfg(test)]
 mod headless_tests;
+#[cfg(test)]
+mod golden_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,187 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The two text files of a golden-image test (specs/0011-quality-guardrails.md, "Golden-image tests").
+//!
+//! A `.golden` file is 0008's three lines, which demo/cube's golden test writes too: `size W H`, `fnv1a64 0x` and
+//! 16 hex digits (of the frame's RGBA bytes), and `driver` and the renderer's driver line.
+//!
+//! A `.case` file says what to render, one `key value` a line: `game` (the game directory) and `tick` are needed;
+//! `replay`, `camera` (`game` if not given), `preset` and `scale` (1 if not given) may follow. Blank lines and lines
+//! starting with `#` are comments.
+
+use diag::{Diagnostic, Severity};
+use std::string::String;
+use std::vec::Vec;
+
+/// STY012: a `.golden` or `.case` file that doesn't read, at `line` of `file` (0 for the whole file).
+pub fn malformed(file: &str, line: u32, message: String) -> Diagnostic {
+    Diagnostic {
+        code: *b"STY012",
+        severity: Severity::Error,
+        file: String::from(file),
+        line,
+        col: 0,
+        message,
+        fix: String::from("specs/0011-quality-guardrails.md, \"Golden-image tests\", gives both formats"),
+        edits: Vec::new(),
+    }
+}
+
+/// What a `.golden` file holds.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Golden {
+    pub w: u32,
+    pub h: u32,
+    pub fnv: u64,
+    pub driver: String,
+}
+
+/// What a `.case` file holds.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Case {
+    pub game: String,
+    pub replay: Option<String>,
+    pub tick: u64,
+    pub camera: String,
+    pub preset: Option<String>,
+    pub scale: u32,
+}
+
+/// The lines of `text`, without their `\r`.
+fn lines(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        out.push(line.strip_suffix('\r').unwrap_or(line));
+    }
+    if out.last() == Some(&"") {
+        out.pop();
+    }
+    out
+}
+
+/// `s` as a whole number, or `None`.
+fn number(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 19 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for c in s.bytes() {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add((c - b'0') as u64);
+    }
+    Some(n)
+}
+
+/// `s` as `0x` and 16 hex digits, or `None`.
+fn hex64(s: &str) -> Option<u64> {
+    let digits = s.strip_prefix("0x")?;
+    if digits.len() != 16 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for c in digits.bytes() {
+        let d = if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else if c >= b'A' && c <= b'F' {
+            c - b'A' + 10
+        } else {
+            return None;
+        };
+        n = (n << 4) | d as u64;
+    }
+    Some(n)
+}
+
+/// A `u32` from `s`, or `None` if it isn't one.
+fn number32(s: &str) -> Option<u32> {
+    match number(s) {
+        Some(n) if n <= u32::MAX as u64 => Some(n as u32),
+        _ => None,
+    }
+}
+
+/// Reads a `.golden` file, or says what is wrong with it.
+pub fn read_golden(text: &[u8]) -> Result<Golden, String> {
+    let Ok(text) = core::str::from_utf8(text) else {
+        return Err(String::from("a golden file is UTF-8 text"));
+    };
+    let l = lines(text);
+    if l.len() != 3 {
+        return Err(format!("a golden file is 3 lines (size, fnv1a64, driver), not {}", l.len()));
+    }
+    let size = l[0].strip_prefix("size ").and_then(|s| s.split_once(' '));
+    let Some((w, h)) = size.and_then(|(w, h)| Some((number32(w)?, number32(h)?))) else {
+        return Err(String::from("line 1 is `size W H`"));
+    };
+    let Some(fnv) = l[1].strip_prefix("fnv1a64 ").and_then(hex64) else {
+        return Err(String::from("line 2 is `fnv1a64 0x` and 16 hex digits"));
+    };
+    let Some(driver) = l[2].strip_prefix("driver ") else {
+        return Err(String::from("line 3 is `driver` and the renderer's driver line"));
+    };
+    Ok(Golden { w, h, fnv, driver: String::from(driver) })
+}
+
+/// `g` as a `.golden` file.
+pub fn write_golden(g: &Golden) -> String {
+    format!("size {} {}\nfnv1a64 {:#018x}\ndriver {}\n", g.w, g.h, g.fnv, g.driver)
+}
+
+/// Reads a `.case` file, or gives each line that is wrong (counted from 1; 0 for the file) and why.
+pub fn read_case(text: &[u8]) -> Result<Case, Vec<(u32, String)>> {
+    let mut errors: Vec<(u32, String)> = Vec::new();
+    let Ok(text) = core::str::from_utf8(text) else {
+        errors.push((0, String::from("a case file is UTF-8 text")));
+        return Err(errors);
+    };
+    let mut case = Case { game: String::new(), replay: None, tick: 0, camera: String::from("game"), preset: None, scale: 1 };
+    let mut seen = [false; 6];
+    let keys = ["game", "replay", "tick", "camera", "preset", "scale"];
+    let mut number_of: u32 = 0;
+    for line in lines(text) {
+        number_of = number_of.saturating_add(1);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            errors.push((number_of, format!("`{line}` is not `key value`")));
+            continue;
+        };
+        let Some(k) = keys.iter().position(|x| *x == key) else {
+            errors.push((number_of, format!("`{key}` is not a case key: game, replay, tick, camera, preset or scale")));
+            continue;
+        };
+        if seen[k] {
+            errors.push((number_of, format!("`{key}` is given twice")));
+            continue;
+        }
+        seen[k] = true;
+        let value = String::from(value);
+        match k {
+            0 => case.game = value,
+            1 => case.replay = Some(value),
+            2 => match number(&value) {
+                Some(t) => case.tick = t,
+                None => errors.push((number_of, format!("`tick` is a whole number, not `{value}`"))),
+            },
+            3 => case.camera = value,
+            4 => case.preset = Some(value),
+            _ => match number32(&value) {
+                Some(s) if s >= 1 => case.scale = s,
+                _ => errors.push((number_of, format!("`scale` is a whole number from 1, not `{value}`"))),
+            },
+        }
+    }
+    if !seen[0] {
+        errors.push((0, String::from("a case needs `game`: the game directory")));
+    }
+    if !seen[2] {
+        errors.push((0, String::from("a case needs `tick`: the tick to render")));
+    }
+    if errors.is_empty() { Ok(case) } else { Err(errors) }
+}

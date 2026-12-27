@@ -1,0 +1,37 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The PNGs of a golden check (specs/0011-quality-guardrails.md, "Golden-image tests"): the reference image read
+//! from `--reference`, and the actual and diff images a failed check writes beside its case.
+
+use png::decode_png;
+use pngenc::{encode_rgba8, PngError};
+use std::string::String;
+use std::vec::Vec;
+
+use crate::compare::{Checked, Frame};
+
+/// A reference PNG as a frame rendered by `driver`, the golden's own: the reference is the golden's image. `None` if
+/// the bytes aren't a PNG this decoder reads.
+pub fn reference(bytes: &[u8], driver: &str) -> Option<Frame> {
+    let t = decode_png(bytes).ok()?;
+    Some(Frame { w: t.width as u32, h: t.height as u32, rgba: t.pixels, driver: String::from(driver) })
+}
+
+/// The files a check of case `name` writes, as paths and bytes: nothing when it passed; else `<name>.actual.png`,
+/// and `<name>.diff.png` when it had a reference to measure against.
+pub fn outputs(name: &str, actual: &Frame, c: &Checked) -> Result<Vec<(String, Vec<u8>)>, PngError> {
+    let mut files = Vec::new();
+    if c.pass {
+        return Ok(files);
+    }
+    let mut png = Vec::new();
+    encode_rgba8(actual.w, actual.h, &actual.rgba, &mut png)?;
+    files.push((format!("{name}.actual.png"), png));
+    if let Some(d) = &c.diff {
+        let mut png = Vec::new();
+        encode_rgba8(actual.w, actual.h, &d.image, &mut png)?;
+        files.push((format!("{name}.diff.png"), png));
+    }
+    Ok(files)
+}

@@ -1,0 +1,23 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Golden-image tests (specs/0011-quality-guardrails.md, "Golden-image tests"): each `<suite>/<name>.case` here, with
+# the `.golden` beside it, checked by scripts/golden.sh. A new golden is fine in any PR; changing one is an owner PR.
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "golden_test",
+    size = "small",
+    srcs = ["//scripts:golden.sh"],
+    args = ["$(rootpath //tools/mimesis/main:mimesis)"],
+    data = glob(
+        [
+            "**/*.case",
+            "**/*.golden",
+            "**/*.replay",
+        ],
+        allow_empty = True,
+    ) + ["//tools/mimesis/main:mimesis"],
+    tags = ["golden"],
+)
