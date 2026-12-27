@@ -113,6 +113,7 @@ STY003 error preset value out of range
 STY004 error preset key or section given twice
 STY010 error golden image differs
 STY011 error renderer driver differs from the golden
+STY012 error golden or case file malformed
 STY020 error pixels outside the palette
 STY021 warning gold share outside its band
 STY022 warning dark share outside its band

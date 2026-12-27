@@ -1,0 +1,19 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Golden-image tests (specs/0011-quality-guardrails.md, "Golden-image tests"): the `.golden` and `.case` formats,
+//! and the check of a rendered frame against its golden, with the difference from a reference image drawn.
+//! `mimesis golden` (tools/mimesis) renders the cases and calls these.
+
+#![targets("x86_64-linux")]
+
+mod compare;
+mod format;
+mod pngs;
+
+pub use compare::{check, diff, tolerable, Checked, Diff, Frame, DIFF_RED};
+pub use format::{malformed, read_case, read_golden, write_golden, Case, Golden};
+pub use pngs::{outputs, reference};
+
+#[cfg(test)]
+mod tests;

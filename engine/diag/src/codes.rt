@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 146] = [
+pub static CODES: [Entry; 147] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -128,6 +128,7 @@ pub static CODES: [Entry; 146] = [
     Entry { code: *b"STY004", severity: Some(Severity::Error), meaning: "preset key or section given twice" },
     Entry { code: *b"STY010", severity: Some(Severity::Error), meaning: "golden image differs" },
     Entry { code: *b"STY011", severity: Some(Severity::Error), meaning: "renderer driver differs from the golden" },
+    Entry { code: *b"STY012", severity: Some(Severity::Error), meaning: "golden or case file malformed" },
     Entry { code: *b"STY020", severity: Some(Severity::Error), meaning: "pixels outside the palette" },
     Entry { code: *b"STY021", severity: Some(Severity::Warning), meaning: "gold share outside its band" },
     Entry { code: *b"STY022", severity: Some(Severity::Warning), meaning: "dark share outside its band" },

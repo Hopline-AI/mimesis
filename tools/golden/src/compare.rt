@@ -1,0 +1,174 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Checking a rendered frame against its `.golden` file (specs/0011-quality-guardrails.md, "Golden-image tests").
+//!
+//! On the golden's own driver the check is exact: the frame's size and the fnv1a64 of its RGBA bytes must match, or
+//! it is STY010. On another driver it is STY011, unless the check is tolerant and has a reference image. Then it
+//! passes when at most 0.1 % of the pixels differ from the reference and none by more than 2/255. Given a reference
+//! of the frame's size, the check also measures how the frame differs from it and draws the difference: differing
+//! pixels in palette red over a darkened copy of the frame.
+
+use diag::{Diagnostic, Severity};
+use pngenc::fnv1a64;
+use std::string::String;
+use std::vec::Vec;
+
+use crate::format::Golden;
+
+/// The red differing pixels are drawn in: the default palette's `signal-0`, #c23b3b (presets/dusk_gold.preset).
+pub const DIFF_RED: [u8; 4] = [0xC2, 0x3B, 0x3B, 0xFF];
+
+/// A frame of RGBA8 pixels, row by row from the top, and the driver that rendered it.
+#[derive(Clone, Drop)]
+pub struct Frame {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    pub driver: String,
+}
+
+/// How a frame differs from a reference of its size.
+#[derive(Clone, Drop)]
+pub struct Diff {
+    /// How many pixels differ in any channel.
+    pub pixels: u64,
+    /// The largest difference in any channel of any pixel, out of 255.
+    pub max_delta: u8,
+    /// The smallest box holding every differing pixel: left, top, right and bottom, inclusive.
+    pub bbox: Option<[u32; 4]>,
+    /// The difference drawn, as RGBA8 of the frame's size.
+    pub image: Vec<u8>,
+}
+
+/// A check's outcome: whether it passed, what it reports, and the difference from the reference if it had one.
+#[derive(Drop)]
+pub struct Checked {
+    pub pass: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub diff: Option<Diff>,
+}
+
+/// How `actual` differs from `expected`, both `w * h` pixels of RGBA8.
+pub fn diff(w: u32, h: u32, expected: &[u8], actual: &[u8]) -> Diff {
+    let mut d = Diff { pixels: 0, max_delta: 0, bbox: None, image: Vec::new() };
+    let n = (w as usize).saturating_mul(h as usize);
+    for i in 0..n {
+        let at = i.saturating_mul(4);
+        let (Some(e), Some(a)) = (expected.get(at..at.saturating_add(4)), actual.get(at..at.saturating_add(4))) else {
+            break;
+        };
+        let mut delta: u8 = 0;
+        for k in 0..4 {
+            if let (Some(x), Some(y)) = (e.get(k), a.get(k)) {
+                let m = if x > y { x - y } else { y - x };
+                if m > delta {
+                    delta = m;
+                }
+            }
+        }
+        if delta == 0 {
+            for k in 0..3 {
+                d.image.push(a.get(k).copied().unwrap_or(0) >> 2);
+            }
+            d.image.push(255);
+            continue;
+        }
+        d.image.extend_from_slice(&DIFF_RED);
+        d.pixels = d.pixels.saturating_add(1);
+        if delta > d.max_delta {
+            d.max_delta = delta;
+        }
+        let x = (i % (w.max(1) as usize)) as u32;
+        let y = (i / (w.max(1) as usize)) as u32;
+        d.bbox = match d.bbox {
+            None => Some([x, y, x, y]),
+            Some([l, t, r, b]) => Some([l.min(x), t.min(y), r.max(x), b.max(y)]),
+        };
+    }
+    d
+}
+
+/// Whether `d` is within `--tolerant`'s bounds for a frame of `total` pixels: at most 0.1 % differ, by at most 2/255.
+pub fn tolerable(d: &Diff, total: u64) -> bool {
+    d.pixels.saturating_mul(1000) <= total && d.max_delta <= 2
+}
+
+fn differs(file: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        code: *b"STY010",
+        severity: Severity::Error,
+        file: String::from(file),
+        line: 0,
+        col: 0,
+        message,
+        fix: String::from("find what changed the frame; if the change is meant, regenerate the golden in an owner PR \
+                           and link the old and new reference PNGs"),
+        edits: Vec::new(),
+    }
+}
+
+fn driver_changed(file: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        code: *b"STY011",
+        severity: Severity::Error,
+        file: String::from(file),
+        line: 0,
+        col: 0,
+        message,
+        fix: String::from("lavapipe changed; regenerate in an owner PR. On a real GPU, pass --tolerant and --reference"),
+        edits: Vec::new(),
+    }
+}
+
+/// What `d` says, for a message.
+fn described(d: &Diff) -> String {
+    match d.bbox {
+        Some([l, t, r, b]) => {
+            format!("; {} pixels differ by up to {}/255, within ({l}, {t}) to ({r}, {b})", d.pixels, d.max_delta)
+        }
+        None => String::from("; no pixel differs from the reference"),
+    }
+}
+
+/// Checks `actual` against `golden` (whose file is `file`, for the diagnostics), measuring it against `reference` if
+/// that is given and the frame's size.
+pub fn check(golden: &Golden, file: &str, actual: &Frame, reference: Option<&Frame>, tolerant: bool) -> Checked {
+    let mut out = Checked { pass: false, diagnostics: Vec::new(), diff: None };
+    if let Some(r) = reference {
+        let n = (actual.w as usize).saturating_mul(actual.h as usize).saturating_mul(4);
+        if r.w == actual.w && r.h == actual.h && r.rgba.len() == n && actual.rgba.len() == n {
+            out.diff = Some(diff(actual.w, actual.h, &r.rgba, &actual.rgba));
+        }
+    }
+    let about = match &out.diff {
+        Some(d) => described(d),
+        None => String::new(),
+    };
+    if actual.driver != golden.driver {
+        let total = (actual.w as u64).saturating_mul(actual.h as u64);
+        if let (true, Some(d)) = (tolerant, &out.diff) {
+            if tolerable(d, total) {
+                out.pass = true;
+                return out;
+            }
+        }
+        let message =
+            format!("the frame was rendered by `{}`, and the golden by `{}`{about}", actual.driver, golden.driver);
+        out.diagnostics.push(driver_changed(file, message));
+        return out;
+    }
+    if actual.w != golden.w || actual.h != golden.h {
+        let message = format!("the frame is {} x {}, and the golden {} x {}", actual.w, actual.h, golden.w, golden.h);
+        out.diagnostics.push(differs(file, message));
+        return out;
+    }
+    let fnv = fnv1a64(&actual.rgba);
+    if fnv != golden.fnv {
+        let message = format!("fnv1a64 {:#018x} expected, {fnv:#018x} actual{about}", golden.fnv);
+        out.diagnostics.push(differs(file, message));
+        return out;
+    }
+    out.pass = true;
+    out
+}

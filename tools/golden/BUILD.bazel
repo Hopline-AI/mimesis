@@ -1,0 +1,29 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Golden-image tests (specs/0011-quality-guardrails.md, "Golden-image tests"): the `.golden` and `.case` formats and
+# the check of a frame against its golden.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "golden",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/assets/png",
+        "//engine/diag",
+        "//engine/pngenc",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":golden",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)

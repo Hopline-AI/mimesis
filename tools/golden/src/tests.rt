@@ -1,0 +1,222 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::*;
+use pngenc::fnv1a64;
+use std::string::String;
+use std::vec::Vec;
+
+const LAVAPIPE: &str = "llvmpipe; 25.2.8; Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)";
+
+/// A synthetic 8 x 4 frame: a gradient, so every pixel differs from its neighbours.
+fn frame(driver: &str) -> Frame {
+    let mut rgba = Vec::new();
+    for y in 0..4u32 {
+        for x in 0..8u32 {
+            rgba.extend_from_slice(&[(x * 30) as u8, (y * 60) as u8, 100, 255]);
+        }
+    }
+    Frame { w: 8, h: 4, rgba, driver: String::from(driver) }
+}
+
+/// The golden that `f` matches.
+fn golden_of(f: &Frame) -> Golden {
+    Golden { w: f.w, h: f.h, fnv: fnv1a64(&f.rgba), driver: f.driver.clone() }
+}
+
+/// `f` with pixel `(x, y)`'s red channel raised by `by`.
+fn nudged(f: &Frame, x: u32, y: u32, by: u8) -> Frame {
+    let mut g = f.clone();
+    let at = (y as usize).saturating_mul(f.w as usize).saturating_add(x as usize).saturating_mul(4);
+    if let Some(r) = g.rgba.get_mut(at) {
+        *r = r.saturating_add(by);
+    }
+    g
+}
+
+/// The one diagnostic `c` reports.
+fn only(c: &Checked) -> &diag::Diagnostic {
+    assert!(c.diagnostics.len() == 1);
+    match c.diagnostics.first() {
+        Some(d) => d,
+        None => panic!(),
+    }
+}
+
+/// The message of error `k` of `e`.
+fn why(e: &Vec<(u32, String)>, k: usize) -> &str {
+    match e.get(k) {
+        Some((_, m)) => m,
+        None => panic!(),
+    }
+}
+
+/// A 1000 x 4 grey frame with the first `off` pixels' red raised by `by`.
+fn big(driver: &str, off: u32, by: u8) -> Frame {
+    let mut rgba = Vec::new();
+    rgba.resize(1000 * 4 * 4, 128u8);
+    for k in 0..off {
+        if let Some(r) = rgba.get_mut((k as usize).saturating_mul(4)) {
+            *r = 128u8.saturating_add(by);
+        }
+    }
+    Frame { w: 1000, h: 4, rgba, driver: String::from(driver) }
+}
+
+fn has(s: &str, part: &str) -> bool {
+    s.contains(part)
+}
+
+#[test]
+fn an_equal_frame_passes() {
+    let f = frame(LAVAPIPE);
+    let c = check(&golden_of(&f), "t.golden", &f, None, false);
+    assert!(c.pass && c.diagnostics.is_empty() && c.diff.is_none());
+    // With a reference, the difference is measured and is nothing.
+    let c = check(&golden_of(&f), "t.golden", &f, Some(&f), false);
+    let d = c.diff.unwrap();
+    assert!(c.pass && d.pixels == 0 && d.max_delta == 0 && d.bbox.is_none());
+}
+
+#[test]
+fn one_pixel_off_fails_with_sty010_and_the_difference_drawn() {
+    let f = frame(LAVAPIPE);
+    let g = golden_of(&f);
+    let off = nudged(&f, 5, 2, 9);
+    let c = check(&g, "racer/start.golden", &off, None, false);
+    assert!(!c.pass);
+    let d = only(&c);
+    assert!(&d.code == b"STY010" && d.file == "racer/start.golden");
+    let want = format!("fnv1a64 {:#018x} expected, {:#018x} actual", g.fnv, fnv1a64(&off.rgba));
+    assert!(d.message == want);
+    // With the reference: one pixel, 9/255, boxed where it is, and drawn red over a darkened copy.
+    let c = check(&g, "racer/start.golden", &off, Some(&f), false);
+    assert!(has(&only(&c).message, "; 1 pixels differ by up to 9/255, within (5, 2) to (5, 2)"));
+    let diff = c.diff.unwrap();
+    assert!(!c.pass && diff.pixels == 1 && diff.max_delta == 9 && diff.bbox == Some([5, 2, 5, 2]));
+    let at = ((2 * 8 + 5) * 4) as usize;
+    assert!(diff.image.len() == f.rgba.len() && diff.image.get(at..at + 4) == Some(&DIFF_RED[..]));
+    // Pixel (1, 3) is (30, 180, 100), darkened to a quarter, opaque.
+    let at = ((3 * 8 + 1) * 4) as usize;
+    assert!(diff.image.get(at..at + 4) == Some(&[7u8, 45, 25, 255][..]));
+}
+
+#[test]
+fn a_size_mismatch_fails() {
+    let f = frame(LAVAPIPE);
+    let mut g = golden_of(&f);
+    g.w = 16;
+    let c = check(&g, "t.golden", &f, None, false);
+    assert!(!c.pass && &only(&c).code == b"STY010");
+    assert!(only(&c).message == "the frame is 8 x 4, and the golden 16 x 4");
+}
+
+#[test]
+fn a_driver_mismatch_is_sty011_unless_tolerated_against_a_reference() {
+    let f = frame(LAVAPIPE);
+    let g = golden_of(&f);
+    let gpu = frame("RADV NAVI21; 25.0");
+    let c = check(&g, "t.golden", &gpu, None, false);
+    assert!(!c.pass && &only(&c).code == b"STY011");
+    assert!(has(&only(&c).message, "rendered by `RADV NAVI21; 25.0`, and the golden by `llvmpipe;"));
+    // Even with the same pixels, another driver fails without --tolerant.
+    assert!(!check(&g, "t.golden", &gpu, Some(&f), false).pass);
+    // --tolerant needs a reference: without one it fails.
+    assert!(!check(&g, "t.golden", &gpu, None, true).pass);
+    // 32 pixels allow none to differ (0.1 % of 32 is under one), so a tolerant check needs them all equal...
+    assert!(check(&g, "t.golden", &gpu, Some(&f), true).pass);
+    assert!(!check(&g, "t.golden", &nudged(&gpu, 0, 0, 1), Some(&f), true).pass);
+    // ...but a big frame tolerates 0.1 % of its pixels off by 2/255 at most.
+    let reference = big(LAVAPIPE, 0, 0);
+    let gb = golden_of(&reference);
+    assert!(check(&gb, "t.golden", &big("gpu", 4, 2), Some(&reference), true).pass);
+    let c = check(&gb, "t.golden", &big("gpu", 5, 2), Some(&reference), true);
+    assert!(!c.pass && has(&only(&c).message, "; 5 pixels differ by up to 2/255"));
+    assert!(!check(&gb, "t.golden", &big("gpu", 1, 3), Some(&reference), true).pass);
+}
+
+#[test]
+fn golden_files_read_and_write_as_demo_cube_writes_them() {
+    let text = format!("size 480 270\nfnv1a64 0x60875c1aecbcd2b5\ndriver {LAVAPIPE}\n");
+    let g = read_golden(text.as_bytes()).unwrap();
+    assert!(g.w == 480 && g.h == 270 && g.fnv == 0x6087_5c1a_ecbc_d2b5 && g.driver == LAVAPIPE);
+    assert!(write_golden(&g) == text);
+    // CRLF reads the same.
+    assert!(read_golden(text.replace('\n', "\r\n").as_bytes()).unwrap() == g);
+    let bad = [
+        ("size 480 270\nfnv1a64 0x60875c1aecbcd2b5\n", "3 lines"),
+        ("size 480\nfnv1a64 0x60875c1aecbcd2b5\ndriver x\n", "line 1 is `size W H`"),
+        ("size 480 270\nfnv1a64 0x60875c1a\ndriver x\n", "line 2 is `fnv1a64 0x`"),
+        ("size 480 270\nfnv1a64 0x60875c1aecbcd2bg\ndriver x\n", "line 2"),
+        ("size 480 270\ndriver x\nfnv1a64 0x60875c1aecbcd2b5\n", "line 2"),
+        ("size 480 270\nfnv1a64 0x60875c1aecbcd2b5\nrenderer x\n", "line 3 is `driver`"),
+    ];
+    for (text, why) in bad {
+        let Err(e) = read_golden(text.as_bytes()) else {
+            panic!();
+        };
+        assert!(has(&e, why));
+    }
+}
+
+#[test]
+fn cases_read_with_their_defaults_and_every_error_named() {
+    let text = "# the grid at the start\ngame games/gilt_coast\nreplay tests/golden/racer/start.replay\ntick 240\n\
+                camera game\npreset dusk_gold\nscale 1\n";
+    let c = read_case(text.as_bytes()).unwrap();
+    assert!(c.game == "games/gilt_coast" && c.replay.as_deref() == Some("tests/golden/racer/start.replay"));
+    assert!(c.tick == 240 && c.camera == "game" && c.preset.as_deref() == Some("dusk_gold") && c.scale == 1);
+    let c = read_case(b"game g\n\ntick 5\n").unwrap();
+    assert!(c.replay.is_none() && c.camera == "game" && c.preset.is_none() && c.scale == 1);
+    let Err(e) = read_case(b"game g\ngame h\ntick soon\nlight on\nscale 0\nnokey\n") else {
+        panic!();
+    };
+    let lines: Vec<u32> = e.iter().map(|(l, _)| *l).collect();
+    assert!(lines == [2, 3, 4, 5, 6]);
+    assert!(has(why(&e, 0), "`game` is given twice") && has(why(&e, 1), "`tick` is a whole number, not `soon`"));
+    assert!(has(why(&e, 2), "`light` is not a case key") && has(why(&e, 3), "`scale` is a whole number from 1"));
+    assert!(has(why(&e, 4), "`nokey` is not `key value`"));
+    let Err(e) = read_case(b"replay r\n") else {
+        panic!();
+    };
+    assert!(e.len() == 2 && has(why(&e, 0), "a case needs `game`") && has(why(&e, 1), "a case needs `tick`"));
+    let Err(e) = read_case(b"game g\ngame h\n") else {
+        panic!();
+    };
+    let d = malformed("racer/start.case", 2, String::from(why(&e, 0)));
+    assert!(&d.code == b"STY012" && d.line == 2 && d.file == "racer/start.case");
+}
+
+#[test]
+fn a_failed_check_writes_the_actual_png_and_with_a_reference_the_diff() {
+    let f = frame(LAVAPIPE);
+    let g = golden_of(&f);
+    // A pass writes nothing.
+    let c = check(&g, "t.golden", &f, Some(&f), false);
+    assert!(outputs("racer/start", &f, &c).unwrap().is_empty());
+    // A failure without a reference writes the actual frame, which decodes back to its pixels.
+    let off = nudged(&f, 5, 2, 9);
+    let c = check(&g, "t.golden", &off, None, false);
+    let files = outputs("racer/start", &off, &c).unwrap();
+    assert!(files.len() == 1);
+    let Some((path, png)) = files.first() else {
+        panic!();
+    };
+    assert!(path == "racer/start.actual.png");
+    let back = reference(png, LAVAPIPE).unwrap();
+    assert!(back.w == 8 && back.h == 4 && back.rgba == off.rgba);
+    // With the reference, read from its PNG, the diff image is written too.
+    let mut reference_png = Vec::new();
+    pngenc::encode_rgba8(8, 4, &f.rgba, &mut reference_png).unwrap();
+    let r = reference(&reference_png, &g.driver).unwrap();
+    assert!(r.rgba == f.rgba && r.driver == LAVAPIPE);
+    let c = check(&g, "t.golden", &off, Some(&r), false);
+    let files = outputs("racer/start", &off, &c).unwrap();
+    let Some((path, png)) = files.get(1) else {
+        panic!();
+    };
+    assert!(files.len() == 2 && path == "racer/start.diff.png");
+    assert!(reference(png, LAVAPIPE).unwrap().rgba == c.diff.unwrap().image);
+    // Bytes that aren't a PNG are no reference.
+    assert!(reference(b"size 8 4", LAVAPIPE).is_none());
+}
