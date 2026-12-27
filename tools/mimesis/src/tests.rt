@@ -151,8 +151,8 @@ fn json_diagnostics_are_one_line_each() {
 #[test]
 fn a_game_binary_runs_the_game_commands() {
     let info = GameInfo { name: "gilt_coast", input_map: "games/gilt_coast/input.actions", presets: &["gilt"], scene: "" };
-    let o = run(&mut NoGame {}, &info, &line(&["screenshot", "games/gilt_coast", "--tick", "60"]), &FileMap::new());
-    assert!(o.status == ERROR && has_text(&o.err, "`gilt_coast screenshot` is not implemented yet"));
+    let o = run(&mut NoGame {}, &info, &line(&["run", "games/gilt_coast"]), &FileMap::new());
+    assert!(o.status == ERROR && has_text(&o.err, "`gilt_coast run` is not implemented yet"));
     let o = run(&mut NoGame {}, &info, &line(&["--help"]), &FileMap::new());
     assert!(has_text(&o.out, "usage: gilt_coast"));
     // `mcp` is served by run_cli; run holds only the CLI900 to print if a stream fails.

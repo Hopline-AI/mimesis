@@ -403,7 +403,7 @@ fn listed(list: &Vec<Vec<u8>>, item: &[u8]) -> bool {
 /// The files the command line `argv` reads, read from disk, so that the command runs confined. `replay play` and
 /// `replay hash` read the replay at its path, and the scene, its prefabs and the data the replay pins at their paths
 /// inside the game directory. `headless` reads the same for its `--replay`, or else the game's scene (`info.scene`
-/// inside its game directory) and its prefabs. `golden` reads each case and the golden beside it. `review` reads its
+/// inside its game directory) and its prefabs, and so does `screenshot`. `golden` reads each case and the golden beside it. `review` reads its
 /// preset and each screenshot with its sidecar. A file that can't be read is left out, for the command to report;
 /// any other command line reads nothing.
 #[unconfined]
@@ -416,8 +416,13 @@ pub(crate) fn preload(argv: &[&[u8]], info: &GameInfo) -> FileMap {
         Some(i) => argv.get(i).copied().unwrap_or(b"."),
         None => b".",
     };
-    if p.command == Some(Command::Headless) {
-        let l = line(argv, &p, Command::Headless);
+    let steps = match p.command {
+        Some(Command::Headless) => Some(Command::Headless),
+        Some(Command::Screenshot) => Some(Command::Screenshot),
+        _ => None,
+    };
+    if let Some(c) = steps {
+        let l = line(argv, &p, c);
         if let Some(Some(v)) = l.flag(argv, "--replay") {
             if let Some(path) = argv.get(v).copied() {
                 preload_replay(&mut files, path, root);

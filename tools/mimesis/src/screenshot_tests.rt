@@ -1,0 +1,202 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::replay_tests::{files, has, line, Draw};
+use crate::*;
+use fixed::{Fx, Vec3};
+use std::string::String;
+use std::vec::Vec;
+use world::World;
+
+/// `Draw` with its scene at `scenes/s.scene`.
+const GAME: GameInfo = GameInfo { name: "draw", input_map: "", presets: &[], scene: "s.scene" };
+
+/// A GPU that "renders" a frame whose bytes count up from the length of the commands, and counts its frames.
+#[derive(Drop)]
+struct FakeGpu {
+    frames: u32,
+    size: (u32, u32),
+}
+
+impl Gpu for FakeGpu {
+    fn renders(&self) -> bool {
+        true
+    }
+
+    fn frame(&mut self, w: u32, h: u32, cmds: &[u8]) -> Result<Vec<u8>, String> {
+        self.frames = self.frames.saturating_add(1);
+        self.size = (w, h);
+        let n = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let mut rgba = Vec::with_capacity(n);
+        for k in 0..n {
+            rgba.push((k.wrapping_add(cmds.len()) & 0xFF) as u8);
+        }
+        Ok(rgba)
+    }
+}
+
+/// A GPU whose every frame fails.
+#[derive(Drop)]
+struct BrokenGpu;
+
+impl Gpu for BrokenGpu {
+    fn renders(&self) -> bool {
+        true
+    }
+
+    fn frame(&mut self, _w: u32, _h: u32, _cmds: &[u8]) -> Result<Vec<u8>, String> {
+        Err(String::from("vkCreateDevice failed"))
+    }
+}
+
+fn fake() -> FakeGpu {
+    FakeGpu { frames: 0, size: (0, 0) }
+}
+
+fn with_gpu<Gp: Gpu>(gpu: &mut Gp, words: &[&'static str]) -> Outcome {
+    run_gpu(&mut Draw {}, gpu, &GAME, &line(words), &files())
+}
+
+fn m(v: i32) -> Fx {
+    Fx { raw: v.saturating_mul(65536) }
+}
+
+fn v3(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: m(x), y: m(y), z: m(z) }
+}
+
+/// A PNG's width and height, from its header.
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    let w = png.get(16..20)?;
+    let h = png.get(20..24)?;
+    let be = |b: &[u8]| b.iter().fold(0u32, |a, x| a.wrapping_shl(8) | *x as u32);
+    Some((be(w), be(h)))
+}
+
+/// The file `path` that `o` writes, or nothing.
+fn written<'a>(o: &'a Outcome, path: &[u8]) -> &'a [u8] {
+    match o.writes.iter().find(|(p, _)| p.as_slice() == path) {
+        Some((_, b)) => b.as_slice(),
+        None => &[],
+    }
+}
+
+/// The world the scene `text` loads.
+fn loaded(text: &[u8]) -> World {
+    match scene::load(b"t.scene", text, &FileMap::new()) {
+        Ok(w) => w,
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn camera_flags_are_game_orbit_or_a_point_and_a_target() {
+    assert!(view(b"game") == Some(View::Game) && view(b"orbit") == Some(View::Orbit));
+    assert!(view(b"0,8,40:0,0.5,-2.25") == Some(View::At(v3(0, 8, 40), Vec3 { x: m(0), y: Fx { raw: 32768 }, z: Fx { raw: -147456 } })));
+    for bad in ["", "top", "0,8,40", "0,8:0,0,0", "0,8,40:0,0,0,1", "a,8,40:0,0,0", "1,2,3:1,2,3", "0,8,40:", ":0,0,0"] {
+        assert!(view(bad.as_bytes()).is_none());
+    }
+}
+
+#[test]
+fn the_orbit_camera_looks_at_the_middle_from_the_south_and_above() {
+    let c = orbit(&loaded(b"mimesis-scene 1\n"));
+    assert!(c.target == v3(0, 0, 0) && c.pos == v3(0, 10, 10));
+    // The box is 40 m wide and 20 m deep, around (10, 2, 10).
+    let w = loaded(b"mimesis-scene 1\nentity a\n  Transform pos=(-10,0,0)\nentity b\n  Transform pos=(30,4,20)\n");
+    let c = orbit(&w);
+    assert!(c.target == v3(10, 2, 10) && c.pos == v3(10, 52, 60) && c.far == m(300));
+}
+
+#[test]
+fn screenshot_renders_the_tick_to_a_png_and_its_sidecar() {
+    let mut gpu = fake();
+    let o = with_gpu(&mut gpu, &["screenshot", "scenes", "--tick", "5", "--out", "shots/a.png", "--scale", "2"]);
+    assert!(o.status == OK && o.err.is_empty() && gpu.frames == 1 && gpu.size == (480, 270));
+    let png = written(&o, b"shots/a.png");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png_size(png) == Some((960, 540)));
+    let sidecar = String::from_utf8_lossy(written(&o, b"shots/a.png.json")).into_owned();
+    assert!(sidecar.starts_with("{\"tick\":5,\"camera\":{\"pos\":[0,8,40],\"target\":[0,0,0],") && sidecar.ends_with("}\n"));
+    assert!(has(sidecar.as_bytes(), "\"scale\":2,\"hud_boxes\":[]"));
+    // It prints what `headless` would after five ticks, and the PNG's path.
+    let h = with_gpu(&mut fake(), &["headless", "scenes", "--ticks", "5"]);
+    let mut want = h.out.clone();
+    want.extend_from_slice(b"screenshot shots/a.png\n");
+    assert!(o.out == want);
+    // The same inputs give the same bytes; another camera gives another sidecar.
+    let again = with_gpu(&mut fake(), &["screenshot", "scenes", "--tick", "5", "--out", "shots/a.png", "--scale", "2"]);
+    assert!(again.writes == o.writes);
+    let o = with_gpu(&mut fake(), &["--json", "screenshot", "scenes", "--tick", "5", "--out", "a.png", "--camera", "1,2,3:0,0,0"]);
+    assert!(has(written(&o, b"a.png.json"), "\"pos\":[1,2,3]"));
+    assert!(png_size(written(&o, b"a.png")) == Some((480, 270)));
+    assert!(has(&o.out, "\"tick\":5,") && has(&o.out, "\"screenshots\":[\"a.png\"]}\n"));
+}
+
+#[test]
+fn screenshot_flags_are_checked_before_anything_renders() {
+    let usage = [
+        (&["screenshot", "scenes", "--out", "a.png"][..], "needs `--tick`"),
+        (&["screenshot", "scenes", "--tick", "soon", "--out", "a.png"][..], "needs `--tick`"),
+        (&["screenshot", "scenes", "--tick", "5"][..], "needs `--out`"),
+        (&["screenshot", "--tick", "5", "--out", "a.png"][..], "takes one game directory"),
+        (&["screenshot", "scenes", "--tick", "5", "--out", "a.png", "--scale", "9"][..], "from 1 to 8, not `9`"),
+        (&["screenshot", "scenes", "--tick", "5", "--out", "a.png", "--scale", "0"][..], "from 1 to 8, not `0`"),
+        (&["screenshot", "scenes", "--tick", "5", "--out", "a.png", "--camera", "top"][..], "not `top`"),
+    ];
+    for (words, message) in usage {
+        let mut gpu = fake();
+        let o = with_gpu(&mut gpu, words);
+        assert!(o.status == USAGE && has(&o.err, "CLI001") && has(&o.err, message) && gpu.frames == 0 && o.writes.is_empty());
+    }
+    for (flag, why) in [("--debug", "debug lines"), ("--preset", "#152")] {
+        let mut words = Vec::new();
+        words.extend_from_slice(&["screenshot", "scenes", "--tick", "5", "--out", "a.png", flag]);
+        if flag == "--preset" {
+            words.push("dusk_gold");
+        }
+        let o = with_gpu(&mut fake(), &words);
+        assert!(o.status == ERROR && has(&o.err, "CLI003") && has(&o.err, why));
+    }
+    // A binary that renders nothing says so, and names the binary that does.
+    let o = run(&mut Draw {}, &GAME, &line(&["screenshot", "scenes", "--tick", "5", "--out", "a.png"]), &files());
+    assert!(o.status == USAGE && has(&o.err, "`draw` renders nothing, so it can't take a screenshot") && has(&o.err, "gilt_coast"));
+    // A missing scene is CLI004, as for headless.
+    let o = with_gpu(&mut fake(), &["screenshot", "nowhere", "--tick", "5", "--out", "a.png"]);
+    assert!(o.status == ERROR && has(&o.err, "CLI004") && o.writes.is_empty());
+}
+
+#[test]
+fn a_gpu_failure_is_cli900_and_writes_nothing() {
+    let o = with_gpu(&mut BrokenGpu, &["screenshot", "scenes", "--tick", "5", "--out", "a.png"]);
+    assert!(o.status == FAULT && has(&o.err, "CLI900") && has(&o.err, "can't render `a.png`: vkCreateDevice failed"));
+    assert!(o.writes.is_empty() && o.out.is_empty());
+}
+
+#[test]
+fn headless_screenshots_render_at_their_ticks() {
+    let mut gpu = fake();
+    let words = ["--json", "headless", "scenes", "--ticks", "5", "--screenshot", "5:b.png", "--screenshot", "0:a.png"];
+    let o = with_gpu(&mut gpu, &words);
+    assert!(o.status == OK && gpu.frames == 2 && o.writes.len() == 4);
+    assert!(has(written(&o, b"a.png.json"), "{\"tick\":0,"));
+    assert!(has(written(&o, b"b.png.json"), "{\"tick\":5,"));
+    assert!(has(&o.out, "\"screenshots\":[\"b.png\",\"a.png\"]}\n"));
+    // The hash is the one without screenshots.
+    let plain = with_gpu(&mut fake(), &["--json", "headless", "scenes", "--ticks", "5"]);
+    // `{"tick":5,"state_hash":"0x` and 16 digits.
+    assert!(o.out.get(..42).is_some() && o.out.get(..42) == plain.out.get(..42));
+    let o = with_gpu(&mut fake(), &["headless", "scenes", "--ticks", "5", "--screenshot", "3:a.png"]);
+    assert!(has(&o.out, "\nscreenshot a.png\n"));
+    let bad = [
+        (&["headless", "scenes", "--ticks", "5", "--screenshot", "a.png"][..], "takes `<tick>:<path>`"),
+        (&["headless", "scenes", "--ticks", "5", "--screenshot", "5:"][..], "takes `<tick>:<path>`"),
+        (&["headless", "scenes", "--ticks", "5", "--screenshot", "soon:a.png"][..], "takes `<tick>:<path>`"),
+        (&["headless", "scenes", "--ticks", "5", "--screenshot", "6:a.png"][..], "after the last tick, 5"),
+        (&["headless", "scenes", "--ticks", "5", "--screenshot", "5:a.png", "--no-render"][..], "don't go together"),
+    ];
+    for (words, message) in bad {
+        let mut gpu = fake();
+        let o = with_gpu(&mut gpu, words);
+        assert!(o.status == USAGE && has(&o.err, "CLI001") && has(&o.err, message) && gpu.frames == 0);
+    }
+}
