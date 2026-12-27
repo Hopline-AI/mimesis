@@ -1,0 +1,277 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Encode at scale (specs/0007-render-audio.md, "Extract and encode").
+//!
+//! - `encodeframe seeded` encodes a seeded 500-entity scene twice, each from a fresh start, exits 1 if the two frames
+//!   differ, and writes the frame to stdout.
+//! - `encodeframe reordered` builds the same entities through another history: every seventh despawned and spawned
+//!   again (a new generation), and components inserted in another order (another dense order). It writes the frame.
+//! - `encodeframe bench` encodes 4,096 draws 200 times and prints the median time of one encode.
+
+#![targets("x86_64-linux")]
+
+use asset_pack::MeshData;
+use components::{Ambient, AssetRef, Camera, DirLight, Fog, MeshRenderer, Sky, SpotLight, Transform};
+use ecs::{Entity, SparseSet};
+use fixed::{Angle, Fx, Rng, Vec3};
+use fixed_geom::Quat;
+use render::{
+    Bindings, Defaults, Encoded, Encoder, Interp, Lights, Material, MeshItem, RenderList, Resources, Retro, RetroParams,
+    extract,
+};
+use std::io::{self, Write};
+use std::time::Instant;
+use std::vec::Vec;
+use world::{Capacities, Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+const M: i32 = 65536;
+const ENTITIES: u32 = 500;
+
+/// A cube from −`half` to `half` metres.
+fn cube(half: i32) -> MeshData {
+    let h = half.clamp(1, 8) * M;
+    let mut m = MeshData {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+        submeshes: Vec::new(),
+        materials: Vec::new(),
+        aabb_min: [-h; 3],
+        aabb_max: [h; 3],
+    };
+    for k in 0..8 {
+        let x = if k & 1 == 0 { -h } else { h };
+        let y = if k & 2 == 0 { -h } else { h };
+        m.positions.push([x, y, if k & 4 == 0 { -h } else { h }]);
+        m.normals.push([0, 32767, 0]);
+        m.uvs.push([0, 0]);
+        m.colors.push([255; 4]);
+    }
+    m.indices.extend_from_slice(&[
+        0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5,
+    ]);
+    m
+}
+
+fn metres(m: i32) -> Fx {
+    Fx { raw: m.clamp(-30000, 30000) * M }
+}
+
+fn look() -> Camera {
+    let pos = Vec3 { x: metres(0), y: metres(8), z: metres(40) };
+    Camera { pos, target: Vec3::ZERO, fov: Angle::from_deg(metres(60)), near: Fx { raw: 6554 }, far: metres(900) }
+}
+
+fn defaults() -> Defaults {
+    let down = Vec3 { x: Fx::ZERO, y: Fx { raw: -M }, z: Fx::ZERO };
+    Defaults {
+        camera: look(),
+        lights: Lights {
+            sun: DirLight { dir: down, color: 0xFFFF_FFFF },
+            ambient: Ambient { color: 0xFF20_2020 },
+            fog: None,
+        },
+        sky: None,
+    }
+}
+
+/// Inserts `v` if it is in range, replacing the entity's value.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+/// Entity `index`'s components, drawn from a generator seeded with its index, so they don't depend on the order
+/// entities are built in: a place within 80 m of the middle (some outside the view), a turn, a scale, a mesh and a
+/// material; every 50th also has a spot light.
+fn show(w: &mut World, e: Entity) {
+    let mut rng = Rng::from_seed(0x5EED_0000 ^ e.index as u64);
+    let x = rng.range(Fx { raw: -80 * M }, Fx { raw: 80 * M });
+    let y = rng.range(Fx::ZERO, Fx { raw: 6 * M });
+    let pos = Vec3 { x, y, z: rng.range(Fx { raw: -80 * M }, Fx { raw: 30 * M }) };
+    let up = Vec3 { x: Fx::ZERO, y: Fx::ONE, z: Fx::ZERO };
+    let rot = Quat::from_axis_angle(up, Angle::from_deg(rng.range(Fx::ZERO, Fx { raw: 359 * M })));
+    put(&mut w.transform, e, Transform { pos, rot, scale: rng.range(Fx::ONE, Fx { raw: 2 * M }) });
+    let mesh = AssetRef(10 + rng.below(3) as u64);
+    let tint = (rng.next_u64() & 0xFFFF_FFFF) as u32;
+    put(&mut w.mesh_renderer, e, MeshRenderer { mesh, material: rng.below(2) as u16, tint });
+    if e.index % 50 == 0 {
+        let dir = Vec3 { x: Fx::ZERO, y: Fx { raw: -M }, z: Fx::ZERO };
+        let range = metres(12);
+        let spot = SpotLight { offset: Vec3::ZERO, dir, color: 0xFF80_C0FF, range, inner_deg: 15, outer_deg: 30 };
+        put(&mut w.spot_light, e, spot);
+    }
+}
+
+/// The scene's singletons, on entity `e`.
+fn scene(w: &mut World, e: Entity) {
+    put(&mut w.camera, e, look());
+    put(&mut w.fog, e, Fog { color: 0xFF30_2010, start: metres(60), end: metres(220) });
+    put(&mut w.sky, e, Sky { zenith: 0xFF40_1010, mid: 0xFF80_2020, horizon: 0xFFC0_4040 });
+}
+
+fn spawn(w: &mut World) -> Option<Entity> {
+    match w.entities.spawn() {
+        Ok(e) => Some(e),
+        Err(_) => None,
+    }
+}
+
+/// The seeded scene, built in index order, or through the other history.
+fn build(reordered: bool) -> Option<World> {
+    let Ok(mut w) = World::new(&Capacities::new(ENTITIES + 1)) else {
+        return None;
+    };
+    let mut es = Vec::with_capacity(ENTITIES as usize);
+    for _ in 0..ENTITIES {
+        es.push(spawn(&mut w)?);
+    }
+    if reordered {
+        for k in 0..es.len() {
+            if k % 7 == 3 && !w.despawn(es[k]) {
+                return None;
+            }
+        }
+        for k in 0..es.len() {
+            if k % 7 == 3 {
+                let e = spawn(&mut w)?;
+                if let Some(slot) = es.get_mut(k) {
+                    *slot = e;
+                }
+            }
+        }
+    }
+    for k in 0..ENTITIES as usize {
+        // 7 and 500 share no factor, so k × 7 mod 500 visits every entity once.
+        let i = if reordered { k * 7 % 500 } else { k };
+        show(&mut w, *es.get(i)?);
+    }
+    let e = spawn(&mut w)?;
+    scene(&mut w, e);
+    Some(w)
+}
+
+/// Uploads meshes 10, 11 and 12 (cubes of half-size 1, 1 and 2 m) and materials 0 and 1, from a fresh start.
+fn uploads() -> Option<(Resources, Bindings)> {
+    let mut res = Resources::new();
+    let mut bindings = Bindings::new();
+    let sizes = [1, 1, 2];
+    for k in 0..3 {
+        let id = res.upload_mesh(&cube(sizes[k])).ok()?;
+        bindings.bind_mesh(AssetRef(10 + k as u64), id);
+    }
+    for k in 0..2u16 {
+        let m = Material { texture: None, base_color: 0xFFFF_FFFF, emissive: 0, flags: k as u32 };
+        bindings.bind_material(k, res.set_material(None, &m).ok()?);
+    }
+    Some((res, bindings))
+}
+
+/// The frame `list` encodes to from a fresh start.
+fn frame(list: &RenderList) -> Option<(Vec<u8>, Encoded)> {
+    let (mut res, bindings) = uploads()?;
+    let mut retro = Retro::new(RetroParams::new());
+    let mut enc = Encoder::with_capacity(list.meshes.len(), ENTITIES as usize + 1);
+    let (mut w, diags) = res.begin(Vec::new());
+    if diags.len() != 0 {
+        return None;
+    }
+    let done = enc.encode(list, &res, &bindings, &defaults(), &mut retro, 16.0 / 9.0, 0.0, &mut w).ok()?;
+    if !w.is_complete() {
+        return None;
+    }
+    Some((res.end(w), done))
+}
+
+fn extracted(w: &World) -> RenderList {
+    let mut list = RenderList::with_capacity(ENTITIES as usize, 32);
+    extract(w, &Interp::new(ENTITIES + 1), Fx::ONE, &mut list);
+    list
+}
+
+/// 4,096 meshes in view in a shuffled entity order: the median time of one encode, in nanoseconds. Reading the
+/// clock may do any IO, so it is unconfined.
+#[unconfined]
+fn bench() -> Option<(u128, Encoded)> {
+    let (mut res, bindings) = uploads()?;
+    let mut retro = Retro::new(RetroParams::new());
+    let mut list = RenderList::with_capacity(4096, 4);
+    list.camera = Some(look());
+    let mut rng = Rng::from_seed(4096);
+    for k in 0..4096u32 {
+        let x = (rng.range(Fx { raw: -20 * M }, Fx { raw: 20 * M }).raw / M) as f32;
+        let z = (rng.range(Fx { raw: -20 * M }, Fx { raw: 10 * M }).raw / M) as f32;
+        let model = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, 0.0, z, 1.0];
+        let entity = Entity { index: (k * 2477) % 4096, generation: 0 };
+        let mesh = AssetRef(10 + (k % 3) as u64);
+        list.meshes.push(MeshItem { entity, mesh, material: (k % 2) as u16, tint: k, model });
+    }
+    let mut enc = Encoder::with_capacity(4096, 4096);
+    // The first frame carries the uploads; the timed ones don't.
+    let (mut w, _) = res.begin(Vec::with_capacity(1 << 20));
+    enc.encode(&list, &res, &bindings, &defaults(), &mut retro, 16.0 / 9.0, 0.0, &mut w).ok()?;
+    let mut buf = res.end(w);
+    let mut times = Vec::with_capacity(200);
+    let mut last = None;
+    for _ in 0..200 {
+        let (mut w, _) = res.begin(buf);
+        let start = Instant::now();
+        last = enc.encode(&list, &res, &bindings, &defaults(), &mut retro, 16.0 / 9.0, 0.0, &mut w).ok();
+        times.push(start.elapsed().as_nanos());
+        buf = res.end(w);
+    }
+    times.as_mut_slice().sort_unstable();
+    Some((*times.get(100)?, last?))
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mode = std::env::args().nth(1);
+    let mode = match &mode {
+        Some(m) => m.as_str(),
+        None => "",
+    };
+    if mode == "bench" {
+        let Some((ns, done)) = bench() else {
+            return 1;
+        };
+        let (ms, frac) = (ns / 1_000_000, ns / 1000 % 1000);
+        println!("encode: {} draws, {} culled, median {} ns ({}.{:03} ms) a frame", done.draws, done.culled, ns, ms, frac);
+        return 0;
+    }
+    if mode != "seeded" && mode != "reordered" {
+        println!("usage: encodeframe seeded|reordered|bench");
+        return 2;
+    }
+    let Some(w) = build(mode == "reordered") else {
+        return 1;
+    };
+    let list = extracted(&w);
+    let Some((bytes, done)) = frame(&list) else {
+        return 1;
+    };
+    if mode == "seeded" {
+        let Some((again, _)) = frame(&extracted(&w)) else {
+            return 1;
+        };
+        if again != bytes {
+            eprintln!("encodeframe: the second encode differs from the first");
+            return 1;
+        }
+    }
+    let spots = list.spots.len();
+    eprintln!("encodeframe {}: {} draws, {} culled, {} unbound, {} spots", mode, done.draws, done.culled, done.unbound, spots);
+    if io::stdout().write_all(bytes.as_slice()).is_err() {
+        return 3;
+    }
+    0
+}

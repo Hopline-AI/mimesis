@@ -1,0 +1,310 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Encode: culling, the key's order, the same bytes from any list order or spawn history, unbound meshes, and the
+//! preset's defaults.
+
+use crate::*;
+use asset_pack::MeshData;
+use components::{Ambient, AssetRef, Camera, DirLight, MeshRenderer, Sky, Transform};
+use ecs::{Entity, SparseSet};
+use fixed::{Angle, Fx, Vec3};
+use fixed_geom::Quat;
+use std::vec::Vec;
+use world::{Capacities, Stored, World};
+
+ghost { from Rattle.ecs.specs use All };
+
+const M: i32 = 65536;
+
+fn metres(m: i32) -> Fx {
+    Fx { raw: m.saturating_mul(M) }
+}
+
+fn at(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: metres(x), y: metres(y), z: metres(z) }
+}
+
+/// A cube from −`half` to `half` metres in each axis.
+#[partial]
+fn cube(half: i32) -> MeshData {
+    let h = half.clamp(1, 64) * M;
+    let mut m = MeshData {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+        submeshes: Vec::new(),
+        materials: Vec::new(),
+        aabb_min: [-h; 3],
+        aabb_max: [h; 3],
+    };
+    for k in 0..8 {
+        let x = if k & 1 == 0 { -h } else { h };
+        let y = if k & 2 == 0 { -h } else { h };
+        m.positions.push([x, y, if k & 4 == 0 { -h } else { h }]);
+        m.normals.push([0, 32767, 0]);
+        m.uvs.push([0, 0]);
+        m.colors.push([255; 4]);
+    }
+    m.indices.extend_from_slice(&[
+        0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5,
+    ]);
+    m
+}
+
+fn look(pos: Vec3) -> Camera {
+    Camera { pos, target: at(0, 0, 0), fov: Angle::from_deg(metres(60)), near: Fx { raw: 6554 }, far: metres(900) }
+}
+
+fn defaults() -> Defaults {
+    let sun = DirLight { dir: Vec3 { x: Fx::ZERO, y: Fx { raw: -M }, z: Fx::ZERO }, color: 0xFFFF_FFFF };
+    // The preset's camera looks from the other side, so a test can tell it from the scene's.
+    Defaults {
+        camera: look(at(0, 0, -10)),
+        lights: Lights { sun, ambient: Ambient { color: 0xFF20_2020 }, fog: None },
+        sky: Some(Sky { zenith: 0xFF40_1010, mid: 0xFF80_2020, horizon: 0xFFC0_4040 }),
+    }
+}
+
+/// A mesh list item for entity `index` showing `asset` with material `material` at `pos`, tinted `tint`.
+fn item(index: u32, asset: u64, material: u16, pos: [f32; 3], tint: u32) -> MeshItem {
+    scaled(index, asset, material, pos, 1.0, tint)
+}
+
+/// The same, scaled by `s`.
+fn scaled(index: u32, asset: u64, material: u16, pos: [f32; 3], s: f32, tint: u32) -> MeshItem {
+    let model = [s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, pos[0], pos[1], pos[2], 1.0];
+    MeshItem { entity: Entity { index, generation: 0 }, mesh: AssetRef(asset), material, tint, model }
+}
+
+#[partial]
+fn list_of(items: &[MeshItem]) -> RenderList {
+    let mut list = RenderList::with_capacity(16, 4);
+    list.camera = Some(look(at(0, 0, 10)));
+    for i in items {
+        list.meshes.push(*i);
+    }
+    list
+}
+
+/// The frame `list` encodes to from a fresh start: meshes 10, 11 and 12 (cubes of half-size 1, 1 and 2 m) and
+/// materials 0 and 1 uploaded in that order, so each has handle slot 1, 2, 3 and 1, 2.
+#[partial]
+fn frame(list: &RenderList) -> (Vec<u8>, Encoded) {
+    let mut res = Resources::new();
+    let mut bindings = Bindings::new();
+    let sizes = [1, 1, 2];
+    for k in 0..3 {
+        let id = res.upload_mesh(&cube(sizes[k])).unwrap();
+        bindings.bind_mesh(AssetRef(10 + k as u64), id);
+    }
+    for k in 0..2u16 {
+        let m = Material { texture: None, base_color: 0xFFFF_FFFF, emissive: 0, flags: k as u32 };
+        bindings.bind_material(k, res.set_material(None, &m).unwrap());
+    }
+    let mut retro = Retro::new(RetroParams::new());
+    let (mut w, diags) = res.begin(Vec::new());
+    assert!(diags.len() == 0);
+    let mut enc = Encoder::with_capacity(16, 16);
+    let done = enc.encode(list, &res, &bindings, &defaults(), &mut retro, 1.0, 0.0, &mut w).unwrap();
+    assert!(w.is_complete());
+    (res.end(w), done)
+}
+
+#[partial]
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    let mut n: u32 = 0;
+    for k in 0..4 {
+        match b.get(at.wrapping_add(3 - k)) {
+            Some(x) => n = n << 8 | *x as u32,
+            None => panic!(),
+        }
+    }
+    n
+}
+
+/// Each record's op and where it starts.
+#[partial]
+fn records(b: &[u8]) -> Vec<(u32, usize)> {
+    let mut out = Vec::new();
+    let mut p: usize = 16;
+    while p < b.len() {
+        out.push((u32_at(b, p) & 0xFFFF, p));
+        let size = u32_at(b, p.wrapping_add(4)) as usize;
+        assert!(size >= 8);
+        p = p.saturating_add(size);
+    }
+    out
+}
+
+/// The tint of each DRAW_MESH, in order.
+#[partial]
+fn draw_tints(b: &[u8]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (op, p) in records(b) {
+        if op == 0x21 {
+            out.push(u32_at(b, p.wrapping_add(24)));
+        }
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn culled_meshes_write_no_draw_mesh() {
+    // Seen from (0, 0, 10) toward the origin, where the view is 5.8 m either side: one cube in view, one behind the
+    // eye, one far to the side, one past the far plane. A cube 9 m to the side is 2.8 m outside, beyond its own
+    // sphere (1.8 m) but not that sphere scaled by 3.
+    let mut list = list_of(&[
+        item(0, 10, 0, [0.0, 0.0, 0.0], 1),
+        item(1, 10, 0, [0.0, 0.0, 30.0], 2),
+        item(2, 10, 0, [500.0, 0.0, 0.0], 3),
+        item(3, 10, 0, [0.0, 0.0, -2000.0], 4),
+        item(4, 10, 0, [9.0, 0.0, 0.0], 5),
+        scaled(5, 10, 0, [9.0, 0.0, 0.0], 3.0, 6),
+    ]);
+    // The scene's sky wins over the preset's.
+    list.sky = Some(Sky { zenith: 0xFF01_0203, mid: 0xFF04_0506, horizon: 0xFF07_0809 });
+    let (bytes, done) = frame(&list);
+    assert!(done.draws == 2 && done.culled == 4 && done.unbound == 0 && done.tris == 24);
+    assert!(draw_tints(&bytes) == [1, 6]);
+    let mut skies = 0u32;
+    for (op, p) in records(&bytes) {
+        if op == 0x20 {
+            assert!(u32_at(&bytes, p.wrapping_add(8)) == 0xFF01_0203);
+            skies = skies.saturating_add(1);
+        }
+    }
+    assert!(skies == 1);
+}
+
+#[test]
+#[partial]
+fn draws_go_by_material_then_mesh_then_entity() {
+    // Material slot 2 last; within slot 1, mesh slot 1 (entities 2 and 3, in index order) before mesh slot 3.
+    let list = list_of(&[
+        item(0, 10, 1, [0.0, 0.0, 0.0], 100),
+        item(1, 12, 0, [1.0, 0.0, 0.0], 101),
+        item(3, 10, 0, [-1.0, 0.0, 0.0], 103),
+        item(2, 10, 0, [0.0, 1.0, 0.0], 102),
+    ]);
+    let (bytes, done) = frame(&list);
+    assert!(done.draws == 4 && done.culled == 0);
+    assert!(draw_tints(&bytes) == [102, 103, 101, 100]);
+}
+
+#[test]
+#[partial]
+fn a_list_in_another_order_encodes_to_the_same_bytes() {
+    let mut items = Vec::new();
+    for k in 0..12u32 {
+        let x = (k % 4) as f32;
+        items.push(item(k, 10 + (k % 3) as u64, (k % 2) as u16, [x, 0.0, 0.0], k));
+    }
+    let (forward, _) = frame(&list_of(&items));
+    items.reverse();
+    let (backward, _) = frame(&list_of(&items));
+    assert!(forward == backward && draw_tints(&forward).len() == 12);
+}
+
+#[test]
+#[partial]
+fn unbound_meshes_are_counted_not_drawn() {
+    // Mesh 99 and material 7 were never bound.
+    let list = list_of(&[item(0, 10, 0, [0.0; 3], 1), item(1, 99, 0, [0.0; 3], 2), item(2, 10, 7, [0.0; 3], 3)]);
+    let (bytes, done) = frame(&list);
+    assert!(done.draws == 1 && done.unbound == 2 && draw_tints(&bytes) == [1]);
+}
+
+#[test]
+#[partial]
+fn the_preset_fills_in_the_sky_and_camera_the_scene_lacks() {
+    let mut list = list_of(&[item(0, 10, 0, [0.0, 0.0, 0.0], 1)]);
+    list.camera = None;
+    let (bytes, done) = frame(&list);
+    assert!(done.draws == 1);
+    let ops = records(&bytes);
+    // After the uploads and the palette: FRAME_UNIFORMS, PASS_BEGIN 0, DRAW_SKY, the mesh, PASS_BEGIN 1, POST, END.
+    let n = ops.len();
+    assert!(n >= 7);
+    let tail = [ops[n - 7].0, ops[n - 6].0, ops[n - 5].0, ops[n - 4].0, ops[n - 3].0, ops[n - 2].0, ops[n - 1].0];
+    assert!(tail == [0x10, 0x11, 0x20, 0x21, 0x11, 0x30, 0x3F]);
+    // The sky is the preset's, and its horizon clears the scene.
+    let sky = ops[n - 5].1;
+    assert!(u32_at(&bytes, sky.wrapping_add(8)) == 0xFF40_1010 && u32_at(&bytes, sky.wrapping_add(16)) == 0xFFC0_4040);
+    assert!(u32_at(&bytes, ops[n - 6].1.wrapping_add(12)) == 0xFFC0_4040);
+}
+
+/// Inserts `v` if it is in range, replacing the entity's value.
+fn put<T: Stored>(set: &mut SparseSet<T>, e: Entity, v: T)
+    requires { All T-Stored.in_range set.old.dense }
+    ensures { All T-Stored.in_range set.new.dense }
+{
+    if v.valid() {
+        let _ = set.insert(e, v);
+    }
+}
+
+/// Gives `e` a place k metres along x and mesh 10 + k % 3 with material k % 2.
+fn show(w: &mut World, e: Entity, k: u32) {
+    let x = Fx { raw: ((k % 8) as i32 - 4) * M };
+    let pos = Vec3 { x, y: Fx::ZERO, z: Fx::ZERO };
+    put(&mut w.transform, e, Transform { pos, rot: Quat::IDENTITY, scale: Fx::ONE });
+    let shown = MeshRenderer { mesh: AssetRef(10 + (k % 3) as u64), material: (k % 2) as u16, tint: k };
+    put(&mut w.mesh_renderer, e, shown);
+}
+
+/// A new entity, if there is room.
+fn spawn(w: &mut World) -> Option<Entity> {
+    match w.entities.spawn() {
+        Ok(e) => Some(e),
+        Err(_) => None,
+    }
+}
+
+fn give_camera(w: &mut World, e: Entity) {
+    put(&mut w.camera, e, look(at(0, 2, 12)));
+}
+
+/// A world of 24 entities, each shown by `show`, and its camera.
+#[partial]
+fn world(reverse: bool, respawn: bool) -> World {
+    let mut w = World::new(&Capacities::new(32)).unwrap();
+    let mut es = Vec::new();
+    for _ in 0..24 {
+        es.push(spawn(&mut w).unwrap());
+    }
+    assert!(es.len() == 24);
+    if respawn {
+        // Entity 5 goes and comes back: the same index, a new generation.
+        assert!(w.despawn(es[5]));
+        es[5] = spawn(&mut w).unwrap();
+        assert!(es[5].index == 5 && es[5].generation == 1);
+    }
+    for k in 0..24 {
+        let i = if reverse { 23 - k } else { k };
+        show(&mut w, es[i], i as u32);
+    }
+    give_camera(&mut w, es[0]);
+    w
+}
+
+#[test]
+#[partial]
+fn worlds_with_different_histories_encode_to_the_same_bytes() {
+    let a = world(false, false);
+    let b = world(true, true);
+    assert!(a.mesh_renderer.len() == 24 && b.mesh_renderer.len() == 24);
+    assert!(a.mesh_renderer.owner_at(0).index != b.mesh_renderer.owner_at(0).index);
+    let mut bytes = Vec::new();
+    for w in [&a, &b] {
+        let mut list = RenderList::with_capacity(32, 4);
+        extract(w, &Interp::new(32), Fx::ONE, &mut list);
+        let (b, done) = frame(&list);
+        assert!(done.draws == 24);
+        bytes.push(b);
+    }
+    assert!(bytes.len() == 2 && bytes[0] == bytes[1]);
+}
