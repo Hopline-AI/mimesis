@@ -20,6 +20,7 @@ rattle_library(
         "//engine/scene",
         "//engine/world",
         "//tools/agent_diag",
+        "//tools/golden:golden_image",
         "//tools/mcp",
         "@rattle//library/std",
     ],

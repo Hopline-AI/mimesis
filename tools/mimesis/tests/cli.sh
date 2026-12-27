@@ -45,13 +45,38 @@ expect 2 CLI002 bench --web
 grep -q '`--web` is a flag of `mimesis package`' <<< "$err" || fail "bench --web: doesn't name the flag's command"
 
 # The commands that need no game are stubs for now: CLI003, exit 1, nothing on stdout.
-for c in import bench golden review timelapse; do
+for c in import bench review timelapse; do
   expect 1 CLI003 "$c"
   [[ -z $out ]] || fail "$c: wrote to stdout"
   grep -q "\`mimesis $c\` is not implemented yet" <<< "$err" || fail "$c: no message"
 done
 expect 1 CLI003 import --src assets --out out.mpak --check
 expect 2 CLI001 import --out
+
+# golden (specs/0011, "Golden-image tests") reads its cases and the goldens beside them: a missing case exits 1 with
+# CLI004 naming it, and a malformed case or golden gives STY012 at the line. Once every file reads, the case still
+# has to render, which the command line can't do yet: CLI003.
+cases=$(mktemp -d)
+expect 2 CLI001 golden
+expect 2 CLI001 golden check
+expect 2 CLI001 golden update a.case b.case
+expect 2 CLI001 golden check "$cases/start.png"
+expect 1 CLI004 golden check "$cases/missing.case"
+grep -q "can't read the case \`$cases/missing.case\`" <<< "$err" || fail "golden: the missing case isn't named"
+printf 'game games/gilt_coast\ntick soon\n' > "$cases/bad.case"
+printf 'size 480 270\nfnv1a64 0x60875c1aecbcd2b5\ndriver llvmpipe\n' > "$cases/bad.golden"
+expect 1 STY012 golden check "$cases/bad.case"
+grep -q "^$cases/bad.case:2: error STY012" <<< "$err" || fail "golden: the bad tick line isn't named"
+printf 'game games/gilt_coast\ntick 240\n' > "$cases/start.case"
+expect 1 CLI004 golden check "$cases/start.case"
+grep -q "can't read the golden \`$cases/start.golden\`" <<< "$err" || fail "golden: the missing golden isn't named"
+expect 1 CLI003 golden update "$cases/start.case"
+printf 'size 480 270\nfnv1a64 0x60875c1a\ndriver llvmpipe\n' > "$cases/start.golden"
+expect 1 STY012 golden check "$cases/start.case" --tolerant
+cp "$cases/bad.golden" "$cases/start.golden"
+expect 1 CLI003 golden check "$cases/start.case" --reference "$cases"
+grep -q 'rendering isn.t in the command line yet' <<< "$err" || fail "golden: CLI003 doesn't say why"
+rm -rf "$cases"
 
 # A command that steps a game needs that game's binary, which the error names.
 for c in run headless package mcp replay screenshot; do

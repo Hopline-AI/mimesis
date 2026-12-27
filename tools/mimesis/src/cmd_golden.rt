@@ -1,0 +1,96 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `golden` (specs/0011-quality-guardrails.md, "Golden-image tests"): `golden check <case>...` checks each case
+//! against the `.golden` file beside it, and `golden update <case>` rewrites that file. A case is named by the path
+//! of its `.case` file. Both commands read every case, and `check` every golden, and report each file that can't be
+//! read (CLI004) or doesn't parse (STY012). Rendering a case needs the command line's screenshot path, which isn't
+//! there yet, so a command whose files all read reports CLI003.
+
+use crate::args::{Command, Parsed};
+use crate::cmd_replay::{line, text};
+use crate::{emit, report, Code, Outcome, ERROR, USAGE};
+use golden_image::{malformed, read_case, read_golden};
+use scene::{FileMap, Files};
+use std::string::String;
+use std::vec::Vec;
+
+fn synopsis(binary: &str) -> String {
+    format!("`{binary} golden check <case>... [--reference <dir>] [--tolerant]` or `{binary} golden update <case>`")
+}
+
+/// The `.golden` file beside the case at `path`, or `None` if `path` doesn't end in `.case`.
+pub(crate) fn golden_of(path: &[u8]) -> Option<Vec<u8>> {
+    let stem = path.strip_suffix(b".case")?;
+    let mut g = stem.to_vec();
+    g.extend_from_slice(b".golden");
+    Some(g)
+}
+
+/// `golden`, with the files it reads from `files`.
+pub(crate) fn golden(o: &mut Outcome, p: &Parsed, argv: &[&[u8]], files: &FileMap, binary: &str) {
+    let l = line(argv, p, Command::Golden);
+    let cases = l.ops.len().saturating_sub(1);
+    let check = match l.op(argv, 0) {
+        Some(b"check") if cases >= 1 => true,
+        Some(b"update") if cases == 1 => false,
+        _ => {
+            let message = format!("`{binary} golden` is `check` with one case or more, or `update` with one case");
+            report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+            o.status = USAGE;
+            return;
+        }
+    };
+    for k in 1..l.ops.len() {
+        let Some(path) = l.op(argv, k) else {
+            continue;
+        };
+        let Some(golden_path) = golden_of(path) else {
+            let message = format!("`{}` is not a case: a case is named by its `.case` file", text(path));
+            report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+            o.status = USAGE;
+            return;
+        };
+        match files.read(path) {
+            None => {
+                let message = format!("can't read the case `{}`", text(path));
+                let fix = "a case is `tests/golden/<suite>/<name>.case`, relative to the current directory".to_string();
+                report(o, p.json, Code::Unreadable, 0, message, fix);
+                o.status = ERROR;
+            }
+            Some(t) => {
+                if let Err(errors) = read_case(&t) {
+                    for (at, why) in errors {
+                        emit(o, p.json, malformed(&text(path), at, why));
+                    }
+                    o.status = ERROR;
+                }
+            }
+        }
+        if !check {
+            continue;
+        }
+        match files.read(&golden_path) {
+            None => {
+                let message = format!("can't read the golden `{}` beside its case", text(&golden_path));
+                let fix = format!("`{binary} golden update <case>` writes it on lavapipe; a new golden is fine in any PR");
+                report(o, p.json, Code::Unreadable, 0, message, fix);
+                o.status = ERROR;
+            }
+            Some(t) => {
+                if let Err(why) = read_golden(&t) {
+                    emit(o, p.json, malformed(&text(&golden_path), 0, why));
+                    o.status = ERROR;
+                }
+            }
+        }
+    }
+    if o.status != 0 {
+        return;
+    }
+    let what = if check { "checks each case against its golden" } else { "rewrites the golden" };
+    let message = format!("`{binary} golden` renders the case and {what}, and rendering isn't in the command line yet");
+    let fix = "the case and golden files read; demo/cube's golden_test checks a frame on lavapipe until then".to_string();
+    report(o, p.json, Code::NotYet, 0, message, fix);
+    o.status = ERROR;
+}

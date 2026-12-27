@@ -7,7 +7,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
-    name = "golden",
+    name = "golden_image",
     visibility = ["//visibility:public"],
     deps = [
         "//engine/assets/png",
@@ -20,7 +20,7 @@ rattle_library(
 rattle_test(
     name = "unit",
     size = "small",
-    crate = ":golden",
+    crate = ":golden_image",
 )
 
 test_suite(

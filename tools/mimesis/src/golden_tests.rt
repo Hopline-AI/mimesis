@@ -1,0 +1,75 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::cmd_golden::golden_of;
+use crate::replay_tests::{has, line, Draw};
+use crate::*;
+use std::vec::Vec;
+
+fn golden(args: &[&'static str], files: &FileMap) -> Outcome {
+    let mut words: Vec<&'static str> = Vec::new();
+    words.push("golden");
+    words.extend_from_slice(args);
+    run(&mut Draw {}, &NO_GAME, &line(&words), files)
+}
+
+const CASE: &[u8] = b"game games/gilt_coast\nreplay tests/golden/racer/start.replay\ntick 240\n";
+const GOLDEN: &[u8] = b"size 480 270\nfnv1a64 0x60875c1aecbcd2b5\ndriver llvmpipe; 25.2.8\n";
+
+#[test]
+fn a_case_names_the_golden_beside_it() {
+    assert!(golden_of(b"tests/golden/racer/start.case") == Some(b"tests/golden/racer/start.golden".to_vec()));
+    assert!(golden_of(b"tests/golden/racer/start.png").is_none());
+}
+
+#[test]
+fn golden_check_on_a_missing_case_exits_1_with_cli004() {
+    let o = golden(&["check", "tests/golden/racer/missing.case"], &FileMap::new());
+    assert!(o.status == ERROR && o.out.is_empty());
+    assert!(has(&o.err, "error CLI004: can't read the case `tests/golden/racer/missing.case`"));
+    // As JSON, it is one diagnostic.
+    let o = golden(&["--json", "check", "tests/golden/racer/missing.case"], &FileMap::new());
+    assert!(o.status == ERROR && has(&o.err, "\"code\":\"CLI004\""));
+}
+
+#[test]
+fn malformed_cases_and_goldens_are_sty012_at_their_line_and_every_case_is_read() {
+    let mut files = FileMap::new();
+    files.insert(b"a.case", b"game g\ntick soon\nlight on\n");
+    files.insert(b"a.golden", GOLDEN);
+    files.insert(b"b.case", CASE);
+    files.insert(b"b.golden", b"size 480 270\n");
+    let o = golden(&["check", "a.case", "b.case", "c.case"], &files);
+    assert!(o.status == ERROR);
+    assert!(has(&o.err, "a.case:2: error STY012: `tick` is a whole number, not `soon`"));
+    assert!(has(&o.err, "a.case:3: error STY012: `light` is not a case key"));
+    assert!(has(&o.err, "b.golden: error STY012: a golden file is 3 lines"));
+    assert!(has(&o.err, "error CLI004: can't read the case `c.case`"));
+    assert!(has(&o.err, "error CLI004: can't read the golden `c.golden` beside its case"));
+    // update doesn't read the golden: it is what update writes.
+    let o = golden(&["update", "b.case"], &files);
+    assert!(o.status == ERROR && has(&o.err, "CLI003") && !has(&o.err, "STY012"));
+}
+
+#[test]
+fn cases_that_read_still_need_rendering() {
+    let mut files = FileMap::new();
+    files.insert(b"s.case", CASE);
+    files.insert(b"s.golden", GOLDEN);
+    let o = golden(&["check", "s.case", "--tolerant", "--reference", "refs"], &files);
+    assert!(o.status == ERROR && o.out.is_empty());
+    assert!(has(&o.err, "error CLI003: `mimesis golden` renders the case and checks each case against its golden"));
+    let o = golden(&["update", "s.case"], &files);
+    assert!(o.status == ERROR && has(&o.err, "renders the case and rewrites the golden"));
+}
+
+#[test]
+fn golden_usage_errors() {
+    let files = FileMap::new();
+    for args in [&[][..], &["check"][..], &["update"][..], &["update", "a.case", "b.case"][..], &["fix", "a.case"][..]] {
+        let o = golden(args, &files);
+        assert!(o.status == USAGE && has(&o.err, "CLI001") && has(&o.err, "`check` with one case or more"));
+    }
+    let o = golden(&["check", "start.png"], &files);
+    assert!(o.status == USAGE && has(&o.err, "`start.png` is not a case: a case is named by its `.case` file"));
+}
