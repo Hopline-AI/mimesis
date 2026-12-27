@@ -1,0 +1,30 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Style presets (specs/0011-quality-guardrails.md, "Preset file format"): the `.preset` parser and what it yields.
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "preset",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//engine/components",
+        "//engine/diag",
+        "//engine/fixed",
+        "//engine/render",
+        "//engine/textio",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "unit",
+    size = "small",
+    crate = ":preset",
+)
+
+test_suite(
+    name = "tests",
+    tests = [":unit"],
+)

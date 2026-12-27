@@ -1,0 +1,919 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The `.preset` parser (specs/0011-quality-guardrails.md, "Preset file format"): `mimesis-preset 1`, then lines
+//! under `[section]` headers. A line is a lead key and its values, then sub-keys and theirs, in any order:
+//! `sun dir -0.35 0.25 -0.90 color #d9a536 intensity 0.55`. Numbers are read with textio. A colour is `#rrggbb`, or
+//! `p<n>` for colour `n` of the palette given so far. Every problem in the file is reported, not just the first.
+
+use components::{Fog, Sky};
+use diag::{Change, Diagnostic, Edit, Severity};
+use fixed::{Angle, Fx, Vec3};
+use std::vec::Vec;
+use textio::{Lexer, TextErr};
+
+use crate::model::{metres, Band, Preset};
+
+const SECTIONS: [&[u8]; 9] = [b"palette", b"retro", b"lighting", b"fog", b"sky", b"camera", b"hud", b"assets", b"review"];
+
+const SLOT_COUNT: usize = 55;
+
+/// Every key: its section (0 before any header, else 1 + its index in `SECTIONS`), its line's lead key, and its
+/// sub-key, empty for the lead itself. `apply` reads each one's values by its index here.
+const SLOTS: [(u8, &[u8], &[u8]); SLOT_COUNT] = [
+    (0, b"mimesis-preset", b""),
+    (0, b"name", b""),
+    (1, b"color", b""),
+    (2, b"internal", b""),
+    (2, b"dither", b""),
+    (2, b"upscale", b""),
+    (2, b"letterbox", b""),
+    (3, b"sun", b""),
+    (3, b"sun", b"dir"),
+    (3, b"sun", b"color"),
+    (3, b"sun", b"intensity"),
+    (3, b"ambient", b""),
+    (3, b"headlight", b""),
+    (3, b"headlight", b"color"),
+    (3, b"headlight", b"range"),
+    (3, b"headlight", b"inner"),
+    (3, b"headlight", b"outer"),
+    (3, b"lamp", b""),
+    (3, b"lamp", b"color"),
+    (3, b"lamp", b"range"),
+    (3, b"lamp", b"inner"),
+    (3, b"lamp", b"outer"),
+    (4, b"color", b""),
+    (4, b"color", b"start"),
+    (4, b"color", b"end"),
+    (5, b"gradient", b""),
+    (6, b"chase", b""),
+    (6, b"chase", b"distance"),
+    (6, b"chase", b"height"),
+    (6, b"chase", b"look_ahead"),
+    (6, b"chase", b"fov"),
+    (6, b"chase", b"lag"),
+    (6, b"horizon", b""),
+    (7, b"font", b""),
+    (7, b"font", b"scale"),
+    (7, b"text", b""),
+    (7, b"text", b"shadow"),
+    (7, b"accent", b""),
+    (7, b"accent", b"warn"),
+    (7, b"margin", b""),
+    (8, b"tris", b""),
+    (8, b"tris", b"vehicle"),
+    (8, b"tris", b"prop"),
+    (8, b"tris", b"track_per_100m"),
+    (8, b"tris", b"visible"),
+    (8, b"texture", b""),
+    (8, b"texture", b"vehicle"),
+    (8, b"texture", b"prop"),
+    (8, b"texture", b"atlas"),
+    (8, b"alpha", b""),
+    (9, b"gold_share", b""),
+    (9, b"dark_share", b""),
+    (9, b"highlight_share", b""),
+    (9, b"hud_contrast", b""),
+    (9, b"edge_density", b""),
+];
+
+/// `[palette] color`, the one key a file gives more than once.
+const PALETTE_COLOR: usize = 2;
+const HEADLIGHT: usize = 12;
+const LAMP: usize = 17;
+const FOG: usize = 22;
+
+/// The section after an unknown or repeated header: its lines are skipped.
+const SKIP: u8 = 255;
+
+const PALETTE_MAX: usize = 256;
+
+/// One metre, second or whole number, in raw `Fx` units.
+const ONE: i32 = 65536;
+
+#[derive(Clone, Copy)]
+enum Code {
+    Unknown,
+    Syntax,
+    Range,
+    Twice,
+}
+
+#[total]
+fn diagnostic(code: Code, line: u32, col: u32, message: String, fix: String) -> Diagnostic {
+    let code = match code {
+        Code::Unknown => *b"STY001",
+        Code::Syntax => *b"STY002",
+        Code::Range => *b"STY003",
+        Code::Twice => *b"STY004",
+    };
+    Diagnostic { code, severity: Severity::Error, file: String::new(), line, col, message, fix, edits: Vec::new() }
+}
+
+/// The parts joined, with any byte that isn't printable ASCII shown as `?`, so a message is always UTF-8.
+#[total]
+fn text(parts: &[&[u8]]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        for b in *part {
+            bytes.push(if *b >= 0x20 && *b < 0x7F { *b } else { b'?' });
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// A 1-based column from a 0-based position.
+#[total]
+fn one_based(at: usize) -> u32 {
+    if at < 4294967295 { (at + 1) as u32 } else { 4294967295 }
+}
+
+/// The edit distance between `a` and `b`: insertions, deletions and substitutions.
+#[total]
+fn distance(a: &[u8], b: &[u8]) -> usize {
+    let mut row: Vec<usize> = Vec::new();
+    for j in 0..b.len() + 1 {
+        row.push(j);
+    }
+    for i in 0..a.len() {
+        let mut diagonal = match row.get(0) {
+            Some(v) => *v,
+            None => 0,
+        };
+        if let Some(first) = row.get_mut(0) {
+            *first = i + 1;
+        }
+        for j in 0..b.len() {
+            let up = match row.get(j + 1) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let left = match row.get(j) {
+                Some(v) => *v,
+                None => 0,
+            };
+            let cost = if a[i] == b[j] { 0 } else { 1 };
+            let mut best = diagonal.saturating_add(cost);
+            if up.saturating_add(1) < best {
+                best = up.saturating_add(1);
+            }
+            if left.saturating_add(1) < best {
+                best = left.saturating_add(1);
+            }
+            diagonal = up;
+            if let Some(cell) = row.get_mut(j + 1) {
+                *cell = best;
+            }
+        }
+    }
+    match row.get(b.len()) {
+        Some(v) => *v,
+        None => 0,
+    }
+}
+
+/// The word in `words` nearest `word`, the first of equals.
+#[total]
+fn nearest<'a>(word: &[u8], words: &[&'a [u8]]) -> &'a [u8] {
+    let mut best: &'a [u8] = b"";
+    let mut best_distance = usize::MAX;
+    for k in 0..words.len() {
+        let d = distance(word, words[k]);
+        if d < best_distance {
+            best = words[k];
+            best_distance = d;
+        }
+    }
+    best
+}
+
+#[total]
+fn hex(c: u8) -> Option<u32> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u32)
+    } else if c >= b'a' && c <= b'f' {
+        Some((c - b'a') as u32 + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some((c - b'A') as u32 + 10)
+    } else {
+        None
+    }
+}
+
+/// Where each token of `line` starts and ends: runs of bytes between spaces and tabs. A token that starts with `"`
+/// runs to the closing `"`, spaces and all (`\"` doesn't close it). A token that starts with `#` and no hex digit
+/// after it comments out the rest of the line, so `#0b0d17` is a colour and `# dusk` a comment.
+#[total]
+fn tokens(line: &[u8]) -> Vec<(usize, usize)> {
+    let mut toks = Vec::new();
+    let mut start = 0;
+    let mut in_token = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    for i in 0..line.len() {
+        let c = line[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                in_string = false;
+            }
+        } else if c == b' ' || c == b'\t' {
+            if in_token {
+                toks.push((start, i));
+                in_token = false;
+            }
+        } else if !in_token {
+            let colour = match line.get(i + 1) {
+                Some(next) => hex(*next).is_some(),
+                None => false,
+            };
+            if c == b'#' && !colour {
+                return toks;
+            }
+            start = i;
+            in_token = true;
+            in_string = c == b'"';
+        }
+    }
+    if in_token {
+        toks.push((start, line.len()));
+    }
+    toks
+}
+
+/// The whole token as a decimal (`unsigned` false) or an unsigned integer, as textio reads them.
+#[total]
+fn number(token: &[u8], unsigned: bool) -> Result<i64, TextErr> {
+    let mut lexer = Lexer::new(token);
+    let Some(mut line) = lexer.next_line() else {
+        return Err(TextErr::Number);
+    };
+    let n = if unsigned {
+        match line.uint_u64() {
+            Ok(v) => {
+                if v > 4294967295 {
+                    return Err(TextErr::Range);
+                }
+                v as i64
+            }
+            Err(e) => return Err(e.err),
+        }
+    } else {
+        match line.fx() {
+            Ok(x) => x.raw as i64,
+            Err(e) => return Err(e.err),
+        }
+    };
+    match line.end() {
+        Ok(()) => Ok(n),
+        Err(e) => Err(e.err),
+    }
+}
+
+#[total]
+fn narrow8(v: u32) -> u8 {
+    if v > 255 { 255 } else { v as u8 }
+}
+
+#[total]
+fn narrow16(v: u32) -> u16 {
+    if v > 65535 { 65535 } else { v as u16 }
+}
+
+/// The lead keys of `section`, or the sub-keys of its `lead` when `lead` isn't empty.
+#[total]
+fn keys(section: u8, lead: &[u8]) -> Vec<&'static [u8]> {
+    let mut out = Vec::new();
+    for k in 0..SLOT_COUNT {
+        let (s, l, sub) = SLOTS[k];
+        if s != section {
+            continue;
+        }
+        if lead.len() == 0 && sub.len() == 0 {
+            out.push(l);
+        } else if lead.len() > 0 && l == lead && sub.len() > 0 {
+            out.push(sub);
+        }
+    }
+    out
+}
+
+/// The slot of `section`'s `lead`, or of its sub-key `sub` when `sub` isn't empty.
+#[total]
+fn slot(section: u8, lead: &[u8], sub: &[u8]) -> Option<usize> {
+    for k in 0..SLOT_COUNT {
+        let (s, l, w) = SLOTS[k];
+        if s == section && l == lead && w == sub {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// One line's tokens, and how many have been read.
+#[derive(Drop)]
+struct Line<'a> {
+    text: &'a [u8],
+    toks: Vec<(usize, usize)>,
+    next: usize,
+    number: u32,
+}
+
+impl<'a> Line<'a> {
+    /// The next token and where it starts.
+    #[total]
+    fn peek(&self) -> Option<(&'a [u8], usize)> {
+        let (start, end) = match self.toks.get(self.next) {
+            Some(span) => *span,
+            None => return None,
+        };
+        match self.text.get(start..end) {
+            Some(text) => Some((text, start)),
+            None => None,
+        }
+    }
+
+    /// Where the line's first token starts.
+    #[total]
+    fn start(&self) -> usize {
+        match self.toks.get(0) {
+            Some(span) => span.0,
+            None => 0,
+        }
+    }
+
+    #[total]
+    fn advance(&mut self) {
+        self.next = self.next.saturating_add(1);
+    }
+
+    #[total]
+    fn error(&self, code: Code, at: usize, message: String, fix: String) -> Diagnostic {
+        diagnostic(code, self.number, one_based(at), message, fix)
+    }
+
+    /// STY002 at the next token, or at the end of the line: `what` was expected.
+    #[total]
+    fn expected(&self, what: &[u8]) -> Diagnostic {
+        match self.peek() {
+            Some((tok, at)) => self.error(
+                Code::Syntax,
+                at,
+                text(&[b"expected ", what, b", found `", tok, b"`"]),
+                text(&[b"write ", what, b" here"]),
+            ),
+            None => self.error(Code::Syntax, self.text.len(), text(&[b"expected ", what]), text(&[b"add ", what])),
+        }
+    }
+
+    /// `word` at `at` is none of `words`: `code`, with the nearest as the fix and as an edit of the line.
+    #[total]
+    fn unknown(&self, code: Code, word: &[u8], at: usize, words: &[&[u8]], what: &[u8]) -> Diagnostic {
+        let suggestion = nearest(word, words);
+        let mut d = self.error(
+            code,
+            at,
+            text(&[b"unknown ", what, b" `", word, b"`"]),
+            text(&[b"did you mean `", suggestion, b"`?"]),
+        );
+        let mut fixed_line = Vec::new();
+        if let (Some(head), Some(tail)) = (self.text.get(..at), self.text.get(at.saturating_add(word.len())..)) {
+            fixed_line.extend_from_slice(head);
+            fixed_line.extend_from_slice(suggestion);
+            fixed_line.extend_from_slice(tail);
+            if let Ok(replacement) = String::from_utf8(fixed_line) {
+                d.edits.push(Edit { file: String::new(), line: self.number, change: Change::Replace(replacement) });
+            }
+        }
+        d
+    }
+
+    /// A decimal in `lo..=hi`, in raw `Fx` units; `what` names it and `limits` says what is allowed.
+    #[total]
+    fn fx(&mut self, lo: i32, hi: i32, what: &[u8], limits: &[u8]) -> Result<Fx, Diagnostic> {
+        let Some((tok, at)) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        let raw = match number(tok, false) {
+            Ok(raw) => raw,
+            Err(TextErr::Range) => lo as i64 - 1,
+            Err(_) => return Err(self.expected(what)),
+        };
+        if raw < lo as i64 || raw > hi as i64 {
+            return Err(self.error(
+                Code::Range,
+                at,
+                text(&[what, b" `", tok, b"` is outside ", limits]),
+                text(&[b"use ", limits]),
+            ));
+        }
+        self.advance();
+        Ok(Fx { raw: raw as i32 })
+    }
+
+    /// A whole number in `lo..=hi`.
+    #[total]
+    fn int(&mut self, lo: u32, hi: u32, what: &[u8], limits: &[u8]) -> Result<u32, Diagnostic> {
+        let Some((tok, at)) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        let n = match number(tok, true) {
+            Ok(n) => n,
+            Err(TextErr::Range) => -1,
+            Err(_) => return Err(self.expected(what)),
+        };
+        if n < lo as i64 || n > hi as i64 {
+            return Err(self.error(
+                Code::Range,
+                at,
+                text(&[what, b" `", tok, b"` is outside ", limits]),
+                text(&[b"use ", limits]),
+            ));
+        }
+        self.advance();
+        Ok(n as u32)
+    }
+
+    /// A colour, `#rrggbb` or `p<n>` for `palette[n]`, as an opaque `0xAABBGGRR`.
+    #[total]
+    fn colour(&mut self, palette: &[u32]) -> Result<u32, Diagnostic> {
+        let what: &[u8] = b"a colour, `#rrggbb` or `p<n>`";
+        let Some((tok, at)) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        let lead = match tok.first() {
+            Some(c) => *c,
+            None => 0,
+        };
+        let value = if lead == b'#' && tok.len() == 7 {
+            let mut rgb: u32 = 0;
+            for i in 1..7 {
+                let digit = match tok.get(i) {
+                    Some(c) => hex(*c),
+                    None => None,
+                };
+                match digit {
+                    Some(d) => rgb = ((rgb << 4) & 0xFF_FFF0) | d,
+                    None => return Err(self.expected(what)),
+                }
+            }
+            0xFF00_0000 | ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
+        } else if lead == b'p' && tok.len() > 1 {
+            let index = match tok.get(1..) {
+                Some(digits) => number(digits, true),
+                None => Err(TextErr::Number),
+            };
+            let found = match index {
+                Ok(n) => {
+                    if n >= 0 && n < 65536 { palette.get(n as usize) } else { None }
+                }
+                Err(_) => return Err(self.expected(what)),
+            };
+            match found {
+                Some(c) => *c,
+                None => {
+                    return Err(self.error(
+                        Code::Range,
+                        at,
+                        text(&[b"palette colour `", tok, b"` is past the end of the palette"]),
+                        text(&[b"use a colour the [palette] section gives above this line"]),
+                    ));
+                }
+            }
+        } else {
+            return Err(self.expected(what));
+        };
+        self.advance();
+        Ok(value)
+    }
+
+    /// One of `words`, as its index.
+    #[total]
+    fn word(&mut self, words: &[&[u8]], what: &[u8]) -> Result<usize, Diagnostic> {
+        let Some((tok, at)) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        for k in 0..words.len() {
+            if tok == words[k] {
+                self.advance();
+                return Ok(k);
+            }
+        }
+        Err(self.unknown(Code::Syntax, tok, at, words, what))
+    }
+
+    /// Any token: a name.
+    #[total]
+    fn token(&mut self, what: &[u8]) -> Result<Vec<u8>, Diagnostic> {
+        let Some((tok, _)) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        self.advance();
+        let mut out = Vec::new();
+        out.extend_from_slice(tok);
+        Ok(out)
+    }
+
+    /// A `"` string, read with textio.
+    #[total]
+    fn string(&mut self) -> Result<Vec<u8>, Diagnostic> {
+        let what: &[u8] = b"a name in quotes";
+        let Some((tok, _)) = self.peek() else {
+            return Err(self.expected(what));
+        };
+        let mut lexer = Lexer::new(tok);
+        let read = match lexer.next_line() {
+            Some(mut l) => match l.string() {
+                Ok(s) => match l.end() {
+                    Ok(()) => Some(s),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            },
+            None => None,
+        };
+        match read {
+            Some(s) => {
+                self.advance();
+                Ok(s)
+            }
+            None => Err(self.expected(what)),
+        }
+    }
+
+    /// A share's band: two shares from 0 to 1, the lower first.
+    #[total]
+    fn band(&mut self) -> Result<Band, Diagnostic> {
+        let at = match self.peek() {
+            Some((_, at)) => at,
+            None => self.text.len(),
+        };
+        let lo = self.fx(0, ONE, b"a share", b"0 to 1")?;
+        let hi = self.fx(0, ONE, b"a share", b"0 to 1")?;
+        if lo.raw > hi.raw {
+            return Err(self.error(
+                Code::Range,
+                at,
+                text(&[b"the band's low end is above its high end"]),
+                text(&[b"write the lower share first"]),
+            ));
+        }
+        Ok(Band { lo, hi })
+    }
+
+    /// A texture size: a power of two from 1 to 4,096.
+    #[total]
+    fn size(&mut self) -> Result<u16, Diagnostic> {
+        let tok = match self.peek() {
+            Some((tok, at)) => (tok, at),
+            None => (&self.text[..0], self.text.len()),
+        };
+        let n = self.int(1, 4096, b"a texture size", b"1 to 4096")?;
+        if n == 0 || (n & n.wrapping_sub(1)) != 0 {
+            return Err(self.error(
+                Code::Range,
+                tok.1,
+                text(&[b"texture size `", tok.0, b"` isn't a power of two"]),
+                text(&[b"use 64, 128, 256 or another power of two"]),
+            ));
+        }
+        Ok(narrow16(n))
+    }
+
+    #[total]
+    fn end(&self) -> Result<(), Diagnostic> {
+        match self.peek() {
+            Some(_) => Err(self.expected(b"the end of the line")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Reads the values of `SLOTS[k]` from `line` into `p`.
+#[total]
+fn apply(line: &mut Line, k: usize, p: &mut Preset) -> Result<(), Diagnostic> {
+    let metres_1000: &[u8] = b"0 to 1000 m";
+    let degrees_90: &[u8] = b"0 to 90 degrees";
+    let triangles: &[u8] = b"0 to 10000000";
+    match k {
+        0 => {
+            line.int(1, 1, b"the format version", b"1")?;
+        }
+        1 => p.name = line.string()?,
+        2 => {
+            if p.palette.len() >= PALETTE_MAX {
+                return Err(line.error(
+                    Code::Range,
+                    line.start(),
+                    text(&[b"a palette has at most 256 colours"]),
+                    text(&[b"remove this colour or another"]),
+                ));
+            }
+            let c = line.colour(&p.palette)?;
+            // The colour's name, if any, is for people.
+            if line.peek().is_some() {
+                line.advance();
+            }
+            p.palette.push(c);
+        }
+        3 => {
+            p.retro.internal_w = narrow16(line.int(16, 4096, b"a width", b"16 to 4096")?);
+            p.retro.internal_h = narrow16(line.int(16, 4096, b"a height", b"16 to 4096")?);
+        }
+        4 => {
+            line.word(&[b"bayer4"], b"dither pattern")?;
+            p.retro.dither = narrow8(line.int(0, 255, b"a dither strength", b"0 to 255")?);
+        }
+        5 => {
+            line.word(&[b"integer"], b"upscale mode")?;
+        }
+        6 => p.letterbox = line.colour(&p.palette)?,
+        7 | 12 | 17 | 26 | 40 | 45 => {}
+        8 => {
+            let x = line.fx(-ONE, ONE, b"a direction part", b"-1 to 1")?;
+            let y = line.fx(-ONE, ONE, b"a direction part", b"-1 to 1")?;
+            let z = line.fx(-ONE, ONE, b"a direction part", b"-1 to 1")?;
+            p.lighting.sun.dir = Vec3 { x, y, z };
+        }
+        9 => p.lighting.sun.color = line.colour(&p.palette)?,
+        10 => p.lighting.sun_intensity = line.fx(0, 16 * ONE, b"an intensity", b"0 to 16")?,
+        11 => {
+            p.lighting.ambient.color = line.colour(&p.palette)?;
+            p.lighting.ambient_intensity = line.fx(0, 16 * ONE, b"an intensity", b"0 to 16")?;
+        }
+        13 => p.lighting.headlight.color = line.colour(&p.palette)?,
+        14 => p.lighting.headlight.range = line.fx(0, 1000 * ONE, b"a range", metres_1000)?,
+        15 => p.lighting.headlight.inner_deg = narrow8(line.int(0, 90, b"an angle", degrees_90)?),
+        16 => p.lighting.headlight.outer_deg = narrow8(line.int(0, 90, b"an angle", degrees_90)?),
+        18 => p.lighting.lamp.color = line.colour(&p.palette)?,
+        19 => p.lighting.lamp.range = line.fx(0, 1000 * ONE, b"a range", metres_1000)?,
+        20 => p.lighting.lamp.inner_deg = narrow8(line.int(0, 90, b"an angle", degrees_90)?),
+        21 => p.lighting.lamp.outer_deg = narrow8(line.int(0, 90, b"an angle", degrees_90)?),
+        22 => {
+            let color = line.colour(&p.palette)?;
+            p.fog = Some(Fog { color, start: metres(60), end: metres(220) });
+        }
+        23 | 24 => {
+            let at = line.fx(0, 4000 * ONE, b"a fog distance", b"0 to 4000 m")?;
+            if let Some(f) = p.fog {
+                p.fog = Some(if k == 23 {
+                    Fog { color: f.color, start: at, end: f.end }
+                } else {
+                    Fog { color: f.color, start: f.start, end: at }
+                });
+            }
+        }
+        25 => {
+            let zenith = line.colour(&p.palette)?;
+            let mid = line.colour(&p.palette)?;
+            let horizon = line.colour(&p.palette)?;
+            p.sky = Sky { zenith, mid, horizon };
+        }
+        27 => p.camera.distance = line.fx(0, 100 * ONE, b"a distance", b"0 to 100 m")?,
+        28 => p.camera.height = line.fx(0, 100 * ONE, b"a height", b"0 to 100 m")?,
+        29 => p.camera.look_ahead = line.fx(0, 1000 * ONE, b"a distance", metres_1000)?,
+        30 => p.camera.fov = Angle::from_deg(line.fx(ONE, 179 * ONE, b"a field of view", b"1 to 179 degrees")?),
+        31 => p.camera.lag = line.fx(0, 10 * ONE, b"a lag", b"0 to 10 s")?,
+        32 => p.camera.horizon = line.fx(0, ONE, b"a share", b"0 to 1")?,
+        33 => p.hud.font = line.token(b"a font name")?,
+        34 => p.hud.scale = narrow8(line.int(1, 16, b"a scale", b"1 to 16")?),
+        35 => p.hud.text = line.colour(&p.palette)?,
+        36 => p.hud.shadow = line.colour(&p.palette)?,
+        37 => p.hud.accent = line.colour(&p.palette)?,
+        38 => p.hud.warn = line.colour(&p.palette)?,
+        39 => p.hud.margin = narrow16(line.int(0, 1000, b"a margin", b"0 to 1000 pixels")?),
+        41 => p.assets.tris_vehicle = line.int(0, 10000000, b"a triangle count", triangles)?,
+        42 => p.assets.tris_prop = line.int(0, 10000000, b"a triangle count", triangles)?,
+        43 => p.assets.tris_track_per_100m = line.int(0, 10000000, b"a triangle count", triangles)?,
+        44 => p.assets.tris_visible = line.int(0, 10000000, b"a triangle count", triangles)?,
+        46 => p.assets.texture_vehicle = line.size()?,
+        47 => p.assets.texture_prop = line.size()?,
+        48 => p.assets.texture_atlas = line.size()?,
+        49 => {
+            line.word(&[b"cutout-only"], b"alpha rule")?;
+            p.assets.cutout_only = true;
+        }
+        50 => p.review.gold_share = line.band()?,
+        51 => p.review.dark_share = line.band()?,
+        52 => p.review.highlight_share = line.band()?,
+        53 => p.review.hud_contrast = line.fx(ONE, 21 * ONE, b"a contrast ratio", b"1 to 21")?,
+        54 => p.review.edge_density = line.band()?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// STY003 when a line has left a cone's inner angle wider than its outer one, or fog starting where it ends.
+#[total]
+fn order(line: &Line, lead: usize, p: &Preset) -> Result<(), Diagnostic> {
+    let cone = if lead == HEADLIGHT {
+        Some(p.lighting.headlight)
+    } else if lead == LAMP {
+        Some(p.lighting.lamp)
+    } else {
+        None
+    };
+    if let Some(s) = cone {
+        if s.inner_deg > s.outer_deg {
+            return Err(line.error(
+                Code::Range,
+                line.start(),
+                text(&[b"the inner cone is wider than the outer one"]),
+                text(&[b"make `inner` at most `outer`"]),
+            ));
+        }
+    }
+    if lead == FOG {
+        if let Some(fog) = p.fog {
+            if fog.start.raw >= fog.end.raw {
+                return Err(line.error(
+                    Code::Range,
+                    line.start(),
+                    text(&[b"the fog starts at or past where it ends"]),
+                    text(&[b"make `start` less than `end`"]),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a `.preset` file. Keys the file leaves out keep `Preset::new`'s values.
+#[total]
+pub fn parse_preset(bytes: &[u8]) -> Result<Preset, Vec<Diagnostic>> {
+    let mut p = Preset::new();
+    let mut diags = Vec::new();
+    let mut seen = [false; SLOT_COUNT];
+    let mut sections_seen = [false; 9];
+    let mut section: u8 = 0;
+    let mut first = true;
+    let mut number: u32 = 0;
+    let mut start = 0;
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] != b'\n' {
+            continue;
+        }
+        let raw = match bytes.get(start..i) {
+            Some(raw) => raw,
+            None => &bytes[..0],
+        };
+        start = i + 1;
+        number = number.saturating_add(1);
+        let text_bytes = match raw.split_last() {
+            Some((last, rest)) => {
+                if *last == b'\r' { rest } else { raw }
+            }
+            None => raw,
+        };
+        let mut line = Line { text: text_bytes, toks: tokens(text_bytes), next: 0, number };
+        let Some((word, at)) = line.peek() else {
+            continue;
+        };
+        if first {
+            first = false;
+            if word != b"mimesis-preset" {
+                diags.push(line.error(
+                    Code::Syntax,
+                    at,
+                    text(&[b"a preset starts with `mimesis-preset 1`"]),
+                    text(&[b"add `mimesis-preset 1` as the first line"]),
+                ));
+            }
+        }
+        line.advance();
+        let opens = match word.first() {
+            Some(c) => *c == b'[',
+            None => false,
+        };
+        if opens {
+            let closed = word.len() > 1
+                && match word.last() {
+                    Some(c) => *c == b']',
+                    None => false,
+                };
+            let name = match word.get(1..word.len().saturating_sub(1)) {
+                Some(name) => name,
+                None => &word[..0],
+            };
+            if !closed {
+                diags.push(line.error(
+                    Code::Syntax,
+                    at,
+                    text(&[b"expected `[section]`, found `", word, b"`"]),
+                    text(&[b"write the section's name between `[` and `]`"]),
+                ));
+                section = SKIP;
+                continue;
+            }
+            let mut found = SECTIONS.len();
+            for s in 0..SECTIONS.len() {
+                if name == SECTIONS[s] {
+                    found = s;
+                }
+            }
+            if found == SECTIONS.len() {
+                diags.push(line.unknown(Code::Unknown, name, at.saturating_add(1), &SECTIONS, b"section"));
+                section = SKIP;
+                continue;
+            }
+            if let Some(s) = sections_seen.get_mut(found) {
+                if *s {
+                    diags.push(line.error(
+                        Code::Twice,
+                        at,
+                        text(&[b"a second `[", name, b"]` section"]),
+                        text(&[b"keep one `[", name, b"]` section"]),
+                    ));
+                    section = SKIP;
+                    continue;
+                }
+                *s = true;
+            }
+            section = if found < 9 { found as u8 + 1 } else { SKIP };
+            if let Err(d) = line.end() {
+                diags.push(d);
+            }
+            continue;
+        }
+        if section == SKIP {
+            continue;
+        }
+        let Some(lead) = slot(section, word, b"") else {
+            diags.push(line.unknown(Code::Unknown, word, at, &keys(section, b""), b"key"));
+            continue;
+        };
+        // The lead, then each sub-key: every pass reads at least one token, so there are never more passes.
+        let mut failed = false;
+        for pass in 0..line.toks.len() + 1 {
+            let (k, key_at) = if pass == 0 {
+                (lead, at)
+            } else {
+                let Some((sub, sub_at)) = line.peek() else {
+                    break;
+                };
+                let Some(k) = slot(section, word, sub) else {
+                    let subs = keys(section, word);
+                    diags.push(if subs.len() == 0 || sub.len() == 0 {
+                        line.expected(b"the end of the line")
+                    } else {
+                        line.unknown(Code::Unknown, sub, sub_at, &subs, b"key")
+                    });
+                    failed = true;
+                    break;
+                };
+                line.advance();
+                (k, sub_at)
+            };
+            if k != PALETTE_COLOR {
+                if let Some(s) = seen.get_mut(k) {
+                    if *s {
+                        let (_, l, sub) = SLOTS[k];
+                        let name = if sub.len() == 0 { l } else { sub };
+                        diags.push(line.error(
+                            Code::Twice,
+                            key_at,
+                            text(&[b"`", name, b"` is given twice"]),
+                            text(&[b"keep one `", name, b"`"]),
+                        ));
+                        failed = true;
+                        break;
+                    }
+                    *s = true;
+                }
+            }
+            if let Err(d) = apply(&mut line, k, &mut p) {
+                diags.push(d);
+                failed = true;
+                break;
+            }
+        }
+        if !failed {
+            if let Err(d) = order(&line, lead, &p) {
+                diags.push(d);
+            }
+        }
+    }
+    if first {
+        diags.push(diagnostic(
+            Code::Syntax,
+            1,
+            1,
+            text(&[b"a preset starts with `mimesis-preset 1`"]),
+            text(&[b"add `mimesis-preset 1` as the first line"]),
+        ));
+    }
+    if diags.len() > 0 {
+        return Err(diags);
+    }
+    let mut palette = Vec::new();
+    palette.extend_from_slice(&p.palette);
+    p.retro.palette = palette;
+    Ok(p)
+}

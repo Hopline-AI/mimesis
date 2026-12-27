@@ -12,7 +12,7 @@ pub struct Entry {
     pub meaning: &'static str,
 }
 
-pub static CODES: [Entry; 139] = [
+pub static CODES: [Entry; 142] = [
     Entry { code: *b"AUD001", severity: Some(Severity::Error), meaning: "unknown key in a sound recipe" },
     Entry { code: *b"AUD002", severity: Some(Severity::Error), meaning: "sound recipe syntax error" },
     Entry { code: *b"AUD003", severity: Some(Severity::Error), meaning: "sound recipe value out of range" },
@@ -119,6 +119,9 @@ pub static CODES: [Entry; 139] = [
     Entry { code: *b"SNP005", severity: Some(Severity::Error), meaning: "snapshot body malformed" },
     Entry { code: *b"SNP006", severity: Some(Severity::Error), meaning: "snapshot world too large" },
     Entry { code: *b"STY001", severity: Some(Severity::Error), meaning: "unknown preset key" },
+    Entry { code: *b"STY002", severity: Some(Severity::Error), meaning: "preset syntax error" },
+    Entry { code: *b"STY003", severity: Some(Severity::Error), meaning: "preset value out of range" },
+    Entry { code: *b"STY004", severity: Some(Severity::Error), meaning: "preset key or section given twice" },
     Entry { code: *b"STY010", severity: Some(Severity::Error), meaning: "golden image differs" },
     Entry { code: *b"STY011", severity: Some(Severity::Error), meaning: "renderer driver differs from the golden" },
     Entry { code: *b"STY020", severity: Some(Severity::Error), meaning: "pixels outside the palette" },

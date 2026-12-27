@@ -1,0 +1,19 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Style presets (specs/0011-quality-guardrails.md, "Preset file format"): a game's look as a text file, parsed
+//! into the palette, retro parameters, lights, fog, sky, camera, HUD style, asset budgets and review bands that
+//! render and the game consume. `engine/preset` owns what a preset means; `parse_preset` reads one, with STY001 to
+//! STY004 for what is wrong.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod model;
+mod parse;
+
+pub use model::{AssetRules, Band, CameraRig, HudStyle, LightRig, Preset, ReviewBands, SpotStyle};
+pub use parse::parse_preset;
+
+#[cfg(test)]
+mod tests;
