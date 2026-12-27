@@ -1,0 +1,11 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `gilt_coast_headless`: the game with no GPU (specs/0013-game-racer.md, "Crates and layout"), linked to 0008's null
+//! shim, so it needs neither SDL3 nor a Vulkan driver at run time: leaderboard verification and CI run it.
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    gc_game::cli("gilt_coast_headless")
+}

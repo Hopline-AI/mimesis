@@ -1,0 +1,19 @@
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Gilt Coast booted headless under 0005's counting harness: //games/gilt_coast:boot_test runs it.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "boot",
+    const_eval = True,
+    visibility = ["//games/gilt_coast:__pkg__"],
+    deps = [
+        "//engine/app",
+        "//engine/app/alloc_count",
+        "//engine/scene",
+        "//games/gilt_coast:gc_game",
+        "@rattle//library/std",
+    ],
+)

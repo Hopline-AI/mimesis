@@ -1,0 +1,22 @@
+mimesis-schema 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Gilt Coast's own resources (specs/0013-game-racer.md, "What the game adds on top of 0006"). Ids 40 to 59 belong to
+# this file.
+
+enum FlowMode u8
+  Title       0
+  TrackSelect 1
+  Race        2
+  TimeTrial   3
+  Paused      4
+  Results     5
+  Attract     6
+
+# The menus and the mode, in the World, so menus are part of the replay. The game boots into Attract until the menus
+# arrive (#154).
+resource GameFlow 40
+  mode   enum:FlowMode default=Attract
+  cursor u8
+  timer  u16

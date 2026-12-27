@@ -1,0 +1,12 @@
+mimesis-input 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Gilt Coast's controls (specs/0013-game-racer.md, "Core loop and controls"), in 0005's key grammar. The spec's
+# `fullscreen tap F11` line is left out: 0005's keys have no F11.
+action throttle hold Up
+action brake hold Down
+action steer_left hold Left
+action steer_right hold Right
+action attack tap Space|Return
+action pause tap Escape

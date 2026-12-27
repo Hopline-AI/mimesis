@@ -1,0 +1,11 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `camera`, third in the game's schedule (specs/0013-game-racer.md, "Crates and layout"). The chase camera rig
+//! arrives with #165; until then the step leaves the world as it is.
+
+use world::World;
+
+/// The camera's step.
+#[total]
+pub fn step(_w: &mut World) {}

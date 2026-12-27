@@ -1,0 +1,14 @@
+mimesis-riders 1
+# Copyright 2026 Hopline Private Limited
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The seven rivals (specs/0013-game-racer.md, "What the game adds on top of 0006"): a name of at most 15 letters,
+# a colour ramp from 0 to 2, and the AiDriver's skill (0.85 to 1), aggression (0 to 1) and line offset in metres
+# (-12 to 12, + right).
+rider Vesna   ramp 0 skill 1    aggression 0.2 offset 0
+rider Dario   ramp 1 skill 0.97 aggression 0.8 offset 0.6
+rider Ilse    ramp 2 skill 0.95 aggression 0.4 offset -0.6
+rider Kofi    ramp 0 skill 0.93 aggression 0.7 offset 0.3
+rider Marisol ramp 1 skill 0.91 aggression 0.1 offset -0.3
+rider Teodor  ramp 2 skill 0.89 aggression 0.6 offset 0.8
+rider Juno    ramp 0 skill 0.86 aggression 0.3 offset -0.8

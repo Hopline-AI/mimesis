@@ -1,0 +1,83 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Gilt Coast booted headless under 0005's counting harness: `boot DIR` loads the game from the game directory DIR,
+//! steps it 600 ticks from DIR's boot.scene with no input, prints `tick N state_hash 0x…` every 60 ticks, and exits 0
+//! only if no tick called the allocator.
+
+#![targets("x86_64-linux")]
+
+use alloc_count::Counting;
+use app::{state_hash, tick, InputFrame, InputMapper};
+use gc_game::GcGame;
+use scene::FileMap;
+use std::alloc::Heap;
+use std::boxed::Box;
+use std::sync::atomic::AtomicU64;
+
+#[global_allocator]
+static HEAP: Counting = Counting(Heap, AtomicU64::new(0));
+
+const TICKS: u64 = 600;
+const EVERY: u64 = 60;
+
+#[unconfined]
+#[partial]
+fn main() -> u8 {
+    let Some(dir) = std::env::args().nth(1) else {
+        eprintln!("usage: boot DIR");
+        return 2;
+    };
+    let path = format!("{dir}/boot.scene");
+    let Ok(text) = std::fs::read(&path) else {
+        eprintln!("boot: can't read {path}");
+        return 2;
+    };
+    let mut game = match GcGame::load(dir.as_bytes()) {
+        Ok(g) => g,
+        Err((file, why)) => {
+            eprintln!("boot: the game's {file} doesn't load: {why}");
+            return 1;
+        }
+    };
+    let Ok(mut w) = scene::load(path.as_bytes(), &text, &FileMap::new()) else {
+        eprintln!("boot: {path} doesn't load");
+        return 1;
+    };
+    // The allocator in use is this one: a box is one call.
+    let first = HEAP.calls();
+    let boxed = Box::new(1u32);
+    let counting = HEAP.calls() != first && *boxed == 1;
+    drop(boxed);
+    if !counting {
+        eprintln!("boot: the counting allocator isn't in use");
+        return 1;
+    }
+    let mut mapper = InputMapper::new();
+    let mut hashes = [0u64; (TICKS / EVERY) as usize];
+    let (mut worst, mut at) = (0u64, 0u64);
+    let mut t: u64 = 0;
+    while t < TICKS {
+        let before = HEAP.calls();
+        tick(&mut game, &mut w, &mut mapper, InputFrame::NONE);
+        let calls = HEAP.calls().wrapping_sub(before);
+        t += 1;
+        if calls > worst {
+            worst = calls;
+            at = t;
+        }
+        if t % EVERY == 0 {
+            if let Some(h) = hashes.get_mut((t / EVERY - 1) as usize) {
+                *h = state_hash(&w);
+            }
+        }
+    }
+    for (k, h) in hashes.iter().enumerate() {
+        println!("tick {} state_hash {h:#018x}", (k as u64).saturating_add(1).saturating_mul(EVERY));
+    }
+    if worst > 0 {
+        eprintln!("boot: tick {at} called the allocator {worst} times");
+        return 1;
+    }
+    0
+}
