@@ -1,0 +1,141 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `headless` (specs/0010-agent-interface.md, "CLI"): steps the game `--ticks` times with no window and prints the
+//! world's tick and state hash. The world comes from the game's scene (`GameInfo::scene`, inside `<game-dir>`),
+//! seeded with `--seed` (0 if it isn't given), and steps with no input; or, with `--replay`, from the scene and seed
+//! the replay pins, stepping with its input until it runs out and with none after. `--hash-out` also writes the hash
+//! to a file. Nothing is rendered yet, so `--no-render` changes nothing, and `--screenshot` and the capture flags
+//! report CLI003 until rendering arrives.
+
+use crate::cmd_replay::{hex, joined, line, load_scene, number, open, text};
+use crate::{report, Code, GameInfo, Outcome, ERROR, USAGE};
+use crate::args::{Command, Parsed};
+use app::{state_hash, tick, Game, InputFrame, InputMapper};
+use fixed::Rng;
+use scene::{FileMap, Files};
+use std::string::String;
+use std::vec::Vec;
+
+/// The flags that render, which arrive with rendering.
+const RENDERING: [&str; 7] = ["--screenshot", "--capture-rgb", "--capture-y4m", "--capture-wav", "--shots", "--from", "--to"];
+
+fn synopsis(binary: &str) -> String {
+    format!("`{binary} headless <game-dir> --ticks <n> [--replay <file>] [--seed <n>] [--hash-out <file>]`")
+}
+
+/// `headless`, with the files it reads from `files`.
+pub(crate) fn headless<G: Game>(
+    o: &mut Outcome,
+    game: &mut G,
+    info: &GameInfo,
+    p: &Parsed,
+    argv: &[&[u8]],
+    files: &FileMap,
+    binary: &str,
+) {
+    let l = line(argv, p, Command::Headless);
+    for name in RENDERING {
+        if l.flag(argv, name).is_some() {
+            let message = format!("`{binary} headless {name}` needs rendering, which isn't in the command line yet");
+            let fix = format!("{} steps the game and gives its state hash now", synopsis(binary));
+            report(o, p.json, Code::NotYet, 0, message, fix);
+            o.status = ERROR;
+            return;
+        }
+    }
+    let (Some(dir), 1) = (l.op(argv, 0), l.ops.len()) else {
+        let message = format!("`{binary} headless` takes one game directory");
+        report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+        o.status = USAGE;
+        return;
+    };
+    let mut values: [Option<u64>; 2] = [None, None];
+    for (k, name) in ["--ticks", "--seed"].iter().enumerate() {
+        if let Some(v) = l.flag(argv, name) {
+            match v.and_then(|i| argv.get(i).copied()).and_then(number) {
+                Some(n) => {
+                    if let Some(slot) = values.get_mut(k) {
+                        *slot = Some(n);
+                    }
+                }
+                None => {
+                    let message = format!("`{name}` takes a whole number, 0 or more");
+                    report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+                    o.status = USAGE;
+                    return;
+                }
+            }
+        }
+    }
+    let Some(ticks) = values[0] else {
+        let message = format!("`{binary} headless` needs `--ticks`: how many ticks to step");
+        report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+        o.status = USAGE;
+        return;
+    };
+    let replay_path = l.flag(argv, "--replay").and_then(|v| v).and_then(|i| argv.get(i).copied());
+    if replay_path.is_some() && values[1].is_some() {
+        let message = "`--seed` and `--replay` don't go together: a replay pins its own seed".to_string();
+        report(o, p.json, Code::Usage, 0, message, synopsis(binary));
+        o.status = USAGE;
+        return;
+    }
+    let (mut replay, mut world) = match replay_path {
+        Some(path) => {
+            let Some((r, w)) = open(o, p.json, path, files) else {
+                return;
+            };
+            (Some(r), w)
+        }
+        None => {
+            if info.scene.is_empty() {
+                let message = format!("`{binary}` names no scene for `headless` to start from");
+                let fix = format!("give a replay with `--replay`, which pins its scene, or set the scene in {binary}'s GameInfo");
+                report(o, p.json, Code::Usage, 0, message, fix);
+                o.status = USAGE;
+                return;
+            }
+            let path = joined(dir, info.scene.as_bytes());
+            let Some(scene_text) = files.read(&path) else {
+                let message = format!("can't read the game's scene `{}`", text(&path));
+                let fix = format!("`<game-dir>` is the directory holding `{}`, relative to the current directory", info.scene);
+                report(o, p.json, Code::Unreadable, 0, message, fix);
+                o.status = ERROR;
+                return;
+            };
+            let Some(mut w) = load_scene(o, p.json, &path, &scene_text, files) else {
+                return;
+            };
+            w.rng = Rng::from_seed(values[1].unwrap_or(0));
+            (None, w)
+        }
+    };
+    let mut mapper = InputMapper::new();
+    let mut i: u64 = 0;
+    while i < ticks {
+        let f = match replay.as_mut() {
+            Some(r) => r.player.next().unwrap_or(InputFrame::NONE),
+            None => InputFrame::NONE,
+        };
+        tick(game, &mut world, &mut mapper, f);
+        i += 1;
+    }
+    let hash = hex(state_hash(&world));
+    if let Some(Some(v)) = l.flag(argv, "--hash-out") {
+        if let Some(path) = argv.get(v).copied() {
+            let mut line = Vec::new();
+            line.extend_from_slice(hash.as_bytes());
+            line.push(b'\n');
+            o.writes.push((path.to_vec(), line));
+        }
+    }
+    if !p.quiet {
+        let s = if p.json {
+            format!("{{\"tick\":{},\"state_hash\":\"{hash}\",\"screenshots\":[]}}\n", world.tick)
+        } else {
+            format!("tick {}\nstate_hash {hash}\n", world.tick)
+        };
+        o.out.extend_from_slice(s.as_bytes());
+    }
+}

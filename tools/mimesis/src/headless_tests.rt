@@ -1,0 +1,125 @@
+// Copyright 2026 Hopline Private Limited
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::replay_tests::{files, has, hex, line, recorded, recorded_throttle, Draw, SCENE, TICKS};
+use crate::*;
+use app::{state_hash, tick, InputFrame, InputMapper};
+use fixed::Rng;
+use std::string::String;
+use world::World;
+
+/// `Draw` with its scene at `scenes/s.scene`, so its game directory is `scenes`.
+const GAME: GameInfo = GameInfo { name: "draw", input_map: "", presets: &[], scene: "s.scene" };
+
+fn headless(words: &[&'static str], files: &FileMap) -> Outcome {
+    run(&mut Draw {}, &GAME, &line(words), files)
+}
+
+/// The world `SCENE` loads, seeded with `seed`.
+fn loaded(seed: u64) -> World {
+    let mut w = match scene::load(b"scenes/s.scene", SCENE, &files()) {
+        Ok(w) => w,
+        Err(_) => panic!("the scene should load"),
+    };
+    w.rng = Rng::from_seed(seed);
+    w
+}
+
+/// The hash of `w` after `ticks` more ticks of `Draw`: the recording's throttle for the first `replayed`, then none.
+fn stepped(mut w: World, ticks: u64, replayed: u64) -> String {
+    let mut mapper = InputMapper::new();
+    for t in 1..ticks.saturating_add(1) {
+        let throttle = if t <= replayed { recorded_throttle(t) } else { 0 };
+        tick(&mut Draw {}, &mut w, &mut mapper, InputFrame { keys: 0, steer: 0, throttle, brake: 0 });
+    }
+    hex(state_hash(&w))
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+#[test]
+fn headless_steps_the_games_scene_and_gives_its_tick_and_hash() {
+    let o = headless(&["headless", "scenes", "--ticks", "600"], &files());
+    let want = stepped(loaded(0), 600, 0);
+    assert!(o.status == OK && o.err.is_empty());
+    assert!(text(&o.out) == format!("tick 600\nstate_hash {want}\n"));
+    // The same command gives the same bytes.
+    assert!(headless(&["headless", "scenes", "--ticks", "600"], &files()).out == o.out);
+    // As one JSON object, and seeded otherwise.
+    let o = headless(&["--json", "headless", "scenes", "--ticks", "600"], &files());
+    assert!(text(&o.out) == format!("{{\"tick\":600,\"state_hash\":\"{want}\",\"screenshots\":[]}}\n"));
+    let o = headless(&["headless", "scenes", "--ticks", "600", "--seed", "7"], &files());
+    let seeded = stepped(loaded(7), 600, 0);
+    assert!(seeded != want && text(&o.out) == format!("tick 600\nstate_hash {seeded}\n"));
+    // No ticks: the scene as it loads.
+    let o = headless(&["headless", "scenes", "--ticks", "0"], &files());
+    assert!(text(&o.out) == format!("tick 0\nstate_hash {}\n", stepped(loaded(0), 0, 0)));
+}
+
+#[test]
+fn a_replay_gives_the_scene_seed_and_input_then_no_input_after_it() {
+    let r = recorded();
+    let mut f = files();
+    f.insert(b"r.replay", &r.bytes);
+    let o = headless(&["headless", "scenes", "--replay", "r.replay", "--ticks", "1200"], &f);
+    assert!(o.status == OK && text(&o.out) == format!("tick 1200\nstate_hash {}\n", hex(r.at1200)));
+    let o = headless(&["headless", "scenes", "--replay", "r.replay", "--ticks", "1250"], &f);
+    assert!(text(&o.out) == format!("tick 1250\nstate_hash {}\n", hex(r.last)));
+    // Past the replay's 1,250 ticks the game steps with no input.
+    let o = headless(&["headless", "scenes", "--replay", "r.replay", "--ticks", "1300"], &f);
+    let want = stepped(loaded(7), 1300, TICKS);
+    assert!(want != hex(r.last) && text(&o.out) == format!("tick 1300\nstate_hash {want}\n"));
+    // A replay that doesn't read is the replay's error.
+    f.insert(b"bad.replay", b"mimesis-replay 2\n");
+    let o = headless(&["headless", "scenes", "--replay", "bad.replay", "--ticks", "1"], &f);
+    assert!(o.status == ERROR && has(&o.err, "RPL001") && o.out.is_empty());
+}
+
+#[test]
+fn hash_out_writes_the_hash_and_quiet_prints_nothing() {
+    let o = headless(&["--quiet", "headless", "scenes", "--ticks", "60", "--hash-out", "out/h.txt"], &files());
+    assert!(o.status == OK && o.out.is_empty() && o.writes.len() == 1);
+    let (path, bytes) = &o.writes[0];
+    assert!(path.as_slice() == b"out/h.txt" && text(bytes) == format!("{}\n", stepped(loaded(0), 60, 0)));
+    assert!(headless(&["headless", "scenes", "--ticks", "60"], &files()).writes.is_empty());
+}
+
+#[test]
+fn headless_reports_what_it_cant_do() {
+    let usage = [
+        (&["headless", "scenes"][..], "needs `--ticks`"),
+        (&["headless", "--ticks", "5"][..], "takes one game directory"),
+        (&["headless", "scenes", "more", "--ticks", "5"][..], "takes one game directory"),
+        (&["headless", "scenes", "--ticks", "soon"][..], "`--ticks` takes a whole number"),
+        (&["headless", "scenes", "--ticks", "5", "--seed", "1x"][..], "`--seed` takes a whole number"),
+        (&["headless", "scenes", "--ticks", "5", "--seed", "3", "--replay", "r.replay"][..], "a replay pins its own seed"),
+    ];
+    for (words, message) in usage {
+        let o = headless(words, &files());
+        assert!(o.status == USAGE && has(&o.err, "CLI001") && has(&o.err, message) && o.out.is_empty());
+    }
+    // Rendering isn't in the command line yet.
+    let rendering = [
+        &["headless", "scenes", "--ticks", "5", "--screenshot", "5:x.png"][..],
+        &["headless", "scenes", "--ticks", "5", "--capture-rgb", "-"][..],
+        &["headless", "scenes", "--ticks", "5", "--capture-wav", "x.wav"][..],
+    ];
+    for words in rendering {
+        let o = headless(words, &files());
+        assert!(o.status == ERROR && has(&o.err, "CLI003") && has(&o.err, "needs rendering"));
+    }
+    // --no-render is fine: nothing renders.
+    assert!(headless(&["headless", "scenes", "--ticks", "5", "--no-render"], &files()).status == OK);
+    // The scene: missing, broken, or not named by the game.
+    let o = headless(&["headless", "nowhere", "--ticks", "5"], &files());
+    assert!(o.status == ERROR && has(&o.err, "CLI004") && has(&o.err, "can't read the game's scene `nowhere/s.scene`"));
+    let mut f = files();
+    f.insert(b"broken/s.scene", b"mimesis-scene 1\nentity a\n  Nonesuch x=1\n");
+    let o = headless(&["headless", "broken", "--ticks", "5"], &f);
+    assert!(o.status == ERROR && has(&o.err, "SCN") && o.out.is_empty());
+    let none = GameInfo { name: "draw", input_map: "", presets: &[], scene: "" };
+    let o = run(&mut Draw {}, &none, &line(&["headless", "scenes", "--ticks", "5"]), &files());
+    assert!(o.status == USAGE && has(&o.err, "`draw` names no scene"));
+}

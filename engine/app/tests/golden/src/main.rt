@@ -329,7 +329,7 @@ fn main() -> u8 {
             eprintln!("golden: no memory for the game");
             return 3;
         };
-        let info = GameInfo { name: "golden", input_map: "", presets: &[] };
+        let info = GameInfo { name: "golden", input_map: "", presets: &[], scene: "golden.scene" };
         let status = run_cli(&mut game, &info, &argv);
         return if (0..=255).contains(&status) { status as u8 } else { 3 };
     }

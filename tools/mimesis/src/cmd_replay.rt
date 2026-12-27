@@ -10,7 +10,7 @@
 //! inside the game directory: `--root`, or `.`.
 
 use crate::args::{find, is_flag, parse, Command, Parsed};
-use crate::{emit, report, Code, Outcome, ERROR, USAGE};
+use crate::{emit, report, Code, GameInfo, Outcome, ERROR, USAGE};
 use app::{check_file, check_schema, read_replay, state_hash, tick, Game, InputMapper, Replay};
 use diag::{Diagnostic, Severity};
 use fixed::Rng;
@@ -25,16 +25,16 @@ pub const HASH_STRIDE: u64 = 600;
 /// The most files `preload` reads for one replay: its scene, the prefabs, and the data it pins.
 const FILES_MAX: usize = 64;
 
-/// A `replay` command line: its operands, and its flags with their values, each by its index in `argv`.
+/// A command line: its operands, and its flags with their values, each by its index in `argv`.
 #[derive(Drop)]
-struct Line {
-    ops: Vec<usize>,
-    flags: Vec<(usize, Option<usize>)>,
+pub(crate) struct Line {
+    pub(crate) ops: Vec<usize>,
+    pub(crate) flags: Vec<(usize, Option<usize>)>,
 }
 
 impl Line {
     /// The flag `name` if given, with the index of its value if it takes one.
-    fn flag(&self, argv: &[&[u8]], name: &str) -> Option<Option<usize>> {
+    pub(crate) fn flag(&self, argv: &[&[u8]], name: &str) -> Option<Option<usize>> {
         for (f, v) in self.flags.iter() {
             if argv.get(*f).copied() == Some(name.as_bytes()) {
                 return Some(*v);
@@ -43,8 +43,8 @@ impl Line {
         None
     }
 
-    /// The `k`th operand: 0 is the subcommand, 1 its file.
-    fn op<'a>(&self, argv: &[&'a [u8]], k: usize) -> Option<&'a [u8]> {
+    /// The `k`th operand: for `replay`, 0 is the subcommand and 1 its file.
+    pub(crate) fn op<'a>(&self, argv: &[&'a [u8]], k: usize) -> Option<&'a [u8]> {
         match self.ops.get(k) {
             Some(i) => argv.get(*i).copied(),
             None => None,
@@ -52,14 +52,14 @@ impl Line {
     }
 }
 
-/// `p`'s arguments split into operands and flags. `parse` has put each flag's value right after it.
-fn line(argv: &[&[u8]], p: &Parsed) -> Line {
+/// `p`'s arguments split into operands and `c`'s flags. `parse` has put each flag's value right after it.
+pub(crate) fn line(argv: &[&[u8]], p: &Parsed, c: Command) -> Line {
     let mut l = Line { ops: Vec::new(), flags: Vec::new() };
     let mut j: usize = 0;
     while j < p.args.len() {
         let a = p.args[j];
         let flag = match argv.get(a) {
-            Some(arg) if is_flag(arg) => find(Command::Replay.flags(), arg),
+            Some(arg) if is_flag(arg) => find(c.flags(), arg),
             _ => None,
         };
         match flag {
@@ -82,7 +82,7 @@ fn line(argv: &[&[u8]], p: &Parsed) -> Line {
 
 /// `b` as a whole number, or `None` if it isn't one or doesn't fit.
 #[total]
-fn number(b: &[u8]) -> Option<u64> {
+pub(crate) fn number(b: &[u8]) -> Option<u64> {
     if b.is_empty() {
         return None;
     }
@@ -97,12 +97,12 @@ fn number(b: &[u8]) -> Option<u64> {
 }
 
 /// Bytes as text for a message.
-fn text(b: &[u8]) -> String {
+pub(crate) fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
 /// A state hash as JSON and text show it: `0x` and 16 hex digits.
-fn hex(h: u64) -> String {
+pub(crate) fn hex(h: u64) -> String {
     format!("{h:#018x}")
 }
 
@@ -152,6 +152,66 @@ fn play<G: Game>(replay: &mut Replay, game: &mut G, world: &mut World, until: u6
     out
 }
 
+/// The replay at `path` and the world it starts from: its pinned scene, checked against the pin with every other
+/// file it pins, loaded and seeded with its seed. On a failure it reports why, sets `o.status` and gives `None`.
+pub(crate) fn open(o: &mut Outcome, json: bool, path: &[u8], files: &FileMap) -> Option<(Replay, World)> {
+    let Some(source) = files.read(path) else {
+        let message = format!("can't read the replay `{}`", text(path));
+        let fix = "check the path: it is relative to the current directory".to_string();
+        report(o, json, Code::Unreadable, 0, message, fix);
+        o.status = ERROR;
+        return None;
+    };
+    let r = match read_replay(&source) {
+        Ok(r) => r,
+        Err(d) => {
+            fail(o, json, d, path);
+            return None;
+        }
+    };
+    if let Some(d) = check_schema(&r.meta) {
+        fail(o, json, d, path);
+        return None;
+    }
+    let scene_path = r.meta.scene.path.clone();
+    let Some(scene_text) = files.read(&scene_path) else {
+        unpinned(o, json, &scene_path);
+        return None;
+    };
+    if let Some(d) = check_file(&r.meta.scene, &scene_text) {
+        fail(o, json, d, path);
+        return None;
+    }
+    for pin in r.meta.data.iter() {
+        let Some(bytes) = files.read(&pin.path) else {
+            unpinned(o, json, &pin.path);
+            return None;
+        };
+        if let Some(d) = check_file(pin, &bytes) {
+            fail(o, json, d, path);
+            return None;
+        }
+    }
+    let mut world = load_scene(o, json, &scene_path, &scene_text, files)?;
+    world.rng = Rng::from_seed(r.meta.seed);
+    Some((r, world))
+}
+
+/// The world the scene at `path` (text `scene_text`) builds, with its prefabs from `files`; or, if it has errors,
+/// `None` after reporting each.
+pub(crate) fn load_scene(o: &mut Outcome, json: bool, path: &[u8], scene_text: &[u8], files: &FileMap) -> Option<World> {
+    match load(path, scene_text, files) {
+        Ok(w) => Some(w),
+        Err(ds) => {
+            for d in ds {
+                emit(o, json, d);
+            }
+            o.status = ERROR;
+            None
+        }
+    }
+}
+
 /// `replay`, with the files it reads from `files`.
 pub(crate) fn replay<G: Game>(
     o: &mut Outcome,
@@ -161,7 +221,7 @@ pub(crate) fn replay<G: Game>(
     files: &FileMap,
     binary: &str,
 ) {
-    let l = line(argv, p);
+    let l = line(argv, p, Command::Replay);
     let sub = l.op(argv, 0).unwrap_or(b"");
     let hash = sub == b"hash";
     if sub == b"record" {
@@ -224,46 +284,9 @@ pub(crate) fn replay<G: Game>(
         }
     }
     let verify = l.flag(argv, "--verify").is_some();
-    let Some(source) = files.read(path) else {
-        let message = format!("can't read the replay `{}`", text(path));
-        let fix = "check the path: it is relative to the current directory".to_string();
-        report(o, p.json, Code::Unreadable, 0, message, fix);
-        o.status = ERROR;
+    let Some((mut r, mut world)) = open(o, p.json, path, files) else {
         return;
     };
-    let mut r = match read_replay(&source) {
-        Ok(r) => r,
-        Err(d) => return fail(o, p.json, d, path),
-    };
-    if let Some(d) = check_schema(&r.meta) {
-        return fail(o, p.json, d, path);
-    }
-    let scene_path = r.meta.scene.path.clone();
-    let Some(scene_text) = files.read(&scene_path) else {
-        return unpinned(o, p.json, &scene_path);
-    };
-    if let Some(d) = check_file(&r.meta.scene, &scene_text) {
-        return fail(o, p.json, d, path);
-    }
-    for pin in r.meta.data.iter() {
-        let Some(bytes) = files.read(&pin.path) else {
-            return unpinned(o, p.json, &pin.path);
-        };
-        if let Some(d) = check_file(pin, &bytes) {
-            return fail(o, p.json, d, path);
-        }
-    }
-    let mut world = match load(&scene_path, &scene_text, files) {
-        Ok(w) => w,
-        Err(ds) => {
-            for d in ds {
-                emit(o, p.json, d);
-            }
-            o.status = ERROR;
-            return;
-        }
-    };
-    world.rng = Rng::from_seed(r.meta.seed);
     let played = play(&mut r, game, &mut world, until, verify && !hash);
     if !p.quiet {
         result(o, p.json, &played, hash, verify);
@@ -355,7 +378,7 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `path` inside `root`.
-fn joined(root: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn joined(root: &[u8], path: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     if root != b"." {
         out.extend_from_slice(root);
@@ -377,39 +400,69 @@ fn listed(list: &Vec<Vec<u8>>, item: &[u8]) -> bool {
     false
 }
 
-/// The files `replay play` and `replay hash` on `argv` read, read from disk: the replay at its path, and the scene,
-/// its prefabs and the data the replay pins at their paths inside the game directory. A file that can't be read is
-/// left out, for `replay` to report; any other command line reads nothing.
+/// The files the command line `argv` reads, read from disk, so that the command runs confined. `replay play` and
+/// `replay hash` read the replay at its path, and the scene, its prefabs and the data the replay pins at their paths
+/// inside the game directory. `headless` reads the same for its `--replay`, or else the game's scene (`info.scene`
+/// inside its game directory) and its prefabs. A file that can't be read is left out, for the command to report;
+/// any other command line reads nothing.
 #[unconfined]
-pub(crate) fn preload(argv: &[&[u8]]) -> FileMap {
+pub(crate) fn preload(argv: &[&[u8]], info: &GameInfo) -> FileMap {
     let mut files = FileMap::new();
     let Ok(p) = parse(argv) else {
-        return files;
-    };
-    if p.command != Some(Command::Replay) {
-        return files;
-    }
-    let l = line(argv, &p);
-    let (Some(sub), Some(path)) = (l.op(argv, 0), l.op(argv, 1)) else {
-        return files;
-    };
-    if sub != b"play" && sub != b"hash" {
-        return files;
-    }
-    let Some(source) = read_file(path) else {
-        return files;
-    };
-    files.insert(path, &source);
-    let Ok(r) = read_replay(&source) else {
         return files;
     };
     let root: &[u8] = match p.root {
         Some(i) => argv.get(i).copied().unwrap_or(b"."),
         None => b".",
     };
-    // The scene, then the prefabs that it and they name, each once.
+    if p.command == Some(Command::Headless) {
+        let l = line(argv, &p, Command::Headless);
+        if let Some(Some(v)) = l.flag(argv, "--replay") {
+            if let Some(path) = argv.get(v).copied() {
+                preload_replay(&mut files, path, root);
+            }
+        } else if let Some(dir) = l.op(argv, 0) {
+            preload_scene(&mut files, b".", &joined(dir, info.scene.as_bytes()));
+        }
+        return files;
+    }
+    if p.command != Some(Command::Replay) {
+        return files;
+    }
+    let l = line(argv, &p, Command::Replay);
+    let (Some(sub), Some(path)) = (l.op(argv, 0), l.op(argv, 1)) else {
+        return files;
+    };
+    if sub == b"play" || sub == b"hash" {
+        preload_replay(&mut files, path, root);
+    }
+    files
+}
+
+/// Reads into `files` the replay at `path`, then the scene, prefabs and data it pins, inside `root`.
+#[unconfined]
+fn preload_replay(files: &mut FileMap, path: &[u8], root: &[u8]) {
+    let Some(source) = read_file(path) else {
+        return;
+    };
+    files.insert(path, &source);
+    let Ok(r) = read_replay(&source) else {
+        return;
+    };
+    preload_scene(files, root, &r.meta.scene.path);
+    for pin in r.meta.data.iter() {
+        if let Some(t) = read_file(&joined(root, &pin.path)) {
+            files.insert(&pin.path, &t);
+        }
+    }
+}
+
+/// Reads into `files` the scene at `scene` inside `root`, then the prefabs that it and they name, each once, keyed by
+/// their paths inside `root`.
+#[unconfined]
+fn preload_scene(files: &mut FileMap, root: &[u8], scene: &[u8]) {
     let mut queue: Vec<Vec<u8>> = Vec::new();
-    queue.push(r.meta.scene.path.clone());
+    queue.push(scene.to_vec());
     let mut k: usize = 0;
     while k < queue.len() && k < FILES_MAX {
         let at = queue[k].clone();
@@ -423,10 +476,4 @@ pub(crate) fn preload(argv: &[&[u8]]) -> FileMap {
         }
         k += 1;
     }
-    for pin in r.meta.data.iter() {
-        if let Some(t) = read_file(&joined(root, &pin.path)) {
-            files.insert(&pin.path, &t);
-        }
-    }
-    files
 }

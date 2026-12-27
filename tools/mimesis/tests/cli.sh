@@ -145,6 +145,24 @@ assert d == {"ticks": 600, "final_hash": sys.argv[1], "verified": 10}, d' "$(h 6
   rm "$tmp/p/prefabs/q.scene"
   golden 1 SCN --root "$tmp/p" replay hash "$tmp/p.replay"
   grep -q 'no prefab file at "prefabs/q.scene"' <<< "$err" || fail "missing prefab: not named"
+
+  # headless: the golden scene stepped 600 ticks gives one state hash, run after run. Through the replay, which pins
+  # that scene, it is the replay's own h line, and --hash-out writes the same hash.
+  golden 0 - headless engine/app/testdata --ticks 600
+  first=$out
+  { [[ $(head -n 1 <<< "$out") == "tick 600" ]] && grep -qxE 'state_hash 0x[0-9a-f]{16}' <<< "$out"; } \
+    || fail "headless: not a tick and a state_hash"
+  golden 0 - headless engine/app/testdata --ticks 600
+  [[ $out == "$first" ]] || fail "headless: a second run gives another hash"
+  golden 0 - --json headless engine/app/testdata --ticks 600 --replay "$replay" --hash-out "$tmp/h.txt"
+  python3 -c 'import json, sys
+d = json.loads(sys.stdin.read())
+assert d == {"tick": 600, "state_hash": sys.argv[1], "screenshots": []}, d' "$(h 600)" <<< "$out" \
+    || fail "headless --replay: not the replay's h line"
+  [[ $(cat "$tmp/h.txt") == "$(h 600)" ]] || fail "headless --hash-out: wrote $(cat "$tmp/h.txt")"
+  golden 1 CLI005 headless engine/app/testdata --ticks 1 --hash-out "$tmp/none/h.txt"
+  golden 1 CLI004 headless "$tmp/none" --ticks 1
+  golden 2 CLI001 headless engine/app/testdata
 fi
 
 echo "$ran runs, $failed failures"
